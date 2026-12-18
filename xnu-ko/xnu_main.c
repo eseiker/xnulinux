@@ -1180,13 +1180,13 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		walk_log("xnu: XNU table walk for the Mach-O header", diag_va[1], tte);
 		walk_log("xnu: XNU table walk for boot args", diag_va[2], tte);
 		walk_log("xnu: XNU table walk for the cpu_tte page", a1, tte);
-		int n = 0, last = -1;
+		int n = 0;
 		for (int i = XNU_L1_FIRST; i <= XNU_L1_LAST; i++) {
 			if (!(tte[i] & 1)) continue;
 			if (window_l1[i] && &window_l1[i] != window_slot) { logkv("xnu: L1 slot in use by Linux, refusing:", i); return 1; }
-			window_l1[i] = tte[i]; window_owned[i] = 1; n++; last = i;
+			/* through fki: the table can be read-only to a plain store (fki.h); each write ends in a TLB flush */
+			fki_window_set(&window_l1[i], tte[i]); window_owned[i] = 1; n++;
 		}
-		if (last >= 0) fki_window_set(&window_l1[last], tte[last]);	/* barrier + TLB flush */
 		logkv("xnu: XNU L1 entries installed", n);
 		/* Touch XNU memory through XNU's own tables now (Linux context: a fault here is a readable oops). */
 		logkv("xnu: probe text word", *(volatile unsigned int *)diag_va[0]);
@@ -2675,9 +2675,7 @@ static void xnu_cleanup(void)
 		}
 	}
 	if (window_l1) {
-		int last = -1;
-		for (int i = 0; i < (int)TBL_ENTRIES; i++) if (window_owned[i]) { window_l1[i] = 0; window_owned[i] = 0; last = i; }
-		if (last >= 0) fki_window_set(&window_l1[last], 0);
+		for (int i = 0; i < (int)TBL_ENTRIES; i++) if (window_owned[i]) { fki_window_set(&window_l1[i], 0); window_owned[i] = 0; }
 		window_l1 = 0;
 		window_slot = 0;
 	}
