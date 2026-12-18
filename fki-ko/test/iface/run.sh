@@ -16,7 +16,7 @@
 set -u
 D=$(cd "$(dirname "$0")" && pwd); P=$(cd "$D/../../.." && pwd); K=${KDIR:-/lib/modules/$(uname -r)/build}
 S=sudo; [ "$(id -u)" = 0 ] && S=
-all="enter clock idle cpus mem fault fp file blob net netq netwake chan shm unload reload cpulist cpulist-bad reserve carve"
+all="enter clock idle cpus mem window fault fp file blob net netq netwake chan shm unload reload cpulist cpulist-bad reserve carve"
 [ $# = 0 ] || all="$*"
 [ ! -d /sys/module/xnu ] || { echo "a hosted system is running: not beside it" >&2; exit 2; }
 [ -f "$P/fki-ko/fki.ko" ] && [ -f "$P/fki-ko/Module.symvers" ] || { echo "no fki-ko/fki.ko: build fki-ko first (make -C $K M=$P/fki-ko modules)" >&2; exit 2; }
@@ -76,7 +76,7 @@ last=$(echo $online | awk '{ print $NF }'); prev=$(echo $online | awk '{ if (NF 
 for t in $all; do
   echo "== $t"
   case $t in
-  enter|clock|idle|cpus|mem)
+  enter|clock|idle|cpus|mem|window)
     load; mod $t;;
   fault)
     load; mod fault

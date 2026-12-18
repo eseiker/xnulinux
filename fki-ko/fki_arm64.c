@@ -69,6 +69,7 @@ static u64 *p_kimage_voffset;
 static struct mm_struct *p_init_mm;
 static pgd_t *p_swapper_pg_dir;
 static pud_alloc_fn p_pud_alloc;
+static void (*p_set_swapper_pgd)(pgd_t *pgdp, pgd_t pgd);	/* writes swapper_pg_dir, read-only, through the fixmap */
 static int (*p_efi_mem_type)(unsigned long);	/* the firmware's memory map: is the carve-out RAM at all */
 
 static int fki_resolve(void)
@@ -99,6 +100,7 @@ static int fki_resolve(void)
 	p_init_mm = (struct mm_struct *)lookup("init_mm");
 	p_swapper_pg_dir = (pgd_t *)lookup("swapper_pg_dir");
 	p_pud_alloc = (pud_alloc_fn)lookup("__pud_alloc");
+	p_set_swapper_pgd = (void *)lookup("set_swapper_pgd");
 	p_efi_mem_type = (void *)lookup("efi_mem_type");
 	return p_set_memory_x && p_set_memory_nx ? 0 : -ENOENT;
 }
@@ -545,24 +547,48 @@ EXPORT_SYMBOL(fki_contig_free);
 
 /* ---- top foreign window ---- */
 
-static bool fki_window_format_supported(void)
-{
-	u64 tcr;
+/*
+ * The TTBR1 formats the window supports, read from TCR_EL1 (the runtime truth: a 52-bit build booted with
+ * arm64.nolva has fewer levels than CONFIG_PGTABLE_LEVELS says). The window's descriptors go into a level-1 table:
+ * - 4K granule, 48-bit VA, 4 levels: L0 has 512 entries and the window's L1 hangs off the top one, L0[511]; an
+ *   L1 entry maps 1 GiB.
+ * - 16K granule, 48-bit VA, 4 levels: L0 has 2 entries and the window's L1 hangs off the top one, L0[1]; an L1
+ *   entry maps 64 GiB.
+ * - 16K granule, 47-bit VA, 3 levels: TTBR1 points at the L1 table itself, which always exists. That table is
+ *   swapper_pg_dir, which Linux maps read-only: fki_window_set() writes its entries through Linux's set_swapper_pgd().
+ */
+static unsigned long long *fki_window_root;	/* the L1 table fki_window_l1() gave when it is swapper_pg_dir, or NULL */
 
-	if (PAGE_SIZE != SZ_4K)
+static bool fki_window_format(unsigned int *va_bits)
+{
+	u64 tcr = read_sysreg(tcr_el1);
+	u64 tg1;
+
+	if (tcr & BIT_ULL(59))	/* TCR_EL1.DS: 52-bit output addresses (FEAT_LPA2) */
 		return false;
-	tcr = read_sysreg(tcr_el1);
-	if ((tcr & TCR_TG1_MASK) != TCR_TG1_4K)
+	if (PAGE_SIZE == SZ_4K)
+		tg1 = TCR_TG1_4K;
+	else if (PAGE_SIZE == SZ_16K)
+		tg1 = TCR_TG1_16K;
+	else
 		return false;
-	if ((tcr & TCR_T1SZ_MASK) != TCR_T1SZ(48))
+	if ((tcr & TCR_TG1_MASK) != tg1)
 		return false;
-	if (tcr & BIT_ULL(59))	/* TCR_EL1.DS: 52-bit output addresses with 4K pages (FEAT_LPA2) */
+	if ((tcr & TCR_T1SZ_MASK) == TCR_T1SZ(48))
+		*va_bits = 48;
+	else if (PAGE_SIZE == SZ_16K && (tcr & TCR_T1SZ_MASK) == TCR_T1SZ(47))
+		*va_bits = 47;
+	else
 		return false;
 	return true;
 }
 
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
 {
+	/* each table level resolves PAGE_SHIFT - 3 bits; the root is L1 when the VA leaves fewer than that above it */
+	const unsigned int bits = PAGE_SHIFT - 3, l0_shift = PAGE_SHIFT + 3 * bits;
+	const u64 oa_mask = GENMASK_ULL(47, PAGE_SHIFT);
+	unsigned int va_bits, top;
 	u64 ttbr1, l0_pa, e;
 	u64 *l0;
 	pgd_t *pgdp;
@@ -572,27 +598,42 @@ int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
 
 	if (!l1_va || !l1_pa)
 		return -EINVAL;
-	if (!fki_window_format_supported()) {
-		pr_err("fki: unsupported TTBR1 page-table format (need 4K pages, 4-level 48-bit VA, no LPA2)\n");
+	if (!fki_window_format(&va_bits)) {
+		pr_err("fki: unsupported TTBR1 page-table format (need 4K pages with a 48-bit VA, or 16K pages with a 47- or 48-bit VA; no LPA2)\n");
 		return -EOPNOTSUPP;
 	}
-	if ((va >> 48) != 0xffffUL)
+	if ((va >> va_bits) != (~0UL >> va_bits))
 		return -EINVAL;
 
 	ttbr1 = read_sysreg(ttbr1_el1) & GENMASK_ULL(47, 1);
-	l0_pa = ttbr1 & ~0xfffULL;
+	l0_pa = ttbr1 & oa_mask;
 	l0 = phys_to_virt(l0_pa);
-	idx = (va >> 39) & 511;
+	if (va_bits <= l0_shift) {	/* no L0: the root is the L1 table, swapper_pg_dir */
+		err = fki_resolve();
+		if (err)
+			return err;
+		if (!p_swapper_pg_dir || !p_kimage_voffset || !p_set_swapper_pgd ||
+		    ((unsigned long)p_swapper_pg_dir - *p_kimage_voffset) != l0_pa) {
+			pr_err("fki: TTBR1 root %#llx is not swapper_pg_dir, or set_swapper_pgd is missing\n", l0_pa);
+			return -EOPNOTSUPP;
+		}
+		fki_window_root = (unsigned long long *)l0;
+		*l1_pa = l0_pa;
+		*l1_va = fki_window_root;
+		return 0;
+	}
+	top = (1U << (va_bits - l0_shift)) - 1;
+	idx = (va >> l0_shift) & top;
 
 	e = READ_ONCE(l0[idx]);
 	if ((e & P4D_TYPE_MASK) == P4D_TYPE_TABLE) {
-		*l1_pa = e & GENMASK_ULL(47, 12);
+		*l1_pa = e & oa_mask;
 		*l1_va = phys_to_virt(*l1_pa);
 		return 0;
 	}
 	if (e != 0)
 		return -EBUSY;
-	if (idx != 511) {
+	if (idx != top) {
 		pr_err("fki: refusing to allocate TTBR1 L1 table outside top L0 slot (L0[%u])\n", idx);
 		return -EOPNOTSUPP;
 	}
@@ -623,7 +664,7 @@ int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
 	e = READ_ONCE(l0[idx]);
 	if ((e & P4D_TYPE_MASK) != P4D_TYPE_TABLE)
 		return e ? -EBUSY : -EIO;
-	*l1_pa = e & GENMASK_ULL(47, 12);
+	*l1_pa = e & oa_mask;
 	*l1_va = phys_to_virt(*l1_pa);
 	pr_info("fki: Linux allocated L1 table at phys %#llx for TTBR1 L0[%u]\n", *l1_pa, idx);
 	return 0;
@@ -632,7 +673,10 @@ EXPORT_SYMBOL(fki_window_l1);
 
 void fki_window_set(unsigned long long *slot, fki_u64 desc)
 {
-	WRITE_ONCE(*slot, desc);
+	if (fki_window_root && slot >= fki_window_root && slot < fki_window_root + PAGE_SIZE / sizeof(*slot))
+		p_set_swapper_pgd(p_swapper_pg_dir + (slot - fki_window_root), __pgd(desc));
+	else
+		WRITE_ONCE(*slot, desc);
 	dsb(ishst);
 	__tlbi(vmalle1is);
 	dsb(ish);
@@ -785,7 +829,7 @@ static void fki_free_alt_stacks(void)
 	}
 }
 
-#define FKI_TCR_DS	BIT_ULL(59)	/* TCR_EL1.DS: 52-bit output addresses with 4K pages (FEAT_LPA2) */
+#define FKI_TCR_DS	BIT_ULL(59)	/* TCR_EL1.DS: 52-bit output addresses (FEAT_LPA2) */
 #define FKI_TCR2_PIE	BIT_ULL(1)	/* TCR2_EL1.PIE: stage 1 permission indirection (FEAT_S1PIE) */
 
 int fki_arch_init(void)
@@ -799,9 +843,9 @@ int fki_arch_init(void)
 	 * - no pointer authentication. fki_enter() switches the keys whatever fki_caps() said: without FEAT_PAuth (or with
 	 *   it hidden from this kernel) those registers are an undefined instruction, taken in the kernel with interrupts
 	 *   off on the first entry.
-	 * - 52-bit addresses with 4K pages (FEAT_LPA2). Descriptor bits 9:8 are then output address bits 51:50, where the
-	 *   foreign kernel's descriptors keep their shareability, and with a 52-bit VA Linux's tables have five levels,
-	 *   where fki_window_l1() reads four. arm64.nolva on the command line keeps Linux at 48 bits.
+	 * - 52-bit addresses (FEAT_LPA2). Descriptor bits 9:8 are then output address bits 51:50, where the foreign
+	 *   kernel's descriptors keep their shareability, and with a 52-bit VA Linux's tables have a level more than
+	 *   fki_window_l1() reads. arm64.nolva on the command line keeps Linux at 48 bits (47 with 16K pages).
 	 * - stage 1 permission indirection (FEAT_S1PIE), when Linux has turned it on (TCR2_EL1.PIE). PIR_EL1 then decides
 	 *   what the foreign kernel's descriptors allow, by Linux's encoding: the bootstrap window's blocks (UXN, no DBM)
 	 *   are Linux's read-only kernel text there, and the image copy into them faults.

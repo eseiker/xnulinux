@@ -94,10 +94,13 @@ int fki_random_wait(void);
 int fki_contig_alloc(unsigned long size, struct fki_region *r);
 void fki_contig_free(struct fki_region *r);
 /*
- * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. On a 4K, 4-level (48-bit)
- * TTBR1 host, if the top L0 entry (index 511) is empty, fki_window_l1() asks Linux to allocate and install that
- * PUD/L1 table; Linux owns the table permanently (at most one 4 KiB page) and later loads reuse it. A foreign
- * kernel may own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush).
+ * The top foreign window: the level-1 table of Linux's TTBR1 tables that maps va. With 4 levels (4K pages, 48-bit
+ * VA: an L1 entry maps 1 GiB; 16K pages, 48-bit VA: 64 GiB) it is the table the top L0 entry points to; if that
+ * entry is empty, fki_window_l1() asks Linux to allocate and install the PUD/L1 table, which Linux owns permanently
+ * (one page) and later loads reuse. With 3 levels (16K pages, 47-bit VA) it is the root table TTBR1 points to,
+ * swapper_pg_dir, which Linux maps read-only. A foreign kernel may own L1 entries Linux leaves empty in that table and
+ * writes each of them only with fki_window_set (then a full TLB flush), never through the pointer. The granule of the
+ * table is the host's: a foreign kernel checks TCR_EL1.TG1 before writing descriptors.
  */
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa);
 void fki_window_set(unsigned long long *slot, fki_u64 desc);
