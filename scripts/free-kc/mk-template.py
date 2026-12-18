@@ -11,12 +11,11 @@ nothing in it: the segments are zero, the kernel entry has only its __LINKINFO s
 have no chains, and the prelink info lists only the kernel's com.apple.kpi.* pseudo-extensions, from XNU's own
 config/System.kext/PlugIns.
 """
-import hashlib, json, plistlib, struct, sys
+import hashlib, json, os, plistlib, struct, sys
 from pathlib import Path
 
 LC_SEGMENT_64, LC_UUID, LC_BUILD_VERSION, LC_UNIXTHREAD = 0x19, 0x1b, 0x32, 0x5
 LC_CHAINED_FIXUPS, LC_FILESET_ENTRY = 0x80000034, 0x80000035
-BASE = 0xfffffff007004000   # VM_KERNEL_LINK_ADDRESS the kernel is linked for: the collection needs no move
 KPI = {'BSDKernel': 'com.apple.kpi.bsd', 'MACFramework': 'com.apple.kpi.dsep', 'IOKit': 'com.apple.kpi.iokit',
        'Libkern': 'com.apple.kpi.libkern', 'Mach': 'com.apple.kpi.mach', 'Private': 'com.apple.kpi.private',
        'Unsupported': 'com.apple.kpi.unsupported'}
@@ -24,6 +23,7 @@ KPI = {'BSDKernel': 'com.apple.kpi.bsd', 'MACFramework': 'com.apple.kpi.dsep', '
 layout = json.loads(Path(sys.argv[1]).read_text())
 xnu, version, output = Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
 num = lambda s: int(s, 16)   # noqa: E731
+BASE = num(layout['link_address'][os.environ.get('XNU_GRANULE', '4k')])   # VM_KERNEL_LINK_ADDRESS the kernel is linked for: the collection needs no move
 segs = [(name, num(off), num(size), prot, sect) for name, off, size, prot, sect in layout['segments']]
 linkinfo_off, linkinfo_size = map(num, layout['kernel_linkinfo'])
 linkedit_off = num(layout['kernel_linkedit'])

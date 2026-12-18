@@ -10,7 +10,7 @@
 #ifndef _LINUX_FKI_H
 #define _LINUX_FKI_H
 
-#define FKI_VERSION 6
+#define FKI_VERSION 7
 
 #ifndef __KERNEL__
 #include <stdint.h>
@@ -69,6 +69,8 @@ extern "C" {
 int fki_version(void);
 unsigned long fki_caps(void);
 int fki_cpu_id(void);
+/* the host's page and TTBR1 translation granule, as a shift (12: 4 KB, 14: 16 KB): a foreign kernel's tables must match it */
+unsigned int fki_page_shift(void);
 void fki_log(const char *s, unsigned long len);
 void fki_log_alert(const char *s, unsigned long len);	/* KERN_ALERT: on the console even when it is quiet */
 int fki_region_alloc(unsigned long size, struct fki_region *r);
@@ -89,7 +91,9 @@ void fki_random(void *buf, unsigned long len);
 int fki_random_wait(void);
 /*
  * Physically contiguous memory with real physical addresses (for a foreign kernel whose own page tables
- * the hardware walks). va is a kernel linear-map address (RW, not executable). size rounds up to a power of two.
+ * the hardware walks). va is a kernel linear-map address (RW, not executable). size rounds up to a power of two. From the
+ * size of the host's level-2 block (2 MiB with 4K pages, 32 MiB with 16K) up, pa is aligned to it: the foreign kernel maps
+ * its memory with such blocks.
  */
 int fki_contig_alloc(unsigned long size, struct fki_region *r);
 void fki_contig_free(struct fki_region *r);

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# This branch's hosted kernel and kc-free.bin (no Apple binaries: no kernelcache is fetched), and QEMU checks of it with
-# Linux at EL1 and at EL2 (VHE) on 4 KB and 16 KB kernels (tools/qemu-smoke): fki's interface test, and a hosted XNU
-# that boots from an HFS+ disk and runs a static launchd at EL0.
+# This branch's hosted kernel and kc-free.bin for both translation granules (XNU_GRANULE 4k and 16k; no Apple binaries:
+# no kernelcache is fetched), and QEMU checks of them with Linux at EL1 and at EL2 (VHE) on 4 KB and 16 KB kernels
+# (tools/qemu-smoke): fki's interface test, and a hosted XNU that boots from an HFS+ disk and runs a static launchd at
+# EL0, or is refused when its granule is not the host's.
 name: qemu-smoke
 "on":
   push:
@@ -50,6 +51,12 @@ jobs:
   free-kc:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        granule: [4k, 16k]
+    env:
+      XNU_GRANULE: ${{ matrix.granule }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -67,13 +74,13 @@ jobs:
           cp "$dvm/out/k27/kernel-k27.macho" "$RUNNER_TEMP/kc/kernel.macho"
       - uses: actions/upload-artifact@v4
         with:
-          name: kc-free
+          name: kc-free-${{ matrix.granule }}
           path: ${{ runner.temp }}/kc/
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: free-kc-logs
+          name: free-kc-${{ matrix.granule }}-logs
           path: ${{ runner.temp }}/*.log
           if-no-files-found: ignore
 
@@ -85,9 +92,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { layout: 4k-48, cpus: 1 }
-          - { layout: 4k-48, cpus: 2 }
-          - { layout: 16k-48, cpus: 1 }
+          - { layout: 4k-48, kc: 4k, cpus: 1 }
+          - { layout: 4k-48, kc: 4k, cpus: 2 }
+          - { layout: 16k-48, kc: 16k, cpus: 1 }
+          - { layout: 16k-48, kc: 16k, cpus: 2 }
+          - { layout: 16k-47, kc: 16k, cpus: 1 }
+          - { layout: 16k-48, kc: 4k, cpus: 1 }
+          - { layout: 4k-48, kc: 16k, cpus: 1 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -98,7 +109,7 @@ jobs:
           sudo apt-get install -y -qq qemu-system-arm flex bison bc libelf-dev libssl-dev cpio clang lld hfsprogs gdisk >/dev/null
       - uses: actions/download-artifact@v4
         with:
-          name: kc-free
+          name: kc-free-${{ matrix.kc }}
           path: ${{ runner.temp }}/kc
       - name: Linux ${{ matrix.layout }}
         run: |
@@ -106,11 +117,11 @@ jobs:
           git -C "$RUNNER_TEMP/linux" fetch -q --depth 1 https://github.com/torvalds/linux "$LINUX_REV"
           git -C "$RUNNER_TEMP/linux" checkout -q FETCH_HEAD
           bash tools/qemu-smoke/build-kernel.sh "$RUNNER_TEMP/linux" "$RUNNER_TEMP/k" ${{ matrix.layout }}
-      - name: A hosted XNU at EL1 and EL2 (${{ matrix.cpus }} CPU(s))
-        run: bash tools/qemu-smoke/run-xnu.sh "$RUNNER_TEMP/k" "$RUNNER_TEMP/kc/kc-free.bin" "$RUNNER_TEMP/xnu" ${{ matrix.cpus }}
+      - name: A ${{ matrix.kc }} hosted XNU at EL1 and EL2 (${{ matrix.cpus }} CPU(s))
+        run: bash tools/qemu-smoke/run-xnu.sh "$RUNNER_TEMP/k" "$RUNNER_TEMP/kc/kc-free.bin" ${{ matrix.kc }} "$RUNNER_TEMP/xnu" ${{ matrix.cpus }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: xnu-${{ matrix.layout }}-${{ matrix.cpus }}-logs
+          name: xnu-${{ matrix.layout }}-${{ matrix.kc }}-${{ matrix.cpus }}-logs
           path: ${{ runner.temp }}/xnu/*.log
           if-no-files-found: ignore

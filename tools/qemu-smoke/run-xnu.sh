@@ -3,13 +3,14 @@
 # A hosted XNU in QEMU, with Linux at EL1 and at EL2 (VHE): fki.ko and xnu.ko built against KDIR (a tree from
 # build-kernel.sh), the kernel collection KC (kc-free.bin: no Apple binaries), and a GPT disk with one journaled HFS+
 # partition whose /sbin/launchd is launchd.c. XNU boots from that disk and runs launchd at EL0, which prints EL0HELLO
-# lines; on a 4 KB kernel each of them must appear at both exception levels. On a 16 KB kernel xnu.ko must refuse
-# instead (its XNU is a 4 KB-granule build).
-#   run-xnu.sh KDIR KC WORK [CPUS (1)]
+# lines; each of them must appear at both exception levels when KC's kernel was built for the guest kernel's translation
+# granule (XNU_GRANULE), and xnu.ko must refuse it when it was not.
+#   run-xnu.sh KDIR KC 4k|16k WORK [CPUS (1)]        (4k|16k: the XNU_GRANULE KC was built with)
 # Needs clang, ld64.lld (LD64 to name it), mkfs.hfsplus, sgdisk and cpio. The init program is built with $CC (default cc).
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd); P=$(cd "$D/../.." && pwd)
-K=$(cd "$1" && pwd); KC=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); W=$3; CPUS=${4:-1}
+K=$(cd "$1" && pwd); KC=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); KC_GRANULE=$3; W=$4; CPUS=${5:-1}
+case $KC_GRANULE in 4k|16k) ;; *) echo "the collection's granule: 4k or 16k, not $KC_GRANULE" >&2; exit 1 ;; esac
 LD64=${LD64:-$(command -v ld64.lld || ls /usr/lib/llvm-*/bin/ld64.lld 2>/dev/null | sort -V | tail -1)}
 [ -x "$LD64" ] || { echo "no ld64.lld (LD64=)" >&2; exit 1; }
 rm -rf "$W"; mkdir -p "$W/root/dev" "$W/root/proc" "$W/root/mnt" "$W/root/lib/firmware/xnu"
@@ -40,7 +41,7 @@ ${CC:-cc} -O1 -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin
 cp "$W/fki-ko/fki.ko" "$W/root/fki.ko"; cp "$W/xnu-ko/xnu.ko" "$W/root/xnu.ko"; cp "$KC" "$W/root/lib/firmware/xnu/kc-free.bin"
 (cd "$W/root" && find . | cpio -o -H newc --quiet > "$W/initramfs.cpio")
 
-granule16=0; grep -q '^CONFIG_ARM64_16K_PAGES=y' "$K/.config" && granule16=1
+host=4k; grep -q '^CONFIG_ARM64_16K_PAGES=y' "$K/.config" && host=16k
 bad=0
 for el in 1 2; do
   virt=off; [ $el = 2 ] && virt=on
@@ -50,11 +51,11 @@ for el in 1 2; do
     -append "console=ttyAMA0 loglevel=7 rdinit=/init mem=3G panic=1 arm64.nolva arm64.nomops nokaslr" < /dev/null |
     tr -d '\r' > "$log" || true
   grep -q "All CPU(s) started at EL$el" "$log" || { echo "EL$el: Linux did not start at EL$el"; bad=1; continue; }
-  if [ $granule16 = 1 ]; then
-    if grep -q "this XNU is a 4 KB-granule build: not starting" "$log" && grep -q '^INIT: xnu.ko = -95$' "$log"; then
-      echo "EL$el: xnu.ko refused the 16 KB host, as it must"
+  if [ $host != "$KC_GRANULE" ]; then
+    if grep -q "xnu: is not the host's" "$log" && grep -q '^INIT: xnu.ko = -95$' "$log"; then
+      echo "EL$el: xnu.ko refused a $KC_GRANULE kernel on a $host host, as it must"
     else
-      echo "EL$el: xnu.ko did not refuse the 16 KB host"; bad=1
+      echo "EL$el: xnu.ko did not refuse a $KC_GRANULE kernel on a $host host"; bad=1
     fi
     continue
   fi

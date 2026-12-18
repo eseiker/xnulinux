@@ -21,10 +21,9 @@ offsets (layout.json's kernel_slots) and the top-level segments mk-template.py b
 written is the one kc27-layout.py wrote for the same kernelcache, byte for byte (its comment line aside). Nothing is
 written, and the exit status is 1, for a kernel that does not fit.
 """
-import json, struct, sys
+import json, os, struct, sys
 from pathlib import Path
 
-KB = 0xfffffff007004000   # the collection's first byte, where the kernel is linked (mk-template.py's BASE)
 PAGE, MARGIN = 0x4000, 0x10000
 GROWS = ('__TEXT', '__DATA_CONST', '__TEXT_EXEC', '__DATA', '__BOOTDATA')   # segments given MARGIN of room to grow
 MOVE = '-Wl,-rename_section,__TEXT,__cstring,__TEXT_EXEC,__cstring'   # the kernel's strings are linked into __TEXT_EXEC
@@ -51,6 +50,7 @@ opts = parser.parse_args()
 write, kernelcache = opts.write, opts.kernelcache
 layout, kernel = json.loads(opts.layout.read_text()), opts.kernel.read_bytes()
 num = lambda s: int(s, 16)   # noqa: E731
+KB = num(layout['link_address'][os.environ.get('XNU_GRANULE', '4k')])   # the collection's first byte, where the kernel is linked (mk-template.py's BASE)
 up = lambda v: -(-v // PAGE) * PAGE   # noqa: E731
 top = {name: (num(off), num(off) + num(size)) for name, off, size, _, _ in layout['segments']}
 slot = {name: num(off) for name, off in layout['kernel_slots'].items()}

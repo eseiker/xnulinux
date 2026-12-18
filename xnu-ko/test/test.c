@@ -244,6 +244,8 @@ unsigned int fki_chan_state(unsigned int n, unsigned long *in, unsigned long *ou
 	return (c->dev ? FKI_CHAN_OPEN : 0) | (c->hup ? FKI_CHAN_HUP : 0);
 }
 unsigned int fki_events(void) { unsigned int e = host_events; host_events = 0; return e; }
+static unsigned int host_page_shift = 12;	/* the host's granule (fki_page_shift) */
+unsigned int fki_page_shift(void) { return host_page_shift; }
 static int contig_ok, contig_frees;
 static unsigned long long *win_l1_ret;
 static int win_l1_err = -95;
@@ -252,12 +254,12 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 {
 	asked = size;
 	if (!contig_ok) return -12;
-	/* Only the 4 KB L2 table page is dereferenced by these tests. */
-	void *p = calloc(1, 4096);
+	/* Only a table page (4 or 16 KB) is dereferenced by these tests. */
+	void *p = calloc(1, size <= 16384 ? size : 4096);
 	if (!p) return -12;
 	r->va = p;
-	r->pa = size == 4096 ? 0x40001000ULL : 0x40000000ULL;
-	r->size = size == 4096 ? 4096 : (size + 0x1fffffULL) & ~0x1fffffULL;
+	r->pa = size <= 16384 ? 0x40000000ULL + size : 0x40000000ULL;
+	r->size = size <= 16384 ? size : (size + 0x1fffffULL) & ~0x1fffffULL;
 	r->handle = p;
 	return 0;
 }
@@ -310,7 +312,9 @@ void xnu_world_fault_abort(void) {}
 void xnu_fault_tramp(void) {}
 
 /* ---- images: file offset = address - KV ---- */
-#define KV 0xfffffff007004000ULL	/* where a kernel is linked */
+static u64_t kv = 0xfffffff007004000ULL;	/* where a kernel is linked (a 16 KB kernel: 0xffffffe007004000) */
+#define KV kv
+static u32_t coll_shift = 12;	/* collection()'s kernel's linux64_page_shift (0: the symbol left out) */
 #define PG 0x4000UL
 static unsigned char file[8 * PG];	/* the image being made */
 static struct mh64 *mh;			/* its Mach-O header being filled, and where that header's next load command goes */
@@ -419,6 +423,10 @@ static unsigned long collection(void)
 	header(PG, 2);
 	symtab(4 * PG);
 	sym("_arm_init", KV + 3 * PG);
+	if (coll_shift) {
+		sym("_linux64_page_shift", KV + PG + 0x800);
+		*(u32_t *)(file + PG + 0x800) = coll_shift;
+	}
 	return st->stroff + st->strsize;
 }
 
@@ -1633,6 +1641,62 @@ static int c_mode3_win_busy(void)
 	}
 	return 0;
 }
+/* the kernel's translation granule against the host's (xnu_granule), before any memory is asked for */
+static int c_mode3_granule_mismatch(void)
+{
+	unsigned long n = collection();
+
+	firmware[0].name = image; firmware[0].data = file; firmware[0].size = n;
+	mode = 3; ram_mb = 64; fb_width = 0; contig_ok = 1; host_page_shift = 14;
+	if (insmod(-95, 0)) return 1;
+	if (asked || !strstr(last_log, "is not the host's")) { printf("test: asked %#llx, said \"%s\"\n", X(asked), last_log); return 1; }
+	return 0;
+}
+static int c_mode3_granule_missing(void)
+{
+	unsigned long n;
+
+	coll_shift = 0;
+	n = collection();
+	firmware[0].name = image; firmware[0].data = file; firmware[0].size = n;
+	mode = 3; ram_mb = 64; fb_width = 0; contig_ok = 1;
+	if (insmod(-22, 0)) return 1;
+	if (asked || !strstr(last_log, "_linux64_page_shift missing")) { printf("test: asked %#llx, said \"%s\"\n", X(asked), last_log); return 1; }
+	return 0;
+}
+static int c_mode3_granule_range(void)	/* a 16 KB kernel linked where a 4 KB one is: outside its kernel range */
+{
+	unsigned long n;
+
+	coll_shift = 14; host_page_shift = 14;
+	n = collection();
+	firmware[0].name = image; firmware[0].data = file; firmware[0].size = n;
+	mode = 3; ram_mb = 64; fb_width = 0; contig_ok = 1;
+	if (insmod(-22, 0)) return 1;
+	if (asked || !strstr(last_log, "not inside its granule's kernel range")) { printf("test: asked %#llx, said \"%s\"\n", X(asked), last_log); return 1; }
+	return 0;
+}
+/* a 16 KB kernel: a 16 KB table, its window in L1[2046] of 2048 (Linux's here), the slot left as Linux had it */
+static int c_mode3_16k_busy(void)
+{
+	static unsigned long long fake_l1[2048];
+	unsigned long n;
+	unsigned idx;
+
+	kv = 0xffffffe007004000ULL; coll_shift = 14; host_page_shift = 14;
+	idx = ((KV & ~0x1ffffffULL) >> 36) & 2047;
+	n = collection();
+	firmware[0].name = image; firmware[0].data = file; firmware[0].size = n;
+	mode = 3; ram_mb = 64; fb_width = 0;
+	contig_ok = 1; win_l1_ret = fake_l1;
+	fake_l1[idx] = 0xdeadbeef0003ULL;
+	if (insmod(-16, 0)) return 1;
+	if (idx != 2046 || asked != 16384 || fake_l1[idx] != 0xdeadbeef0003ULL || win_set_calls != 0 || contig_frees != 2) {
+		printf("test: mode 3 16k busy: idx=%u asked=%#llx slot=%#llx set=%d frees=%d\n", idx, X(asked), fake_l1[idx], win_set_calls, contig_frees);
+		return 1;
+	}
+	return 0;
+}
 static int c_mode3_win_cleanup(void)
 {
 	static unsigned long long fake_l1[512];
@@ -1935,6 +1999,10 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "mode 3: window L1 error fails cleanly and logs errno", c_mode3_win_fail },
 	{ "mode 3: occupied L1 slot fails with -EBUSY and keeps Linux entry", c_mode3_win_busy },
 	{ "mode 3: cleanup clears owned L1 slots and flushes TLB without touching Linux slots", c_mode3_win_cleanup },
+	{ "mode 3: a kernel of another granule than the host's is refused before memory is asked for", c_mode3_granule_mismatch },
+	{ "mode 3: a kernel without linux64_page_shift is refused", c_mode3_granule_missing },
+	{ "mode 3: a 16 KB kernel outside the 16 KB kernel range is refused", c_mode3_granule_range },
+	{ "mode 3: a 16 KB kernel's window is L1[2046] with a 16 KB table, and Linux's entry there is kept", c_mode3_16k_busy },
 	{ "a kernel collection: its kernel entry found, its segments placed, its symbols looked up", c_kc },
 	{ "EL0 host: the collection's traps and ID register reads patched and no other word; corecrypto's digest and integrity check", c_patch },
 };

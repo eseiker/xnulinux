@@ -48,6 +48,12 @@ int fki_cpu_id(void)
 }
 EXPORT_SYMBOL(fki_cpu_id);
 
+unsigned int fki_page_shift(void)
+{
+	return PAGE_SHIFT;
+}
+EXPORT_SYMBOL(fki_page_shift);
+
 /*
  * Out-of-tree form only: stock kernels do not export set_memory_x(). The in-tree FKI
  * patch calls it directly; here it is found once through kallsyms (via a kprobe).
@@ -324,6 +330,8 @@ EXPORT_SYMBOL(fki_phys_peek);
 
 /* ---- contiguous memory and the top foreign window ---- */
 
+/* The foreign kernel maps its DRAM with level-2 blocks: its memory is aligned to PMD_SIZE (2 MiB with 4K pages, 32 MiB with 16K). */
+
 static unsigned long carve_base, carve_mb, reserve_mb;
 module_param(carve_base, ulong, 0444);
 module_param(carve_mb, ulong, 0444);
@@ -334,13 +342,13 @@ static bool resv_used, carve_used;
 
 static void fki_reserve(void)
 {
-	unsigned long cnt = ALIGN(reserve_mb << 20, SZ_2M) >> PAGE_SHIFT;
+	unsigned long cnt = ALIGN(reserve_mb << 20, PMD_SIZE) >> PAGE_SHIFT;
 
 	if (carve_mb)
 		pr_info("fki: %lu MiB at %#lx for the foreign kernel's DRAM (outside the host's memory)\n", carve_mb, carve_base);
 	if (!reserve_mb || fki_resolve() || !p_cma_area || !*p_cma_area || !p_cma_alloc)
 		return;
-	resv_pg = p_cma_alloc(*p_cma_area, cnt, get_order(SZ_2M), true);
+	resv_pg = p_cma_alloc(*p_cma_area, cnt, get_order(PMD_SIZE), true);
 	if (resv_pg)
 		resv_cnt = cnt;
 	pr_info("fki: %lu MiB for the foreign kernel's DRAM %s\n", reserve_mb, resv_pg ? "reserved" : "NOT reserved (CMA)");
@@ -463,8 +471,8 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 
 	if (err)
 		return err;
-	if (carve_mb && !carve_used && ALIGN(size, SZ_2M) <= carve_mb << 20 && !(carve_base & (SZ_2M - 1))) {
-		unsigned long clen = ALIGN(size, SZ_2M);
+	if (carve_mb && !carve_used && ALIGN(size, PMD_SIZE) <= carve_mb << 20 && !(carve_base & (PMD_SIZE - 1))) {
+		unsigned long clen = ALIGN(size, PMD_SIZE);
 		void *va;
 
 		err = fki_carve_check(carve_base, clen);
@@ -485,18 +493,18 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 		}
 		pr_warn("fki: carve-out at %#lx not mappable\n", carve_base);
 	}
-	if (resv_pg && !resv_used && ALIGN(size, SZ_2M) >> PAGE_SHIFT <= resv_cnt) {
+	if (resv_pg && !resv_used && ALIGN(size, PMD_SIZE) >> PAGE_SHIFT <= resv_cnt) {
 		resv_used = true;
 		r->va = page_address(resv_pg);
-		r->size = ALIGN(size, SZ_2M);
+		r->size = ALIGN(size, PMD_SIZE);
 		memset(r->va, 0, r->size);
 		r->pa = page_to_phys(resv_pg);
 		r->handle = (void *)((unsigned long)resv_pg | 2);	/* bit 1: the reservation, kept when freed */
 		return 0;
 	}
 	if (size >= (64UL << 20) && p_cma_area && *p_cma_area && p_cma_alloc && p_cma_release) {
-		unsigned long cnt = ALIGN(size, SZ_2M) >> PAGE_SHIFT;
-		pg = p_cma_alloc(*p_cma_area, cnt, get_order(SZ_2M), true);
+		unsigned long cnt = ALIGN(size, PMD_SIZE) >> PAGE_SHIFT;
+		pg = p_cma_alloc(*p_cma_area, cnt, get_order(PMD_SIZE), true);
 		if (pg) {
 			r->va = page_address(pg);
 			memset(r->va, 0, cnt << PAGE_SHIFT);

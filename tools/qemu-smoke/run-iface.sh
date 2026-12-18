@@ -4,8 +4,6 @@
 # from build-kernel.sh), boot that kernel twice with an initramfs whose PID 1 (init-iface.c) loads them, and judge
 # each group's verdict line.
 #   run-iface.sh KDIR WORK
-# On a 16 KB kernel the window group fails one check by design: XNU's kernel range is L1[2046..2047] there and Linux's
-# fixmap holds L1[2047]. That failure is accepted when it is the group's only one and the 32 MiB block round trip passed.
 # The init program is built with $CC (default cc; set it to a cross compiler on a host that is not arm64).
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd); P=$(cd "$D/../.." && pwd)
@@ -33,15 +31,10 @@ for el in 1 2; do
     -append "console=ttyAMA0 loglevel=8 rdinit=/init cma=128M panic=1 arm64.nolva arm64.nomops" < /dev/null |
     tr -d '\r' > "$log" || true
   grep -q "All CPU(s) started at EL$el" "$log" || { echo "EL$el: Linux did not start at EL$el"; bad=1; continue; }
-  page=$(grep -oE '\(([0-9]+) KiB pages' "$log" | grep -oE '[0-9]+' | head -1 || true)
   for g in "${GROUPS_RUN[@]}"; do
     v=$(grep -E "^ifacetest: $g: (ok|FAIL)$" "$log" | awk '{ print $3 }' || true)
     if [ "$v" = ok ]; then
       echo "EL$el $g: ok"
-    elif [ "$g" = window ] && [ "$v" = FAIL ] && [ "$page" = 16 ] &&
-         [ "$(grep -c '^ifacetest: FAIL' "$log")" = 1 ] && grep -q "^ifacetest: FAIL: L1\[2046..2047\], XNU's kernel range" "$log" &&
-         grep -q '^ifacetest: ok: L1\[2046\] -> an L2 table with one 32 MiB block' "$log"; then
-      echo "EL$el $g: known (16 KB: Linux's fixmap holds L1[2047], inside XNU's kernel range; the block round trip passed)"
     else
       echo "EL$el $g: ${v:-no verdict}"; bad=1
     fi

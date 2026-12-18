@@ -1,0 +1,85 @@
+From: xnulinux
+Subject: [PATCH] linux64: a 16 KB translation granule (XNU_GRANULE=16k)
+
+The kernel for a 16 KB host: BCM2837 with __ARM_16K_PG__ and a full-size level-1 root (T0SZ and T1SZ 17), its
+kernel range moved down 64 GiB so that it lies in level-1 entries a 16 KB Linux leaves empty (Linux holds the top one,
+from 0xfffffff000000000), and 47-bit user address spaces. Applied after the series by vm-xnu-rebuild.sh when
+XNU_GRANULE=16k; the collection is linked 64 GiB lower too (scripts/free-kc/layout.json).
+---
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index 26eaaea..0887f41 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -239,7 +239,7 @@ typedef struct pmap_cpu_data pmap_cpu_data_t;
+ #if defined(ARM_LARGE_MEMORY)
+ #define LOW_GLOBAL_BASE_ADDRESS 0xfffffe0000000000ULL
+ #else /* defined(ARM_LARGE_MEMORY) */
+-#define LOW_GLOBAL_BASE_ADDRESS 0xfffffff000000000ULL
++#define LOW_GLOBAL_BASE_ADDRESS 0xffffffe000000000ULL	/* LINUX64, XNU_GRANULE=16k: the kernel's range moved down 64 GiB (vm_param.h) */
+ #endif /* defined(ARM_LARGE_MEMORY) */
+ 
+ /*
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 7272d06..a30a5cc 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1963,7 +1963,8 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		 * Pure EL0 host: the physmap is the host's permanent linear mapping of DRAM (2 MiB frames), which
+ 		 * xnu.ko puts at LINUX64_EL0_APERTURE_VA: no slide, the host chose the address.
+ 		 */
+-		_Static_assert(LINUX64_EL0_APERTURE_VA == VM_MIN_KERNEL_ADDRESS, "the EL0 host's aperture starts the kernel's window");
++		/* LINUX64, XNU_GRANULE=16k: the EL0 host's aperture (LINUX64_EL0_APERTURE_VA) is a 4 KB kernel's range */
++		panic("LINUX64: a 16 KB kernel has no EL0 host");
+ 		physmap_base = LINUX64_EL0_APERTURE_VA;
+ 	}
+ 
+diff --git a/osfmk/mach/arm/vm_param.h b/osfmk/mach/arm/vm_param.h
+index 9bea611..0b8b78e 100644
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -149,8 +149,8 @@ extern int PAGE_SHIFT_CONST;
+ #undef MACH_VM_MAX_ADDRESS_RAW
+ #define MACH_VM_MAX_ADDRESS_RAW 0x00007FFFFE000000ULL
+ #endif /* defined(XNU_PLATFORM_iPhoneOS) && EXTENDED_USER_VA_SUPPORT */
+-#if !__ARM_16K_PG__ && !defined(XNU_PLATFORM_MacOSX)
+-/* LINUX64 (xnulinux): 4 KiB user pmaps span 47 bits (pmap_pt_attr_4k_user), the macOS layout its userland expects */
++#if !defined(XNU_PLATFORM_MacOSX)
++/* LINUX64 (xnulinux): user pmaps span 47 bits (16 KB: T0SZ 17), the macOS layout its userland expects */
+ #undef MACH_VM_MAX_ADDRESS_RAW
+ #define MACH_VM_MAX_ADDRESS_RAW 0x00007FFFFE000000ULL
+ #endif
+@@ -261,9 +261,14 @@ extern int PAGE_SHIFT_CONST;
+ #define VM_MIN_KERNEL_ADDRESS   ((vm_address_t) (0ULL - GiB(144)))
+ #else /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR) */
+ #define VM_KERNEL_POINTER_SIGNIFICANT_BITS  37
+-#define VM_MIN_KERNEL_ADDRESS   ((vm_address_t) 0xffffffe000000000ULL)
++/*
++ * LINUX64 (xnulinux), XNU_GRANULE=16k: the kernel's range 64 GiB lower than a 4 KB kernel's, the whole layout shifted. On a 16 KB
++ * host a level-1 entry maps 64 GiB, and Linux's fixmap and PCI I/O hold the top one (from 0xfffffff000000000): the range is
++ * L1[2045..2046], which Linux leaves empty, and xnu.ko installs XNU's entries for it there.
++ */
++#define VM_MIN_KERNEL_ADDRESS   ((vm_address_t) 0xffffffd000000000ULL)
+ #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR) */
+-#define VM_MAX_KERNEL_ADDRESS   ((vm_address_t) 0xfffffffbffffffffULL)
++#define VM_MAX_KERNEL_ADDRESS   ((vm_address_t) 0xffffffebffffffffULL)
+ 
+ #endif // ARM_LARGE_MEMORY
+ 
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 0d7e976..3cdc749 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -22,7 +22,12 @@
+ #define __ARM_VFP__               4
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
+-#define __ARM64_PMAP_SUBPAGE_L1__ 1
++/*
++ * LINUX64 (xnulinux), XNU_GRANULE=16k: the 16 KB translation granule of a 16 KB host (Asahi), as Apple's own kernels have it, and
++ * a full-size level-1 root (no sub-page L1): T0SZ and T1SZ are 17, a 47-bit space walked from a 2048-entry L1 table, the
++ * host's own TTBR1 L1 layout.
++ */
++#define __ARM_16K_PG__            1
+ 
+ /* Explicit native ARMv8.1+ bring-up; the original A53 target has no PAN. */
+ #if defined(XNU_NATIVE_PAN) && XNU_NATIVE_PAN

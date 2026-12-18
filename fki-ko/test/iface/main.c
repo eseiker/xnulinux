@@ -128,6 +128,7 @@ static void t_enter(void)
 	u64 k0[2] = {}, k1[2] = {};
 
 	CHECK(fki_version() == FKI_VERSION, "fki_version() = %d, fki.h is version %d", fki_version(), FKI_VERSION);
+	CHECK(fki_page_shift() == PAGE_SHIFT, "fki_page_shift() = %u: Linux's pages are %lu KiB", fki_page_shift(), PAGE_SIZE >> 10);
 	CHECK(!(caps & (FKI_CAP_EL0 | FKI_CAP_HIGH_WINDOW)) && !!(caps & FKI_CAP_PAC) == pac,
 	      "fki_caps() = %#lx: a native host (Linux at EL%d), per-context pointer authentication keys %s (this CPU has %s)",
 	      caps, is_kernel_in_hyp_mode() ? 2 : 1, caps & FKI_CAP_PAC ? "offered" : "not offered", pac ? "them" : "none");
@@ -1023,8 +1024,9 @@ static void t_fp(void)
  * memory reads back what Linux's own map of it holds (and the other way). In the host's granule: 4K (an L1 entry maps
  * 1 GiB, L2 blocks are 2 MiB, 512 entries a table) or 16K (64 GiB, 32 MiB, 2048 entries).
  */
-#define XNU_KVA_LO 0xffffffe000000000UL	/* xnu-ko's XNU_VA_LO..XNU_VA_HI */
-#define XNU_KVA_HI 0xfffffffc00000000UL
+/* xnu-ko's XNU_VA_LO..XNU_VA_HI for the host's granule: a 16 KB kernel's range is 64 GiB lower (Linux holds L1[2047]) */
+#define XNU_KVA_LO (PAGE_SHIFT == 14 ? 0xffffffd000000000UL : 0xffffffe000000000UL)
+#define XNU_KVA_HI (PAGE_SHIFT == 14 ? 0xffffffec00000000UL : 0xfffffffc00000000UL)
 static void t_window(void)
 {
 	const unsigned int bits = PAGE_SHIFT - 3, l1_shift = PAGE_SHIFT + 2 * bits, l2_shift = PAGE_SHIFT + bits;

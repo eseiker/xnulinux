@@ -28,6 +28,14 @@ case ${XNU_ASSERTIONS:-1} in
   0) PATCHES+=("$P/options/no-assertions.patch") ;;
   *) echo "XNU_ASSERTIONS=$XNU_ASSERTIONS: 0 or 1" >&2; exit 1 ;;
 esac
+# XNU_GRANULE=16k: the kernel for a 16 KB host (xnu-patches/options/16k-granule.patch), linked 64 GiB lower
+# (scripts/free-kc/layout.json's link_address, which kernel-slots.py and free-kc/build.sh read from XNU_GRANULE too)
+export XNU_GRANULE=${XNU_GRANULE:-4k}
+case $XNU_GRANULE in
+  4k) ;;
+  16k) PATCHES+=("$P/options/16k-granule.patch") ;;
+  *) echo "XNU_GRANULE=$XNU_GRANULE: 4k or 16k" >&2; exit 1 ;;
+esac
 FILES=$(cat $T/.linux64-patched 2>/dev/null; grep -h '^+++ b/' "${PATCHES[@]}" | sed 's|^+++ b/||')
 SNAP=$(mktemp -d)
 for f in $FILES; do [ -e $T/$f ] && mkdir -p $SNAP/$(dirname $f) && cp -p $T/$f $SNAP/$f; done
@@ -52,6 +60,18 @@ mirror "$P"/corecrypto/include/corecrypto $T/EXTERNAL_HEADERS/corecrypto
 mirror "$P"/corecrypto/kernel $T/osfmk/xnulinux_crypto
 # the measuring link, without slots (k27/segaddrs.sh is this script's output): slots left from an earlier kernel can be too
 # small for this one, and ld stops on them. The measured kernel is moved aside, where nothing packages it
+# macOS-DroidVM's kernel build links at fixed addresses (ARM64_LINK_ADDR, VM_KERNEL_LINK_ADDRESS in the kernel, and
+# ARM64_PLKSEG_ADDR 48 MiB below it): set them to this granule's link address
+python3 -c '
+import json, os, re, sys
+link = int(json.load(open(sys.argv[1]))["link_address"][os.environ["XNU_GRANULE"]], 16)
+path = sys.argv[2]; text = open(path).read()
+new = re.sub(r"ARM64_LINK_ADDR=0x[0-9a-f]+ ARM64_PLKSEG_ADDR=0x[0-9a-f]+",
+             f"ARM64_LINK_ADDR={link:#x} ARM64_PLKSEG_ADDR={link - 0x3000000:#x}", text)
+if new.count("ARM64_LINK_ADDR=") != 1:
+    sys.exit(f"{path}: no single ARM64_LINK_ADDR=... ARM64_PLKSEG_ADDR=... to set")
+open(path, "w").write(new)
+' "$POC/scripts/free-kc/layout.json" k27/x12377/build-kernel.sh
 : > k27/segaddrs.sh
 t=$SECONDS; JOBS=12 bash k27/build-kernel27.sh 2>&1 | tail -15; echo "kernel: $((SECONDS - t)) s"
 mv out/k27/kernel-k27.macho out/k27/kernel-measure.macho
