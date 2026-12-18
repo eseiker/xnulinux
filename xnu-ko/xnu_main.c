@@ -2484,7 +2484,8 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		 * XNU's user half starts as Linux's TTBR0. Its TCR stays Linux's (T0SZ 16, 4-level): an XNU user pmap's
 		 * hardware root (hw_ttep) is an L0 table, by itself with 4 KiB pages and, with 16 KiB ones, a table whose
 		 * first entry points at the pmap's L1 (ttep). (With T0SZ 17 for the latter, XNU's own, the hardware took that
-		 * L0 table for the L1 one: every user address faulted again after vm_fault had resolved it.)
+		 * L0 table for the L1 one: every user address faulted again after vm_fault had resolved it.) Linux with 16 KiB
+		 * pages and a 47-bit VA has T0SZ 17 itself, so XNU's world sets 16 and does not take Linux's.
 		 */
 		unsigned long long tcr, ttbr0;
 		__asm__ volatile("mrs %0, tcr_el1" : "=r"(tcr));
@@ -2495,7 +2496,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		 * pmap's cached table walk (the exec'd child's stack L2) served the parent: a translation fault that repeats
 		 * after vm_fault. The world switch drops the local TLB both ways, so the two ASID spaces never mix.
 		 */
-		xnu_W.xnu_tcr = tcr & ~(1ULL << 22);
+		xnu_W.xnu_tcr = (tcr & ~((1ULL << 22) | 0x3fULL)) | 16;	/* A1 off; T0SZ 16 */
 		xnu_W.xnu_ttbr0 = ttbr0;
 	}
 	a_cpu_entry = macho_sym(&img, "_linux64_cpu_entry");

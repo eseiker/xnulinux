@@ -99,6 +99,7 @@ jobs:
           - { layout: 16k-48, kc: 16k, cpus: 1 }
           - { layout: 16k-48, kc: 16k, cpus: 2 }
           - { layout: 16k-47, kc: 16k, cpus: 1 }
+          - { layout: 16k-47, kc: 16k, cpus: 2 }
           - { layout: 16k-48, kc: 4k, cpus: 1 }
           - { layout: 4k-48, kc: 16k, cpus: 1 }
     steps:
