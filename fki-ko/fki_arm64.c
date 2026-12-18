@@ -31,7 +31,6 @@
 #include <asm/stacktrace.h>
 #include <asm/sysreg.h>
 #include <asm/tlbflush.h>
-#include <asm/virt.h>
 
 unsigned long fki_caps(void)
 {
@@ -837,9 +836,14 @@ int fki_arch_init(void)
 	int cpu;
 
 	/*
+	 * Linux at EL2 with VHE (a bare-metal kernel, HCR_EL2.{E2H,TGE} = {1,1}) is a host like one at EL1. The foreign
+	 * kernel is entered at Linux's own exception level and is built for EL1, and VHE is what makes that hold: its
+	 * *_EL1 accesses (TTBR0, TCR, SCTLR, VBAR, ELR, SPSR, ESR, FAR) reach the EL2 registers of the EL2&0 regime Linux
+	 * runs in, the AP*KEY_EL1 registers are that regime's keys, TLBI ...E1 applies to it, and an exception from EL0
+	 * comes to EL2. EL1 registers with no EL2 counterpart (TPIDR_EL1, SP_EL1, ACTLR_EL1) hold a loaded KVM vCPU's state
+	 * there: neither side touches them (xnu-ko/world.S, the LINUX64 machine layer).
+	 *
 	 * These hosts are refused here, before a foreign kernel can be started on them (docs/hosted-service.md, 2.1):
-	 * - Linux at EL2, a bare-metal kernel with VHE. The foreign kernel is entered at Linux's own exception level and is
-	 *   built for EL1. kvm-arm.mode=nvhe on the command line keeps Linux at EL1; a guest is always there.
 	 * - no pointer authentication. fki_enter() switches the keys whatever fki_caps() said: without FEAT_PAuth (or with
 	 *   it hidden from this kernel) those registers are an undefined instruction, taken in the kernel with interrupts
 	 *   off on the first entry.
@@ -857,10 +861,6 @@ int fki_arch_init(void)
 	if (cpuid_feature_extract_unsigned_field(read_sysreg_s(SYS_ID_AA64MMFR3_EL1), ID_AA64MMFR3_EL1_TCRX_SHIFT) &&
 	    (read_sysreg_s(SYS_TCR2_EL1) & FKI_TCR2_PIE)) {
 		pr_err("fki: stage 1 permission indirection (FEAT_S1PIE) is on, and a foreign kernel's descriptors use the permission bits it reinterprets\n");
-		return -ENODEV;
-	}
-	if (is_kernel_in_hyp_mode()) {
-		pr_err("fki: Linux runs at EL2 (VHE) here and a foreign kernel needs it at EL1: boot with kvm-arm.mode=nvhe, or use a guest\n");
 		return -ENODEV;
 	}
 	if (!system_supports_address_auth()) {

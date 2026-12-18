@@ -23,6 +23,7 @@
 #include <asm/esr.h>
 #include <asm/ptrace.h>
 #include <asm/sysreg.h>
+#include <asm/virt.h>
 #include "fki.h"
 
 static char *t = "", *path = "", *dev = "", *blob = "";
@@ -128,8 +129,8 @@ static void t_enter(void)
 
 	CHECK(fki_version() == FKI_VERSION, "fki_version() = %d, fki.h is version %d", fki_version(), FKI_VERSION);
 	CHECK(!(caps & (FKI_CAP_EL0 | FKI_CAP_HIGH_WINDOW)) && !!(caps & FKI_CAP_PAC) == pac,
-	      "fki_caps() = %#lx: a host at EL1, per-context pointer authentication keys %s (this CPU has %s)",
-	      caps, caps & FKI_CAP_PAC ? "offered" : "not offered", pac ? "them" : "none");
+	      "fki_caps() = %#lx: a native host (Linux at EL%d), per-context pointer authentication keys %s (this CPU has %s)",
+	      caps, is_kernel_in_hyp_mode() ? 2 : 1, caps & FKI_CAP_PAC ? "offered" : "not offered", pac ? "them" : "none");
 	if (pac) {
 		k0[0] = read_sysreg_s(SYS_APIAKEYLO_EL1);
 		k0[1] = read_sysreg_s(SYS_APIAKEYHI_EL1);
@@ -963,7 +964,9 @@ static void t_fault(void)
 	CHECK(flt.calls == 1 && flt.far == 0x10 && flt.pc == (unsigned long)ifacetest_peek_insn && flt.x0 == 0x10 && ESR_ELx_EC(flt.esr) == ESR_ELx_EC_DABT_CUR,
 	      "a load from address 0x10 in the registered range, inside fki_enter(): the handler was called %lu time(s) with far %#lx, esr %#lx, pc %s the load, x0 %#lx",
 	      flt.calls, flt.far, flt.esr, flt.pc == (unsigned long)ifacetest_peek_insn ? "at" : "NOT at", flt.x0);
-	CHECK((flt.pstate & (PSR_MODE_MASK | PSR_I_BIT)) == (PSR_MODE_EL1h | PSR_I_BIT), "fki_regs_pstate() = %#lx: EL1 with its interrupts off", flt.pstate);
+	/* the foreign code runs at Linux's own exception level: EL2 on a VHE host */
+	CHECK((flt.pstate & (PSR_MODE_MASK | PSR_I_BIT)) == ((is_kernel_in_hyp_mode() ? PSR_MODE_EL2h : PSR_MODE_EL1h) | PSR_I_BIT),
+	      "fki_regs_pstate() = %#lx: EL%d (Linux's own) with its interrupts off", flt.pstate, is_kernel_in_hyp_mode() ? 2 : 1);
 	CHECK(r == 0x600d, "after it the code went on where fki_regs_set_pc() said, with the register fki_regs_set_reg() wrote: %#lx (to be 0x600d)", r);
 	fki_fault_unregister();
 

@@ -33,9 +33,9 @@ None of it is Apple's, and every artifact comes with its source.
 | on Mac hosts | `scripts/krun-vm.sh`, `install-krun-agent.sh`, krunkit (Apache-2.0) | | the Linux VM with virtio-gpu Venus; a launchd agent keeps it running |
 
 The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested). It must use 4 KiB pages and 48-bit virtual
-addresses (`arm64.nolva` on a kernel that would use `FEAT_LPA2`). The CPU needs PAC (`FEAT_PAuth`), and Linux must run
-at EL1, not as a bare-metal VHE kernel at EL2 (`kvm-arm.mode=nvhe` on a DGX Spark). `fki.ko` refuses to load at EL2 or
-without PAC. The module rejects active 52-bit addressing (`TCR_EL1.DS`) or stage 1 permission indirection
+addresses (`arm64.nolva` on a kernel that would use `FEAT_LPA2`). The CPU needs PAC (`FEAT_PAuth`). Linux runs at EL1, or
+as a bare-metal VHE kernel at EL2, where the hosted kernel's EL1 register accesses reach the EL2 registers of the regime
+Linux runs in. `fki.ko` refuses to load without PAC. The module rejects active 52-bit addressing (`TCR_EL1.DS`) or stage 1 permission indirection
 (`TCR2_EL1.PIE`). It reads `TCR2_EL1` only on CPUs that implement it.
 
 ### 2.2 The kernel kit
@@ -107,7 +107,7 @@ arm64e slices and both Vulkan drivers. The user's disk script installs the bundl
    ```
    Run it as the user the service is to run as. The service has no terminal, so that user needs sudo without a
    password (a `NOPASSWD` rule), or run the installer as root.
-5. **Isolation.** The hosted kernel runs at EL1 inside the Linux kernel, so a hosted system that is compromised owns
+5. **Isolation.** The hosted kernel runs at Linux's own exception level inside the Linux kernel, so a hosted system that is compromised owns
    that Linux. **The tenant boundary is the VM (or the machine), never the Linux.** Run one Linux VM per tenant, with one
    hosted system in it. Never run two users' hosted systems in one Linux.
 
