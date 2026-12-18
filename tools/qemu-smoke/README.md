@@ -3,7 +3,7 @@
 
 No Apple hardware and no Apple binaries: `qemu-system-aarch64 -M virt` with `-cpu max` (PAC), Linux at EL1
 (`virtualization=off`) or at EL2 with VHE (`virtualization=on`), and the collection without Apple's kexts
-(`kc-free.bin`, `scripts/free-kc/build.sh`, with `XNU_GRANULE=4k` or `16k`). `.github/workflows/qemu-smoke.yml` runs them on `asahi/**` branches.
+(`kc-free.bin`, `scripts/free-kc/build.sh`, with `XNU_PAGE=4096` or `16384`). `.github/workflows/qemu-smoke.yml` runs them on `asahi/**` branches.
 
 | Script | What |
 |---|---|

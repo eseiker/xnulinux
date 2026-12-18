@@ -4,8 +4,8 @@
 # build-kernel.sh), the kernel collection KC (kc-free.bin: no Apple binaries), and a GPT disk with one journaled HFS+
 # partition whose /sbin/launchd is launchd.c. XNU boots from that disk and runs launchd at EL0, which prints EL0HELLO
 # lines; each of them must appear at both exception levels when KC's kernel was built for the guest kernel's translation
-# granule (XNU_GRANULE), and xnu.ko must refuse it when it was not.
-#   run-xnu.sh KDIR KC 4k|16k WORK [CPUS (1)]        (4k|16k: the XNU_GRANULE KC was built with)
+# page size (XNU_PAGE), and xnu.ko must refuse it when it was not.
+#   run-xnu.sh KDIR KC 4k|16k WORK [CPUS (1)]        (4k|16k: the XNU_PAGE KC was built with, 4096 or 16384)
 # Needs clang, ld64.lld (LD64 to name it), mkfs.hfsplus, sgdisk and cpio. The init program is built with $CC (default cc).
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd); P=$(cd "$D/../.." && pwd)

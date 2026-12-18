@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# This branch's hosted kernel and kc-free.bin for both translation granules (XNU_GRANULE 4k and 16k; no Apple binaries:
+# This branch's hosted kernel and kc-free.bin for both page sizes (XNU_PAGE 4096 and 16384; no Apple binaries:
 # no kernelcache is fetched), and QEMU checks of them with Linux at EL1 and at EL2 (VHE) on 4 KB and 16 KB kernels
 # (tools/qemu-smoke): fki's interface test, and a hosted XNU that boots from an HFS+ disk and runs a static launchd at
 # EL0, or is refused when its granule is not the host's.
@@ -54,9 +54,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        granule: [4k, 16k]
+        include:
+          - { granule: 4k, page: 4096 }
+          - { granule: 16k, page: 16384 }
     env:
-      XNU_GRANULE: ${{ matrix.granule }}
+      XNU_PAGE: ${{ matrix.page }}
     steps:
       - uses: actions/checkout@v4
         with:
