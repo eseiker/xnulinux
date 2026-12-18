@@ -303,9 +303,13 @@ What it took beside the tables:
 - The user address space is 47 bits, as with 4K pages: with the 39 bits of XNU's 16K configuration by itself, nano
   malloc could not reserve its zone (`nano zone abandoned due to inability to reserve vm space`).
 
-Not run with 16K pages: `fki-ko/test` and `xnu-ko/test` (the first needs its test modules built on the host as
-well), more than two CPUs, the GPU bridge, a macOS 27 disk, the collection without Apple's kexts (`scripts/free-kc`,
-made at the 16K kernel's link address), and an EL0 host.
+In QEMU (`tools/qemu-smoke`, run by `.github/workflows/qemu-smoke.yml`), with Linux at EL1 and at EL2 on 16K kernels
+of 48 and of 47 bits: `fki-ko/test/iface` (enter, cpus, mem, window, fault, undef) passes, and a 16K kernel with the
+collection without Apple's kexts (`scripts/free-kc`, made at the 16K kernel's link address) boots from an HFS+ disk and
+runs a static `launchd` at EL0 that forks and reaps its child, on one CPU and two. `xnu-ko/test` has 16K cases.
+
+Not run with 16K pages: more than two CPUs on hardware, the GPU bridge, a macOS 27 disk, the collection without
+Apple's kexts on hardware, a 47-bit 16K kernel on hardware, and an EL0 host.
 
 ## Linux at EL2
 
