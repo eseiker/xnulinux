@@ -27,7 +27,8 @@ LAYOUT = {'segments': [['__TEXT', '0x0', '0x4000', 1, None], ['__PRELINK_TEXT', 
                        ['__DATA_CONST', '0x20000', '0x10000', 1, None], ['__TEXT_EXEC', '0x30000', '0x10000', 5, None],
                        ['__PRELINK_INFO', '0x40000', '0x8000', 3, '__info'], ['__DATA', '0x48000', '0x10000', 3, None],
                        ['__LINKEDIT', '0x58000', '0x8000', 1, None]],
-          'kernel_header': '0x4000', 'kernel_linkinfo': ['0x58000', '0x4000'], 'kernel_linkedit': '0x60000'}
+          'kernel_header': '0x4000', 'kernel_linkinfo': ['0x58000', '0x4000'], 'kernel_linkedit': '0x60000',
+          'link_address': {'4k': '0xfffffff007004000', '16k': '0xffffffe007004000'}}
 KPI = {'BSDKernel': 'com.apple.kpi.bsd', 'MACFramework': 'com.apple.kpi.dsep', 'IOKit': 'com.apple.kpi.iokit',
        'Libkern': 'com.apple.kpi.libkern', 'Mach': 'com.apple.kpi.mach', 'Private': 'com.apple.kpi.private',
        'Unsupported': 'com.apple.kpi.unsupported'}

@@ -58,6 +58,11 @@ if [ -n "$s" ] && [ -e k27/fail-at-slots ]; then echo "ld: the link at the slots
 echo "kernel linked with: $s" > out/k27/kernel-k27.macho; echo "kernel built"
 EOF
 echo 'stale slots of an earlier kernel' > "$D/k27/segaddrs.sh"	# what an earlier build left: non-empty, too small now
+# macOS-DroidVM's kernel build script: the script sets the link addresses on its link line, and nothing else of it is read
+mkdir -p "$D/k27/x12377"
+LINK4K='  ARM64_LINK_ADDR=0xfffffff007004000 ARM64_PLKSEG_ADDR=0xfffffff004004000 \'
+LINK16K='  ARM64_LINK_ADDR=0xffffffe007004000 ARM64_PLKSEG_ADDR=0xffffffe004004000 \'
+printf '%s\n' 'cd $X' "$LINK4K" '  bash build.sh' > "$D/k27/x12377/build-kernel.sh"
 cat > "$D/scripts/build-native-kext.py" <<'EOF'
 import os, sys
 d = 'out/x12377/native-kexts/' + sys.argv[1]; os.makedirs(d, exist_ok=True)
@@ -123,6 +128,28 @@ check "without it again: only the series is applied, and the file the option cha
   eval '[ "$s" = 0 ] && [ "$(grep -c "^applied " "$T/out")" = 1 ] && grep -qx "int b;" "$X/bsd/b.c" && grep -qx "int a = 1;" "$X/bsd/a.c"'
 XNU_ASSERTIONS=yes /bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
 check 'XNU_ASSERTIONS with another value is an error that names it' eval '[ "$s" != 0 ] && grep -q "XNU_ASSERTIONS=yes: 0 or 1" "$T/out"'
+[ $FAILED = 0 ] || sed 's/^/    | /' "$T/out"
+
+# XNU_GRANULE=16k: its option patch after the series, and the kernel linked at layout.json's 16k address; 4k (the default)
+# again: the tree and the link line as they were
+cat > "$P/xnu-patches/options/16k-granule.patch" <<'EOF'
+--- a/bsd/b.c
++++ b/bsd/b.c
+@@ -1 +1 @@
+-int b;
++int b = 16;
+EOF
+XNU_GRANULE=16k /bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check 'XNU_GRANULE=16k: the script ends well, the series applied and the option after it' \
+  eval '[ "$s" = 0 ] && [ "$(grep "^applied " "$T/out" | tr "\n" " ")" = "applied 0001-a.patch applied 16k-granule.patch " ]'
+check '... both in the tree' eval 'grep -qx "int a = 1;" "$X/bsd/a.c" && grep -qx "int b = 16;" "$X/bsd/b.c"'
+check '... and the kernel is linked 64 GiB lower, the rest of the build script as it was' \
+  [ "$(cat "$D/k27/x12377/build-kernel.sh")" = "$(printf '%s\n' 'cd $X' "$LINK16K" '  bash build.sh')" ]
+/bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check 'the default granule again: the option is gone from the tree and the link line is the 4k one' \
+  eval '[ "$s" = 0 ] && grep -qx "int b;" "$X/bsd/b.c" && grep -qxF -- "$LINK4K" "$D/k27/x12377/build-kernel.sh"'
+XNU_GRANULE=64k /bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check 'XNU_GRANULE with another value is an error that names it' eval '[ "$s" != 0 ] && grep -q "XNU_GRANULE=64k: 4k or 16k" "$T/out"'
 [ $FAILED = 0 ] || sed 's/^/    | /' "$T/out"
 
 rm -rf "$D/out/x12377" "$VM/lib/firmware/xnu"; echo kernelcache > "$D/out/kc/kc27.bin"
