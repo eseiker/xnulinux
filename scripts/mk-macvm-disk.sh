@@ -119,6 +119,7 @@ for d in $devs; do
   hdiutil detach "$d" >/dev/null
 done
 mkdir -p "$W"
+echo "cloning $SRC to $IMG (an APFS clone: at once on the same volume, a full copy of $(du -h "$SRC" | cut -f1) elsewhere)"
 if [ -n "$STAGE_DIR" ]; then
   cp -c "$SRC" "$IMG"	# an APFS clone of the installed disk: the installed one stays pristine
 else
@@ -127,6 +128,7 @@ else
   mv -f "$IMG_TMP" "$IMG"
   IMG_TMP=""
 fi
+echo "attaching it"
 DEV=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount "$IMG" 2>/dev/null | awk '/GUID_partition_scheme/{print $1}')
 sleep 3	# the containers' synthesized disks appear after the attach returns
 vol() {	# the APFS volume named $1 in the main container of this image (the names the installer gives)
@@ -235,6 +237,7 @@ PY
 # AppleImage4 makes out of iBoot's boot object manifests; a hosted boot has neither, so the images' trees are copied in.
 CX=$(ls -d "$W"/preboot/*/cryptex1/current | head -1)
 for c in OS:os App:app; do
+  echo "cryptex ${c%%:*}: its files into Preboot (many small files through the image: minutes)"
   mkdir -p "$W/cx"; hdiutil attach -readonly -nobrowse -mountpoint "$W/cx" "$CX/${c#*:}.dmg" >/dev/null; attached "$W/cx"
   sudo -n rm -rf "$W/preboot/Cryptexes/${c%%:*}"; sudo -n mkdir -p "$W/preboot/Cryptexes/${c%%:*}"
   sudo -n ditto "$W/cx" "$W/preboot/Cryptexes/${c%%:*}"
@@ -252,6 +255,7 @@ if [ "${MERGE_OS_CRYPTEX:-1}" = 1 ]; then
   if sudo -n mount -t apfs -o rw,nobrowse "/dev/$SYS" "$W/sysrw"; then
     mounted "$W/sysrw"
     hdiutil attach -readonly -nobrowse -mountpoint "$W/cx" "$CX/os.dmg" >/dev/null; attached "$W/cx"
+    echo "the OS cryptex's files into the system volume (the longest step)"
     for d in usr/lib usr/libexec usr/bin usr/sbin usr/share System/iOSSupport; do
       [ -d "$W/cx/$d" ] && sudo -n mkdir -p "$W/sysrw/$d" && sudo -n cp -Rpn "$W/cx/$d/." "$W/sysrw/$d/" 2>/dev/null || true	# cp -n exits 1 when it skips files
     done
