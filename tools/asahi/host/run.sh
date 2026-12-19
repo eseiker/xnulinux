@@ -88,6 +88,14 @@ fi
 [ -e "$H/run/firmware-path.was" ] || cat /sys/module/firmware_class/parameters/path > "$H/run/firmware-path.was"
 printf %s "$H/fw" > /sys/module/firmware_class/parameters/path
 
+# xnu0, the hosted system's link, is no network of the host's: NetworkManager takes every new Ethernet device as soon as
+# it appears, asks it for DHCP and reports a failed connection. Told before fki.ko makes it, until the next boot
+# (/etc/NetworkManager/conf.d with the same line: for good)
+if command -v nmcli > /dev/null && [ -d /run/NetworkManager ]; then
+  mkdir -p /run/NetworkManager/conf.d
+  printf '[keyfile]\nunmanaged-devices=interface-name:xnu0\n' > /run/NetworkManager/conf.d/xnulinux.conf
+  nmcli general reload conf || echo "NetworkManager did not reload its configuration: it may take xnu0" >&2
+fi
 if [ -d /sys/module/fki ] && [ -n "$CARVE" ] && [ "$(cat /sys/module/fki/parameters/carve_mb)$(cat /sys/module/fki/parameters/reserve_mb)" = 00 ]; then rmmod fki; fi
 if [ -n "${RESERVE_MB:-}" ] && [ ! -d /sys/module/fki ]; then
   # the area holds Linux's movable pages until fki.ko takes it: the page cache out first, and again when a page in it
@@ -102,12 +110,6 @@ if [ -n "${RESERVE_MB:-}" ] && [ ! -d /sys/module/fki ]; then
   done
 fi
 [ -d /sys/module/fki ] || insmod "$H/fki.ko" cpu_list="$CPU_LIST" $CARVE
-# xnu0, the hosted system's link, is no network of the host's: NetworkManager, which takes every new Ethernet device,
-# would ask it for DHCP and report a failed connection each time (unmanaged-devices=interface-name:xnu0 in
-# /etc/NetworkManager/conf.d keeps it away from the start)
-if command -v nmcli > /dev/null && [ "$(nmcli -g GENERAL.STATE device show xnu0 2>/dev/null)" != "10 (unmanaged)" ]; then
-  nmcli device set xnu0 managed no || echo "NetworkManager did not take xnu0 as unmanaged: it may report a failed connection" >&2
-fi
 journalctl -k -b -q --no-pager -o cat --since "-10s" | grep '^fki:' || true
 
 # GPU=auto: the bridge's Linux end (./drm/xnudrmd, with virglrenderer on the host's render node) before xnu.ko, off

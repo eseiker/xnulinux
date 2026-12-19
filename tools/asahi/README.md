@@ -148,8 +148,9 @@ screen is written). The desktop is there about a minute after `started`. The scr
   a macOS 27 disk, whose frameworks a padded user-client structure (`linux64_uc_pad=1`) does not fit.
 
 `fki.ko` brings up `xnu0`, the hosted system's link, which NetworkManager takes for a network of the host's and reports
-as a failed connection. `run.sh` sets it unmanaged when it loads `fki.ko`; to keep NetworkManager away from it for
-good, `/etc/NetworkManager/conf.d/xnulinux.conf` with `[keyfile]` and `unmanaged-devices=interface-name:xnu0`.
+as a failed connection. `run.sh` tells it to leave `xnu0` alone before loading `fki.ko`, until the next boot
+(`/run/NetworkManager/conf.d`); for good, the same `[keyfile]` and `unmanaged-devices=interface-name:xnu0` in
+`/etc/NetworkManager/conf.d/xnulinux.conf`.
 
 Stop the hosted system before the Mac sleeps, reboots or the guest is started: nothing else ends it cleanly.
 
