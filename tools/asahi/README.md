@@ -109,6 +109,12 @@ the same in each case (`view.sh`, below).
     build) and `gpu/xnu-cpu-metal/patches/metal2vulkan/0009`. In the running system, from its console:
     `touch /Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` (Honeykrisp orders a tile's reads without saying so
     in a way the Metal layer knows; without the file WindowServer ends a second after the login).
+  - Honeykrisp with `gpu/honeykrisp/patches` (Mesa 26.3.1), for `xnudrmd` alone: in a Fedora toolbox,
+    `bash gpu/honeykrisp/build.sh` installs it into `~/xnuvm/host/mesa` and checks that a rasterization-ordered input
+    attachment read compiles to a read of the tile. Fedora's Honeykrisp reads every input attachment as a texture in
+    memory, so overlapping fragments of one draw read the pixel as it was before the draw: macOS's icons came out as
+    the triangle fans their paths are filled with, and translucent layers flickered. `run.sh` points `xnudrmd` at it
+    (`VK_DRIVER_FILES`) when it is there; the desktop's other Vulkan programs keep the system's.
   - `run.sh` starts `xnudrmd` before `xnu.ko`, on the cores the hosted system does not have, and says
     `xnudrmd: serving virglrenderer (Venus)`; its log is `run/xnudrmd.log`. In the hosted system
     `Virtio-GPU Venus (Apple M1 Pro (G13S C0))` is the device.
@@ -438,8 +444,12 @@ Animation's `Metal failed to build render pipeline`). Honeykrisp has neither, an
 `dynamicRenderingLocalRead`. `gpu/xnu-cpu-metal/patches/metal2vulkan/0009` takes such a device for one that orders
 the read when `METAL2VULKAN_TILE_ORDERED_INPUTS=1`, which the plugin sets where the file
 `/Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` exists. With it the login goes through and the desktop is drawn
-on the GPU (17 clients of `xnudrmd`, a render process each). Whether the GPU orders the overlapping fragments of one
-draw was not tested, nor how fast any of it is; the desktop picture is the plain yellow of the CPU renderer's runs.
+on the GPU (17 clients of `xnudrmd`, a render process each). The overlapping fragments of one draw are not ordered:
+Honeykrisp reads an input attachment as a texture in memory (`nir_lower_input_attachments`), and a barrier inside a
+render ends it, so a read sees earlier draws but not the same draw's fragments. Icons and translucent layers came out
+broken (`exact` and every other choice of `XnuCpuMetal.policy` alike); `gpu/honeykrisp/patches/0001` reads colour
+input attachments of rasterization-ordered pipelines from the tile instead, in the order the hardware keeps, and
+exposes `VK_EXT_rasterization_order_attachment_access`, with which the Metal layer needs no `tile-ordered-inputs`.
 
 ## Open
 

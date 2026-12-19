@@ -148,7 +148,10 @@ if [ "$GPU" = auto ]; then
   : > "$H/run/xnudrmd.log"
   HOSTCPUS=$(for c in $(seq 0 $(($(nproc --all) - 1))); do case ",$CPU_LIST," in *",$c,"*) ;; *) printf '%s,' "$c";; esac; done)
   PIN=(); [ -z "$HOSTCPUS" ] || PIN=(taskset -c "${HOSTCPUS%,}")	# XNU on every CPU: xnudrmd shares them
-  setsid nohup "${PIN[@]}" "$H/drm/xnudrmd" -v > "$H/run/xnudrmd.log" 2>&1 < /dev/null &
+  # Honeykrisp built with gpu/honeykrisp's patches, where gpu/honeykrisp/build.sh put it: for xnudrmd alone
+  ICD=(); for j in "$H"/mesa/share/vulkan/icd.d/asahi_icd.*.json; do [ -e "$j" ] && ICD=(env VK_DRIVER_FILES="$j"); done
+  [ ${#ICD[@]} = 0 ] || echo "xnudrmd on ${ICD[1]#VK_DRIVER_FILES=}"
+  setsid nohup "${ICD[@]}" "${PIN[@]}" "$H/drm/xnudrmd" -v > "$H/run/xnudrmd.log" 2>&1 < /dev/null &
   for _ in $(seq 1 100); do grep -q "xnudrmd: serving" "$H/run/xnudrmd.log" && break; sleep 0.1; done
   grep -q "xnudrmd: serving" "$H/run/xnudrmd.log" || { echo "xnudrmd did not start: $(tail -3 "$H/run/xnudrmd.log")" >&2; exit 1; }
   grep -E "xnudrmd: serving" "$H/run/xnudrmd.log" | tail -1
