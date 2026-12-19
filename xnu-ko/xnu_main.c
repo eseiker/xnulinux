@@ -2764,8 +2764,11 @@ static int __init xnu_init(void)
 	u64_t extra;
 	int err;
 
-	if (fki_version() != FKI_VERSION)
+	if (fki_version() != FKI_VERSION) {	/* a fki.ko of another build: rmmod fki, and load this build's */
+		logkv("xnu: fki.ko's FKI version", fki_version());
+		logkv("xnu: FKI version xnu.ko was built for", FKI_VERSION);
 		return -22;
+	}
 	pg_shift = fki_page_shift();
 	if (pg_shift != 12 && pg_shift != 14) { logkv("xnu: no kernel for this host's page size (its shift)", pg_shift); return -22; }
 	if (pg_shift == 14 && !vm16k) { logs("xnu: vm16k=0 (4 KB VM pages) on a host with 16 KB pages: its kernel has none"); return -22; }
