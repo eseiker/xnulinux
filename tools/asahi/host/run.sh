@@ -27,7 +27,15 @@ done
 . "$V/mac.conf"
 DISK=${DISK:-$V/mac.img}; [ -f "$DISK" ] || { echo "no disk at $DISK (DISK=)" >&2; exit 1; }
 CPUS=${CPUS:-2}; CPU_LIST=${CPU_LIST:-6,7}
-BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10 linux64_sandbox_lax=1 iomfb_set_block_debug=1 linux64_uc_pad=1 xnuinput_fixed_axes=1}
+# a disk older than the collection's macOS 27 (mac.conf's MACOS: 15.6.1 here before) takes four more ("A macOS 15 disk on
+# the 27.2 collection" in README.md): on a disk of its own macOS, linux64_uc_pad=1 pads the user-client structures that
+# its frameworks pass in the size they already have
+case ${MACOS:-} in
+  27*) OLD_MACOS= ;;
+  [0-9]*) OLD_MACOS="linux64_sandbox_lax=1 iomfb_set_block_debug=1 linux64_uc_pad=1 xnuinput_fixed_axes=1" ;;
+  *) echo "$V/mac.conf has no MACOS= (mk-macvm-disk.sh writes it): BOOTARGS= for this disk" >&2; [ -n "${BOOTARGS:-}" ] || exit 1 ;;
+esac
+BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10${OLD_MACOS:+ $OLD_MACOS}}
 # the screen: written FB_MS milliseconds apart (33), in memory (/dev/shm), where tools/hosted/xnu-view.py reads it
 FB=/dev/shm/xnu-fb.raw; FB_MS=${FB_MS:-33}
 mkdir -p "$H/run"; : > "$H/run/input"; rm -f "$H/run/fb.raw" "$FB"; : > "$FB"; ln -s "$FB" "$H/run/fb.raw"	# (removed first: in /dev/shm root may not open another user's file to create it)

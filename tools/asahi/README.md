@@ -144,7 +144,8 @@ screen is written). The desktop is there about a minute after `started`. The scr
 - **Without the window:** `tools/hosted/fb2png.py /dev/shm/xnu-fb.raw 1280 800 out.png` for a picture,
   `tools/hosted/xnu-input.py --file ~/xnuvm/host/run/input click 640 400 type hello` for input.
 - A disk older than the collection (macOS 15 on the 27.2 collection) needs the boot arguments of "A macOS 15 disk on
-  the 27.2 collection" below, which are `run.sh`'s defaults.
+  the 27.2 collection" below: `run.sh` adds them when `mac.conf`'s `MACOS` is older than 27, and leaves them out for
+  a macOS 27 disk, whose frameworks a padded user-client structure (`linux64_uc_pad=1`) does not fit.
 
 Stop the hosted system before the Mac sleeps, reboots or the guest is started: nothing else ends it cleanly.
 
