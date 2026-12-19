@@ -50,9 +50,14 @@ display shows macOS and its keyboards and pointers go to XnuInput. Ctrl-Alt-F<n>
 - `--output kms` copies the dump into a KMS dumb buffer; any KMS driver will do.
 - `--output gpu` shows the surfaces themselves: the output is taken as a Vulkan display (`VK_KHR_display`,
   `VK_EXT_acquire_drm_display`) and each frame is copied on the GPU from the hosted system's pages
-  (`VK_EXT_external_memory_host`) at the output's vertical sync.
+  (`VK_EXT_external_memory_host`, or, on a driver without it such as Asahi's Honeykrisp, as a dma-buf fki makes of
+  them, `XNU_HOSTCALL_FOREIGN_DMABUF`) at the output's vertical sync.
 - `--mode` asks for a display mode each time the VT is entered: `native` is the output's own, `WIDTHxHEIGHT[@2]` any
   other. A mode smaller than the output is shown at the largest whole factor that fits, centred.
+
+A multi-touch pad (a MacBook's under Asahi) is a pointer too: one finger moves it, two scroll, pressing the pad clicks,
+with two fingers on it the right button. The input devices stay open while the desktop has the screen (only not
+grabbed): the MacBook's pad refuses an open that comes after the compositor closed it.
 
 With NVIDIA's driver both outputs need `nvidia-drm` loaded with `modeset=1`. The hosted pointer's image is a layer of
 its own that is in neither the dump nor the surfaces: `xnu-vt` draws an arrow where it sent the pointer.
