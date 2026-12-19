@@ -216,10 +216,10 @@ panel's from the start.
   and makes its menu bar as high as the notch: 1512x982 points at twice the density, 32 of them the notch's
   (`NSScreen.safeAreaInsets`).
 - **Memory lent back to Linux.** On a `cma=` boot the hosted system can lend Linux what it does not need, and
-  `run.sh` starts `balloon.sh` to size it: macOS keeps all its memory while the host's `MemAvailable` stays between
-  `BALLOON_LOW_PCT` and `BALLOON_HIGH_PCT` percent of its `MemTotal` (4 and 10: 1311 and 3277 MiB of 32 GiB); below that the host asks for what brings it back to the
-  middle, above it gives back the rest (`run/balloon.log`). `kexts/XnuBalloon` moves by 256 MiB a second at most and
-  puts macOS first: it lends only while macOS's memory pressure is normal and a 16th of its memory stays in free,
+  `run.sh` starts `balloon.sh` to size it so that the two keep alike headroom: the host's `MemAvailable` and
+  what macOS has spare (`balloon_spare_mb`, its free, inactive and speculative pages) are moved towards each other
+  while they are more than `BALLOON_SLACK_PCT` (5) percent of the host's memory apart (`run/balloon.log`).
+  `kexts/XnuBalloon` moves by 256 MiB a second at most and puts macOS first: it lends only while macOS's memory pressure is normal and a 16th of its memory stays in free,
   inactive and speculative pages, and takes chunks back when the pressure rises or those fall under half of that,
   whatever it was asked. `balloon_lent_mb` says how much is lent. `BALLOON=off` leaves the size to the hand:
   `echo 2048 | sudo tee /sys/module/xnu/parameters/balloon_mb`, `echo 0` for it all back. Linux puts only movable

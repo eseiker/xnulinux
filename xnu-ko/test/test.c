@@ -1358,8 +1358,8 @@ static int shm_ops(void)
 	return bad;
 }
 /*
- * XNU's balloon (LINUX64_CALL_BALLOON): the target is balloon_mb's, what is lent and taken back is the host's answer,
- * and balloon_lent_mb counts what is lent.
+ * XNU's balloon (LINUX64_CALL_BALLOON): the target is balloon_mb's, the spare memory XNU reports with it is
+ * balloon_spare_mb's, what is lent and taken back is the host's answer, and balloon_lent_mb counts what is lent.
  */
 static long balloon_op(unsigned long long op, unsigned long long pa, unsigned long long len)
 {
@@ -1374,7 +1374,8 @@ static int balloon_ops(void)
 	int bad = 0;
 
 	balloon_mb = 3;
-	CK((n = balloon_op(LINUX64_BALLOON_TARGET, 0, 0)) == 3L << 20, "the target: %ld, not 3 MiB", n);
+	CK((n = balloon_op(LINUX64_BALLOON_TARGET, 5ULL << 20, 0)) == 3L << 20, "the target: %ld, not 3 MiB", n);
+	CK(balloon_spare_mb == 5, "balloon_spare_mb %lu, not the 5 MiB XNU reported", balloon_spare_mb);
 	CK((n = balloon_op(LINUX64_BALLOON_GIVE, 0x80000000ULL, 1 << 20)) == -14, "more than the reservation: %ld, not -EFAULT", n);
 	CK((n = balloon_op(LINUX64_BALLOON_GIVE, 0x80000000ULL, 1 << 18)) == 0 && host_lent == ~0ULL, "256 KiB lent: %ld, %#llx", n, host_lent);
 	CK((n = balloon_op(LINUX64_BALLOON_GIVE, 0x80001000ULL, 4096)) == -22, "a page lent twice: %ld, not -EINVAL", n);
@@ -2039,7 +2040,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "the console's input is what the host wrote to channel 0, which is not XNU's to open", c_console },
 	{ "XNU's channel: bytes each way, a ring that takes part of a write or none, the device closing and opening again", c_chan },
 	{ "XNU's shared memory: published as the host answers, withdrawn with the module", c_shm },
-	{ "XNU's balloon: the target as balloon_mb has it, pages lent and back as the host answers", c_balloon },
+	{ "XNU's balloon: the target as balloon_mb has it, XNU's spare memory kept, pages lent and back as the host answers", c_balloon },
 	{ "the host's events: XNU's channels' only, to XNU's memory at the return of any call on its CPU 0", c_events },
 	{ "a kernel without linux64_host_events is refused, and said", c_no_events },
 	{ "panic sets stop_run, commits stop, kicks other CPUs, and ends subsequent upcalls", c_panic_stops_all },
