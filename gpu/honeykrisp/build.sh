@@ -11,10 +11,12 @@ MESA=26.3.1
 PREFIX=${PREFIX:-$HOME/xnuvm/host/mesa}
 W=${W:-$HOME/w/honeykrisp}; mkdir -p "$W"; cd "$W"; W=$PWD
 # Honeykrisp's shader library (libagx) is compiled from OpenCL C at build time: clang, LLVM, libclc and the SPIR-V
-# translator besides Mesa's usual build tools
+# translator besides Mesa's usual build tools. Libraries by what they provide (pkgconfig(...)): their packages change
+# names between releases (libclc-devel is a subpackage of llvm from Fedora 45 on)
 sudo dnf install -y -q meson ninja-build gcc gcc-c++ python3-mako python3-pyyaml python3-packaging bison flex \
-  glslang libdrm-devel expat-devel zlib-devel libzstd-devel systemd-devel llvm-devel clang-devel libclc-devel \
-  spirv-llvm-translator-devel spirv-tools-devel vulkan-tools vulkan-loader-devel > /dev/null
+  glslang llvm-devel clang-devel 'pkgconfig(libclc)' 'pkgconfig(LLVMSPIRVLib)' 'pkgconfig(SPIRV-Tools)' \
+  'pkgconfig(libdrm)' 'pkgconfig(expat)' 'pkgconfig(zlib)' 'pkgconfig(libzstd)' 'pkgconfig(libudev)' \
+  'pkgconfig(vulkan)' vulkan-tools > /dev/null
 # (under another name until it is whole: an error page or a transfer cut short is not the tarball of the next run)
 [ -f mesa-$MESA.tar.xz ] || { curl -fsSLo mesa-$MESA.tar.xz.part https://archive.mesa3d.org/mesa-$MESA.tar.xz; mv mesa-$MESA.tar.xz.part mesa-$MESA.tar.xz; }
 rm -rf mesa && mkdir mesa && tar -C mesa --strip-components=1 -xf mesa-$MESA.tar.xz
