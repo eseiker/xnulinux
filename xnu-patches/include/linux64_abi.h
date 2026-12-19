@@ -23,7 +23,7 @@
 #ifndef _LINUX64_ABI_H_
 #define _LINUX64_ABI_H_
 
-#define LINUX64_ABI_VERSION 11	/* 11: linux64_page_shift, which the host reads from the image (10: linux64_stack_align) */
+#define LINUX64_ABI_VERSION 12	/* 12: LINUX64_CALL_BALLOON (11: linux64_page_shift, which the host reads from the image) */
 
 enum linux64_call {
 	LINUX64_CALL_KERNEL_TABLES  = 210,	/* boot: a1 = XNU's kernel L1 table; the host installs its kernel-range entries */
@@ -59,6 +59,7 @@ enum linux64_call {
 					 * negative errno into *a1 */
 	LINUX64_CALL_CHAN           = 824,	/* a1 = struct linux64_chan_req: one of the byte channels to the host's processes */
 	LINUX64_CALL_SHM            = 825,	/* a1 = struct linux64_shm_req: memory of XNU's for the host's processes to map */
+	LINUX64_CALL_BALLOON        = 826,	/* a1 = struct linux64_balloon_req: memory of XNU's lent to the host, and back */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
@@ -226,6 +227,26 @@ struct linux64_chan_req {
  * XNU's memory), -EBUSY (one is published).
  */
 struct linux64_shm_req {
+	__UINT64_TYPE__ pa;
+	__UINT64_TYPE__ len;
+	__INT64_TYPE__ result;
+};
+
+/*
+ * The balloon (LINUX64_CALL_BALLOON): memory XNU lends the host while it does not need it. LINUX64_BALLOON_TARGET:
+ * result is how many bytes the host wants lent (its user sets it; XNU lends or takes back towards it at its own pace).
+ * LINUX64_BALLOON_GIVE: the len bytes at physical address pa (whole pages, wired by the lender) are the host's until
+ * LINUX64_BALLOON_TAKE gives them back, zeroed; XNU touches none of them meanwhile. result: 0 or a negative errno of
+ * the host's: -EINVAL (not whole pages; some lent already, or not lent), -EFAULT (not XNU's memory), -EOPNOTSUPP (memory
+ * the host cannot take back: lend no more), -EBUSY (not now: again later).
+ */
+enum linux64_balloon_op {
+	LINUX64_BALLOON_TARGET = 0,
+	LINUX64_BALLOON_GIVE   = 1,
+	LINUX64_BALLOON_TAKE   = 2,
+};
+struct linux64_balloon_req {
+	__UINT64_TYPE__ op;
 	__UINT64_TYPE__ pa;
 	__UINT64_TYPE__ len;
 	__INT64_TYPE__ result;

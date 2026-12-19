@@ -139,6 +139,11 @@ minute after `started`. The screen is 1280x800 until another mode is asked for.
   the keyboard, GNOME's shortcuts go to the hosted system, and the Super key is its Command key; GNOME asks once
   whether the window may. Super+Alt+Left and Super+Alt+Right are not passed on: they give the shortcuts back, and
   are GNOME's own way to the next workspace, so the same keys go from Fedora to macOS and back.
+- **Memory lent back to Linux.** On a `cma=` boot the hosted system can lend Linux what it does not need:
+  `echo 2048 | sudo tee /sys/module/xnu/parameters/balloon_mb` asks for 2 GiB (`kexts/XnuBalloon` moves towards it by
+  256 MiB a second; `balloon_lent_mb` says how much is lent), `echo 0` asks for it all back. Linux puts only movable
+  pages (the page cache, processes' memory) in what it is lent.
+
 - **On a VT of its own.** `tools/hosted/xnu-vt` (`docs/display.md`) with `--output gpu` shows the hosted frames
   through Honeykrisp with no copy on the CPU, at the panel's refresh (120 Hz on an M2 Pro MacBook Pro), the pages
   imported as fki's dma-buf; `--mode native@2` gives macOS the panel's resolution at twice the density. Start it from
