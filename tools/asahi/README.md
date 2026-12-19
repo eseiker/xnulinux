@@ -319,8 +319,13 @@ of 48 and of 47 bits: `fki-ko/test/iface` (enter, cpus, mem, window, fault, unde
 collection without Apple's kexts (`scripts/free-kc`, made at the 16K kernel's link address) boots from an HFS+ disk and
 runs a static `launchd` at EL0 that forks and reaps its child, on one CPU and two. `xnu-ko/test` has 16K cases.
 
-Not run with 16K pages: more than two CPUs on hardware, the GPU bridge, a macOS 27 disk, the collection without
-Apple's kexts on hardware, a 47-bit 16K kernel on hardware, and an EL0 host.
+On a second machine, a MacBook Pro with an M2 Pro (32 GB) under a CentOS Stream 10 based Asahi kernel
+(`7.3.4-0.hs100.el10.aarch64+16k`, 16K pages, 48 bits, Linux at EL2): `fki-ko/test/iface` (enter, cpus, mem,
+window, fault, undef) passes, and `host/smoke.sh` with the collection without Apple's kexts runs `launchd` at EL0 on
+one CPU (Linux's CPU 8), to its fork, wait4 and halt.
+
+Not run with 16K pages: more than two CPUs on hardware, the GPU bridge, a macOS 27 disk, a 47-bit 16K kernel on
+hardware, and an EL0 host.
 
 ## Linux at EL2
 
