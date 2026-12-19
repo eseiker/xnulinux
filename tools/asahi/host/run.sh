@@ -7,13 +7,14 @@
 # run's files are in its run/.
 #   CPUS (2), CPU_LIST (6,7: two Firestorm cores), RAM_MB, BOOTARGS. CPU_LIST may name every CPU: XNU's CPU gives its
 #   Linux CPU back while it is idle, or preempted in user code, and at least every 2 ms in its kernel (docs/smp.md)
-#   RESERVE_MB (5888 on a cma= boot; 0: none)
+#   RESERVE_MB (on a cma= boot, the area less 256 MiB: 5888 of cma=6G; 0: none)
 #   DISK (../mac.img): the disk elsewhere, e.g. on a drive whose filesystem cannot hold this directory's links
 #   GPU=auto   the GPU bridge: drm/xnudrmd on the host's render node (off: the hosted system renders on its CPUs)
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for view.sh
 #   FB_MAX (3840x2400) the largest display mode xnu-vt --mode or fb_mode may ask for (a MacBook's panel: native@2)
 # The hosted system's memory, by what this boot's command line has (boot-once.sh):
-#   cma=6G@0x10180000000  fki.ko takes RESERVE_MB (5888) of that area when it loads; the Mac's GPU driver stays up
+#   cma=6G@0x10180000000  fki.ko takes RESERVE_MB (5888) of that area when it loads; the Mac's GPU driver stays up.
+#                         Any size does (cma=16G@...: 16128): Linux uses what the hosted system does not, for pages it can move
 #   mem=6G                the stretch of RAM Linux left out, as fki's carve-out; the Mac's GPU driver does not come up
 #   neither               2 GiB asked of Linux in one piece, which a desktop that has run for a while does not have
 set -euo pipefail
@@ -59,10 +60,11 @@ rm -f "$H/run/keystore.bin"; truncate -s 1M "$H/run/keystore.bin"
 chown -R "${SUDO_UID:-0}:${SUDO_GID:-0}" "$H/run"
 
 CARVE=
-if grep -q 'cma=6G@0x10180000000' /proc/cmdline && [ "${RESERVE_MB:-}" != 0 ]; then
-  # fki.ko takes the area when it loads: 5888 of its 6144 MiB, the rest stays the drivers' (DMA). RESERVE_MB=0: no
+CMA_MB=$(( $(awk '/^CmaTotal:/ {print $2}' /proc/meminfo) / 1024 ))
+if grep -qE '(^| )cma=' /proc/cmdline && [ "$CMA_MB" -ge 2048 ] && [ "${RESERVE_MB:-}" != 0 ]; then
+  # fki.ko takes the area when it loads: all of it but 256 MiB, which stays the drivers' (DMA). RESERVE_MB=0: no
   # reservation, XNU's DRAM asked of Linux in one piece when xnu.ko loads (RAM_MB, as on a boot without cma=)
-  RESERVE_MB=${RESERVE_MB:-5888}
+  RESERVE_MB=${RESERVE_MB:-$(( (CMA_MB - 256) / 2 * 2 ))}
   RAM_MB=${RAM_MB:-$((RESERVE_MB - 32 - 132 - FB_MB))}	# up to 32 MiB to the first block boundary, then the image, the boot data and the screen
   CARVE="reserve_mb=$RESERVE_MB"
 elif grep -qw 'mem=6G' /proc/cmdline; then

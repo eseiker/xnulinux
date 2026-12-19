@@ -65,7 +65,7 @@ once; `boot-once.sh remove` takes it away. A reboot without it is the usual Fedo
 
 | the boot's command line | the hosted system gets | the Mac's GPU in Fedora |
 |---|---|---|
-| `cma=6G@0x10180000000 nokaslr` (the entry `boot-once.sh` makes) | `RESERVE_MB`, 5888 MiB at most | works: Fedora's desktop on it, and `GPU=auto` |
+| `cma=6G@0x10180000000 nokaslr` (the entry `boot-once.sh` makes; any size, e.g. `cma=16G@0x10180000000` on a 32 GB M2 Pro) | `RESERVE_MB`, the area less 256 MiB (5888 of 6 GiB) | works: Fedora's desktop on it, and `GPU=auto` |
 | `mem=6G nokaslr` (`sudo ARGS="mem=6G nokaslr" bash boot-once.sh`) | 6816 MiB, always there | no render node: Fedora's desktop on llvmpipe, no `GPU=auto` |
 | neither | 2 GiB if Linux has them in one piece | works, but a desktop that has run for a while has no such piece |
 
