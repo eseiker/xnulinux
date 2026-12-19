@@ -6,6 +6,7 @@
 # directory, the collection is read from its fw/ through the kernel's firmware path (given back by stop.sh), and the
 # run's files are in its run/.
 #   CPUS (2), CPU_LIST (6,7: two Firestorm cores), RAM_MB, BOOTARGS
+#   RESERVE_MB (5888 on a cma= boot; 0: none)
 #   DISK (../mac.img): the disk elsewhere, e.g. on a drive whose filesystem cannot hold this directory's links
 #   GPU=auto   the GPU bridge: drm/xnudrmd on the host's render node (off: the hosted system renders on its CPUs)
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for view.sh
@@ -35,8 +36,9 @@ rm -f "$H/run/keystore.bin"; truncate -s 1M "$H/run/keystore.bin"
 chown -R "${SUDO_UID:-0}:${SUDO_GID:-0}" "$H/run"
 
 CARVE=
-if grep -q 'cma=6G@0x10180000000' /proc/cmdline; then
-  # fki.ko takes the area when it loads: 5888 of its 6144 MiB, the rest stays the drivers' (DMA)
+if grep -q 'cma=6G@0x10180000000' /proc/cmdline && [ "${RESERVE_MB:-}" != 0 ]; then
+  # fki.ko takes the area when it loads: 5888 of its 6144 MiB, the rest stays the drivers' (DMA). RESERVE_MB=0: no
+  # reservation, XNU's DRAM asked of Linux in one piece when xnu.ko loads (RAM_MB, as on a boot without cma=)
   RESERVE_MB=${RESERVE_MB:-5888}
   RAM_MB=${RAM_MB:-$((RESERVE_MB - 32 - 132))}	# up to 32 MiB to the first block boundary, then the image and the boot data
   CARVE="reserve_mb=$RESERVE_MB"
@@ -68,6 +70,7 @@ PY
   CARVE="carve_base=$CARVE_BASE carve_mb=$CARVE_MB"
   echo "carve-out: $CARVE_MB MiB at $CARVE_BASE, RAM_MB=$RAM_MB"
 else
+  RESERVE_MB=
   RAM_MB=${RAM_MB:-1900}	# with the image under 2 GiB, the block asked of Linux in one piece
 fi
 
