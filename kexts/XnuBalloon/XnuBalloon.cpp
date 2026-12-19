@@ -81,8 +81,9 @@ long XnuBalloon::runs(Chunk *c, uint64_t op)
 
 bool XnuBalloon::lend()
 {
-	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, kChunk, kChunk);
+	IOOptionBits contiguous = kIODirectionInOut;	// (the two flags are of different enums: one at a time)
+	contiguous |= kIOMemoryPhysicallyContiguous;
+	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, contiguous, kChunk, kChunk);
 	if (!md) md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, kChunk, page_size);
 	if (!md) return false;		// the system has none to spare now
 	Chunk *c = IONew(Chunk, 1);
