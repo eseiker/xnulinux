@@ -215,10 +215,15 @@ panel's from the start.
   the hosted screen a plain rectangle of any mode. On a 14-inch M2 Pro MacBook Pro macOS takes the display for the built-in one
   and makes its menu bar as high as the notch: 1512x982 points at twice the density, 32 of them the notch's
   (`NSScreen.safeAreaInsets`).
-- **Memory lent back to Linux.** On a `cma=` boot the hosted system can lend Linux what it does not need:
-  `echo 2048 | sudo tee /sys/module/xnu/parameters/balloon_mb` asks for 2 GiB (`kexts/XnuBalloon` moves towards it by
-  256 MiB a second; `balloon_lent_mb` says how much is lent), `echo 0` asks for it all back. Linux puts only movable
-  pages (the page cache, processes' memory) in what it is lent.
+- **Memory lent back to Linux.** On a `cma=` boot the hosted system can lend Linux what it does not need, and
+  `run.sh` starts `balloon.sh` to size it: macOS keeps all its memory while the host's `MemAvailable` stays between
+  `BALLOON_LOW_MB` and `BALLOON_HIGH_MB` (1024 and 3072); below that the host asks for what brings it back to the
+  middle, above it gives back the rest (`run/balloon.log`). `kexts/XnuBalloon` moves by 256 MiB a second at most and
+  puts macOS first: it lends only while macOS's memory pressure is normal and 1 GiB of its free, inactive and
+  speculative pages stay, and takes chunks back when the pressure rises or those fall under 512 MiB, whatever it was
+  asked. `balloon_lent_mb` says how much is lent. `BALLOON=off` leaves the size to the hand:
+  `echo 2048 | sudo tee /sys/module/xnu/parameters/balloon_mb`, `echo 0` for it all back. Linux puts only movable
+  pages (the page cache, processes' memory) in what it is lent. (After `git pull`, link the new `host/*.sh` again.)
 
 - **On a VT of its own.** `tools/hosted/xnu-vt` (`docs/display.md`) with `--output gpu` shows the hosted frames
   through Honeykrisp with no copy on the CPU, at the panel's refresh (120 Hz on an M2 Pro MacBook Pro), the pages

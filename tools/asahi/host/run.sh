@@ -16,6 +16,8 @@
 #              MODEL=VirtualMac2,1 SOC_NAME="Apple Virtual" PRODUCT_NAME=xnulinux NOTCH=0: a virtual Mac
 #   NOTCH (identity.sh: the panel's mode, 3024x1964, where Linux shows it with its notch, else 0) the hosted system's
 #              screen is that panel, from its boot on and at twice the density; 0: a plain rectangle of any mode
+#   BALLOON (auto on a boot with fki's reservation; off: the size is left to balloon_mb by hand) balloon.sh sizes the
+#              balloon from the host's need: the hosted system has its memory while the host has enough
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for fb2png.py and xnu-stream.py
 #   FB_MAX (3840x2400) the largest display mode xnu-vt --mode or fb_mode may ask for (a MacBook's panel: native@2)
 # The hosted system's memory, by what this boot's command line has (boot-once.sh):
@@ -210,4 +212,9 @@ if command -v systemd-inhibit > /dev/null; then
     bash -c 'while [ -d /sys/module/xnu ]; do sleep 5; done' > /dev/null 2>&1 < /dev/null &
   echo "sleep blocked while the hosted system runs (stop.sh first, then suspend)"
 else echo "no systemd-inhibit: do not suspend while the hosted system runs (the machine freezes on resume)" >&2; fi
+# the balloon lends only into fki's reservation (with none the host answers that it cannot take memory back)
+if [ "${CARVE%%=*}" = reserve_mb ] && [ "${BALLOON:-auto}" != off ]; then
+  setsid nohup bash "$H/balloon.sh" > "$H/run/balloon.log" 2>&1 < /dev/null &
+  echo "balloon: sized from the host's need (run/balloon.log; BALLOON=off: by hand)"
+fi
 echo "started: kernel log with journalctl -k -f, stop with sudo bash $H/stop.sh"
