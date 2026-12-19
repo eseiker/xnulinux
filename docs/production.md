@@ -74,7 +74,20 @@ test and a Metal compute kernel read back correct results and WindowServer compo
 - Open: those copies (up to the 33 MB wallpaper per submission) and the IOSurface copies to and from GPU memory each
   frame (2-5 ms at 1080p-1440p, measured on the host): host-memory import and IOSurfaces backed by bridge blobs.
 
-## 6. Performance
+## 6. Sharing the host's CPUs and memory
+
+The hosted system is given its CPUs and its memory when xnu.ko loads, and keeps them until it stops. On a desktop host
+(Asahi on a MacBook) the two want to share them both ways, as a VM with a balloon and free page reporting does.
+
+| Now | Replace with |
+|---|---|
+| Done: XNU may have every CPU (`run.sh` `CPU_LIST`): its CPU gives the Linux CPU back while idle, when preempted in user code and every 2 ms in its kernel (`docs/smp.md`); the host's lower-capacity cores are XNU's 'E' cluster (`ecpus`) | The number of XNU's CPUs changed while it runs (XNU's `processor_exit`/`processor_start` on CPUs declared at boot), and a priority for XNU's CPU threads against the host's own tasks |
+| The memory is fixed at load: a carve-out (`mem=`), a CMA reservation of a size given by hand (`cma=` on a boot set up by `boot-once.sh`, `RESERVE_MB`), or one contiguous allocation | `cma=` declared by the host image (bootc's `kargs.d`), the reservation sized from the area (`CmaTotal`) |
+| Started: a balloon on a host with fki's reservation. `kexts/XnuBalloon` wires 2 MiB chunks XNU can spare and lends their runs (`LINUX64_CALL_BALLOON`); fki gives them to the CMA area (`fki_mem_give`) and takes them back zeroed (`fki_mem_take`: `alloc_contig_range`, as virtio-mem does); the size is xnu.ko's `balloon_mb`, written on the host (`balloon_lent_mb`: what is lent) | Not tried on hardware yet. Then the size from the host's memory pressure (PSI) and XNU's own, instead of by hand |
+| Memory XNU does not use stays out of Linux's reach until XNU stops | A balloon: a kext wires pages XNU can spare and hands their addresses to the host (a semantic FKI call), which gives them back to the CMA area for Linux's movable pages, and takes them back (the same addresses, migrated out of the area) when XNU wants them; the size set from the host, then from the host's memory pressure (PSI) and XNU's own |
+| XNU owns every page of its memory from boot | Free page reporting: XNU reports pages it has freed, the host takes them, and XNU's page allocator asks for a reported page back before it reuses it (a patch to `vm_page_grab`'s free lists), so the hosted system holds what it uses and the reservation is a ceiling, not an allocation |
+
+## 7. Performance
 
 Measured against the same macOS 27.2.1 install booted as an Apple Virtualization.framework VM (tart, 2 CPUs) on the same
 host, back to back; time from `kern.boottime` to the Dock process starting (first login, automatic):

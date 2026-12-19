@@ -10,7 +10,7 @@
 #ifndef _LINUX_FKI_H
 #define _LINUX_FKI_H
 
-#define FKI_VERSION 7
+#define FKI_VERSION 8
 
 #ifndef __KERNEL__
 #include <stdint.h>
@@ -93,6 +93,18 @@ int fki_random_wait(void);
  */
 int fki_contig_alloc(unsigned long size, struct fki_region *r);
 void fki_contig_free(struct fki_region *r);
+/*
+ * The foreign kernel's memory lent to Linux while it does not need it (a balloon). fki_mem_give() gives Linux the whole
+ * pages at physical address pa, which the foreign kernel does not touch until fki_mem_take() gives the same pages back.
+ * Only memory of the reservation (fki_contig_alloc's on a host with a CMA area, reserve_mb) can be lent: its pages go to
+ * the CMA area, where Linux puts only pages it can move, so they can be taken back (Linux's moved out; the pages come
+ * back zeroed). fki_contig_free() takes back what is still lent. From inside fki_enter() (Linux runs while they work).
+ * 0, -EINVAL (not whole pages; to give: some lent already; to take: some not lent), -EFAULT (not the foreign kernel's
+ * memory), -EOPNOTSUPP (not the reservation's, or this kernel cannot take pages back), -EBUSY (a host service holds one
+ * of the pages; to take: Linux cannot move one of them now, try again later).
+ */
+int fki_mem_give(fki_u64 pa, fki_u64 len);
+int fki_mem_take(fki_u64 pa, fki_u64 len);
 /*
  * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to, or TTBR1's own table when
  * Linux's kernel half has no L0 (47 bits with 16 KiB pages). With an L0 whose top entry is empty, fki_window_l1()

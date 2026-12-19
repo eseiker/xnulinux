@@ -341,6 +341,15 @@ static unsigned long ecpus;
 module_param(ecpus, ulong, 0444);
 static char *gpu_model;
 module_param(gpu_model, charp, 0444);
+/*
+ * The balloon (kexts/XnuBalloon, LINUX64_CALL_BALLOON): MiB of the hosted system's memory the host wants lent to Linux,
+ * which may be written while it runs (the system lends or takes back towards it at its own pace), and the MiB it has
+ * lent. Only memory of fki's reservation (reserve_mb) can be lent.
+ */
+static unsigned long balloon_mb, balloon_lent_mb;
+module_param(balloon_mb, ulong, 0644);
+module_param(balloon_lent_mb, ulong, 0444);
+static unsigned long balloon_lent;	/* bytes */
 /* The serial number, the memory's type and maker, and the disk's medium ("Solid State" or "Rotational", for XnuDisk). */
 static char *serial, *dram_type, *dram_vendor, *disk_medium;
 module_param(serial, charp, 0444);
@@ -1064,6 +1073,24 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 	if (call == LINUX64_CALL_CHAN) {		/* one of XNU's byte channels: q->result = the op's result or -errno */
 		struct linux64_chan_req *q = (struct linux64_chan_req *)a1;
 		if (q) q->result = xnu_chan(q);
+		return 0;
+	}
+	if (call == LINUX64_CALL_BALLOON) {		/* XNU's memory lent to Linux: the target, or one run lent or back */
+		struct linux64_balloon_req *q = (struct linux64_balloon_req *)a1;
+		if (!q) return 0;
+		if (q->op == LINUX64_BALLOON_TARGET)
+			q->result = (long)(READ_ONCE(balloon_mb) << 20);
+		else if (q->op == LINUX64_BALLOON_GIVE || q->op == LINUX64_BALLOON_TAKE) {
+			int give = q->op == LINUX64_BALLOON_GIVE;
+			u64_t pa = q->pa, len = q->len;
+			long r = give ? fki_mem_give(pa, len) : fki_mem_take(pa, len);
+			if (!r) {
+				balloon_lent = give ? balloon_lent + len : balloon_lent - len;
+				balloon_lent_mb = balloon_lent >> 20;
+			}
+			q->result = r;
+		} else
+			q->result = -22;
 		return 0;
 	}
 	if (call == LINUX64_CALL_SHM) {			/* XNU's memory for the host's processes: q->result = 0 or -errno */

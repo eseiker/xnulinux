@@ -1,0 +1,42 @@
+From: xnulinux
+Subject: [PATCH] linux64: memory lent to the host while the system does not need it
+
+A driver (kexts/XnuBalloon) wires pages the system can spare and lends them to the host (linux64_balloon:
+LINUX64_CALL_BALLOON), which gives them to Linux until the driver takes them back; the host says how much it wants.
+---
+diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+--- a/bsd/kern/linux64_host.c
++++ b/bsd/kern/linux64_host.c
+@@ -21,6 +21,7 @@
+  *                linux64_chan_read, linux64_chan_write, events for it (linux64_host_events_take)
+  *                linux64_chan_state
+  *   XnuShm       linux64_shm_publish                   memory of a driver's for processes of the host's to map
++ *   XnuBalloon   linux64_balloon                       memory lent to the host while the system does not need it
+  */
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -169,6 +170,24 @@ linux64_shm_publish(uint64_t pa, uint64_t len)
+ 	return (long)q.result;
+ }
+ 
++/*
++ * The balloon (linux64/linux64_abi.h): op LINUX64_BALLOON_TARGET answers how many bytes the host wants lent;
++ * LINUX64_BALLOON_GIVE lends the len bytes at physical address pa (whole pages its caller has wired and will not touch),
++ * LINUX64_BALLOON_TAKE has them back. 0 (the target: bytes) or a negative errno of the host's; -ENXIO off the host.
++ */
++long linux64_balloon(uint64_t op, uint64_t pa, uint64_t len);
++long
++linux64_balloon(uint64_t op, uint64_t pa, uint64_t len)
++{
++	struct linux64_balloon_req q = { .op = op, .pa = pa, .len = len, .result = -L64_ENXIO };
++
++	if (linux64_hook == 0) {
++		return -L64_ENXIO;
++	}
++	linux64_call(LINUX64_CALL_BALLOON, &q);
++	return (long)q.result;
++}
++
+ /*
+  * Byte channels (linux64/linux64_abi.h): a stream of bytes each way to the process that has the channel's device open on
+  * the host. No call here waits. What its user may be waiting for (bytes to read after there were none, room to write

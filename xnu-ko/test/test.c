@@ -160,6 +160,20 @@ int fki_shm_publish(fki_u64 pa, unsigned long len)
 	return 0;
 }
 void fki_shm_withdraw(void) { host_shm_len = 0; host_shm_withdrawn++; }
+/* The host's lending (fki.h): whole pages of a 256 KiB reservation at 0x80000000, lent or not, as fki_arm64.c answers. */
+static unsigned long long host_lent;	/* bit n: page n (4 KiB here) lent */
+static int host_mem(fki_u64 pa, fki_u64 len, int give)
+{
+	if (!len || ((pa | len) & 4095)) return -22;
+	if (pa < 0x80000000ULL || pa + len > 0x80000000ULL + 64 * 4096) return -14;
+	for (fki_u64 a = pa; a < pa + len; a += 4096)
+		if (!!(host_lent >> ((a - 0x80000000ULL) >> 12) & 1) == give) return -22;
+	for (fki_u64 a = pa; a < pa + len; a += 4096)
+		host_lent ^= 1ULL << ((a - 0x80000000ULL) >> 12);
+	return 0;
+}
+int fki_mem_give(fki_u64 pa, fki_u64 len) { return host_mem(pa, len, 1); }
+int fki_mem_take(fki_u64 pa, fki_u64 len) { return host_mem(pa, len, 0); }
 /*
  * The host's byte channels, answering as fki_chan.c does (fki.h). A channel's device is open or not (dev), has written
  * in[] (in_len bytes of it not read yet) and has room for what is written to it in out[] (out_len bytes taken so far).
@@ -1343,6 +1357,37 @@ static int shm_ops(void)
 	host_shm_withdrawn = 0;
 	return bad;
 }
+/*
+ * XNU's balloon (LINUX64_CALL_BALLOON): the target is balloon_mb's, what is lent and taken back is the host's answer,
+ * and balloon_lent_mb counts what is lent.
+ */
+static long balloon_op(unsigned long long op, unsigned long long pa, unsigned long long len)
+{
+	struct linux64_balloon_req q = { .op = op, .pa = pa, .len = len, .result = 1 };
+
+	xnu_hook_body(0, LINUX64_CALL_BALLOON, (unsigned long)&q, 0);
+	return (long)q.result;
+}
+static int balloon_ops(void)
+{
+	long n;
+	int bad = 0;
+
+	balloon_mb = 3;
+	CK((n = balloon_op(LINUX64_BALLOON_TARGET, 0, 0)) == 3L << 20, "the target: %ld, not 3 MiB", n);
+	CK((n = balloon_op(LINUX64_BALLOON_GIVE, 0x80000000ULL, 1 << 20)) == -14, "more than the reservation: %ld, not -EFAULT", n);
+	CK((n = balloon_op(LINUX64_BALLOON_GIVE, 0x80000000ULL, 1 << 18)) == 0 && host_lent == ~0ULL, "256 KiB lent: %ld, %#llx", n, host_lent);
+	CK((n = balloon_op(LINUX64_BALLOON_GIVE, 0x80001000ULL, 4096)) == -22, "a page lent twice: %ld, not -EINVAL", n);
+	CK(balloon_lent_mb == 0, "balloon_lent_mb %lu under a MiB", balloon_lent_mb);
+	CK((n = balloon_op(LINUX64_BALLOON_TAKE, 0x80002000ULL, 8192)) == 0 && host_lent == ~0xcULL, "two pages back: %ld, %#llx", n, host_lent);
+	CK((n = balloon_op(9, 0, 0)) == -22, "an op that is none: %ld, not -EINVAL", n);
+	return bad;
+}
+static int c_balloon(void)
+{
+	small();
+	return insmod(0, balloon_ops);
+}
 static int c_shm(void)
 {
 	int bad;
@@ -1994,6 +2039,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "the console's input is what the host wrote to channel 0, which is not XNU's to open", c_console },
 	{ "XNU's channel: bytes each way, a ring that takes part of a write or none, the device closing and opening again", c_chan },
 	{ "XNU's shared memory: published as the host answers, withdrawn with the module", c_shm },
+	{ "XNU's balloon: the target as balloon_mb has it, pages lent and back as the host answers", c_balloon },
 	{ "the host's events: XNU's channels' only, to XNU's memory at the return of any call on its CPU 0", c_events },
 	{ "a kernel without linux64_host_events is refused, and said", c_no_events },
 	{ "panic sets stop_run, commits stop, kicks other CPUs, and ends subsequent upcalls", c_panic_stops_all },

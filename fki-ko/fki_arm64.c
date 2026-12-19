@@ -20,7 +20,9 @@
 #include <linux/smp.h>
 #include <linux/uaccess.h>
 #include <linux/delay.h>
+#include <linux/highmem.h>
 #include <linux/memremap.h>
+#include <linux/mutex.h>
 #include <linux/vmalloc.h>
 #include <asm/arch_timer.h>
 #include <asm/barrier.h>
@@ -60,6 +62,8 @@ typedef void (*free_contig_fn)(unsigned long pfn, unsigned long nr_pages);
 typedef int (*pud_alloc_fn)(struct mm_struct *mm, p4d_t *p4d, unsigned long address);
 static alloc_contig_fn p_alloc_contig;
 static free_contig_fn p_free_contig;
+/* alloc_contig_range(): its third argument is acr_flags_t from 6.17 (ACR_FLAGS_CMA), a migrate type before */
+static int (*p_alloc_contig_range)(unsigned long start, unsigned long end, unsigned int how, gfp_t gfp);
 struct cma;
 static struct cma **p_cma_area;	/* the default CMA area (cma= on the command line), if any */
 static struct page *(*p_cma_alloc)(struct cma *, unsigned long, unsigned int, bool);	/* not exported on every kernel */
@@ -91,6 +95,9 @@ static int fki_resolve(void)
 	if (!p_alloc_contig)
 		p_alloc_contig = (alloc_contig_fn)lookup("alloc_contig_pages");
 	p_free_contig = (free_contig_fn)lookup("free_contig_range");
+	p_alloc_contig_range = (void *)lookup("alloc_contig_range_noprof");
+	if (!p_alloc_contig_range)
+		p_alloc_contig_range = (void *)lookup("alloc_contig_range");
 	p_cma_area = (struct cma **)lookup("dma_contiguous_default_area");
 	p_cma_alloc = (void *)lookup("cma_alloc");
 	p_cma_release = (void *)lookup("cma_release");
@@ -333,6 +340,12 @@ module_param(reserve_mb, ulong, 0444);
 static struct page *resv_pg;
 static unsigned long resv_cnt;
 static bool resv_used, carve_used;
+/*
+ * The reservation's pages the foreign kernel has lent back to Linux (fki_mem_give), a bit a page: set and read under
+ * carve_lock (fki_foreign_live gives no host service a lent page), changed under fki_mem_lock, which orders the calls.
+ */
+static unsigned long *resv_lent, resv_lent_n;
+static DEFINE_MUTEX(fki_mem_lock);
 
 static void fki_reserve(void)
 {
@@ -342,9 +355,18 @@ static void fki_reserve(void)
 		pr_info("fki: %lu MiB at %#lx for the foreign kernel's DRAM (outside the host's memory)\n", carve_mb, carve_base);
 	if (!reserve_mb || fki_resolve() || !p_cma_area || !*p_cma_area || !p_cma_alloc)
 		return;
+	resv_lent = kvcalloc(BITS_TO_LONGS(cnt), sizeof(long), GFP_KERNEL);
+	if (!resv_lent) {
+		pr_err("fki: no memory for the reservation's record of lent pages\n");
+		return;
+	}
 	resv_pg = p_cma_alloc(*p_cma_area, cnt, get_order(SZ_2M), true);
 	if (resv_pg)
 		resv_cnt = cnt;
+	else {
+		kvfree(resv_lent);
+		resv_lent = NULL;
+	}
 	pr_info("fki: %lu MiB for the foreign kernel's DRAM %s\n", reserve_mb, resv_pg ? "reserved" : "NOT reserved (CMA)");
 }
 
@@ -444,6 +466,9 @@ static bool fki_foreign_live(unsigned long pa)
 		return false;
 	if (pa >= carve_base && pa - carve_base < carve_live)
 		return true;
+	if (resv_lent_n && resv_pg && pa >= page_to_phys(resv_pg) && pa - page_to_phys(resv_pg) < resv_cnt << PAGE_SHIFT &&
+	    test_bit((pa - page_to_phys(resv_pg)) >> PAGE_SHIFT, resv_lent))
+		return false;	/* Linux's while it is lent */
 	for (i = 0; i < FKI_LIVE_MAX; i++)
 		if (fki_live[i].len && pa >= fki_live[i].pa && pa - fki_live[i].pa < fki_live[i].len)
 			return true;
@@ -504,6 +529,151 @@ static void *fki_carve_map(void)
 	carve_va = va;
 	return va;
 }
+
+/*
+ * Lending (fki.h, fki_mem_give): the reservation's pages go back to its CMA area, where Linux puts only movable pages,
+ * and stay allocated in the area's own record (no cma_alloc() of anyone else's gets them); taking them back migrates
+ * what Linux put there (alloc_contig_range, as virtio-mem takes memory back) and gives fki the pages again, each with
+ * its one reference, as cma_alloc() gave them.
+ */
+static int fki_mem_range(fki_u64 pa, fki_u64 len, unsigned long *first, unsigned long *n)
+{
+	unsigned long base = resv_pg ? page_to_phys(resv_pg) : 0, size = resv_cnt << PAGE_SHIFT;
+
+	if (!len || ((pa | len) & ~PAGE_MASK))
+		return -EINVAL;
+	if (!resv_pg || pa < base || pa - base >= size || len > size - (pa - base)) {
+		bool foreign;
+
+		spin_lock(&carve_lock);
+		foreign = fki_foreign_live(pa);
+		spin_unlock(&carve_lock);
+		return foreign ? -EOPNOTSUPP : -EFAULT;	/* the foreign kernel's, but not from the reservation */
+	}
+	if (!resv_used)
+		return -EFAULT;
+	*first = (pa - base) >> PAGE_SHIFT;
+	*n = len >> PAGE_SHIFT;
+	return 0;
+}
+
+static int fki_mem_give_body(fki_u64 pa, fki_u64 len)
+{
+	unsigned long first, n, i;
+	int err;
+
+	mutex_lock(&fki_mem_lock);
+	err = fki_mem_range(pa, len, &first, &n);
+	if (!err && (!p_free_contig || !p_alloc_contig_range))
+		err = -EOPNOTSUPP;	/* lent pages could not be taken back */
+	if (err)
+		goto out;
+	spin_lock(&carve_lock);
+	for (i = 0; i < n && !err; i++)
+		if (test_bit(first + i, resv_lent))
+			err = -EINVAL;		/* lent already */
+		else if (page_count(pfn_to_page(page_to_pfn(resv_pg) + first + i)) != 1)
+			err = -EBUSY;		/* a host service holds it (fki_foreign_page) */
+	if (!err) {
+		bitmap_set(resv_lent, first, n);	/* from here fki_foreign_page refuses them */
+		resv_lent_n += n;
+	}
+	spin_unlock(&carve_lock);
+	if (!err)
+		p_free_contig(page_to_pfn(resv_pg) + first, n);
+out:
+	mutex_unlock(&fki_mem_lock);
+	return err;
+}
+
+static int fki_mem_take_body(fki_u64 pa, fki_u64 len)
+{
+	unsigned long first, n, pfn, i;
+	int err;
+
+	mutex_lock(&fki_mem_lock);
+	err = fki_mem_range(pa, len, &first, &n);
+	if (err)
+		goto out;
+	if (find_next_zero_bit(resv_lent, first + n, first) < first + n) {
+		err = -EINVAL;			/* not all of it lent */
+		goto out;
+	}
+	pfn = page_to_pfn(resv_pg) + first;
+#ifdef ACR_FLAGS_CMA
+	err = p_alloc_contig_range(pfn, pfn + n, (__force unsigned int)ACR_FLAGS_CMA, GFP_KERNEL | __GFP_NOWARN);
+#elif defined(CONFIG_CMA)
+	err = p_alloc_contig_range(pfn, pfn + n, MIGRATE_CMA, GFP_KERNEL | __GFP_NOWARN);
+#else
+	err = -EOPNOTSUPP;	/* (no CMA: there is no reservation to have lent from) */
+#endif
+	if (err) {
+		err = -EBUSY;			/* a page Linux could not move now (pinned for a moment): again later */
+		goto out;
+	}
+	for (i = 0; i < n; i++)		/* what Linux left in them is not the foreign kernel's to read */
+		clear_highpage(pfn_to_page(pfn + i));
+	spin_lock(&carve_lock);
+	bitmap_clear(resv_lent, first, n);
+	resv_lent_n -= n;
+	spin_unlock(&carve_lock);
+out:
+	mutex_unlock(&fki_mem_lock);
+	return err;
+}
+
+/* At the end of a run (ordinary Linux context): every lent page back, waiting for a page Linux cannot move yet. */
+static void fki_mem_take_all(void)
+{
+	unsigned long first = 0, end, tries = 0;
+
+	while (resv_lent_n) {
+		first = find_next_bit(resv_lent, resv_cnt, first);
+		if (first >= resv_cnt) {
+			first = 0;
+			continue;
+		}
+		end = find_next_zero_bit(resv_lent, resv_cnt, first);
+		if (fki_mem_take_body(page_to_phys(resv_pg) + (first << PAGE_SHIFT), (end - first) << PAGE_SHIFT)) {
+			if (tries++ % 50 == 0)
+				pr_warn("fki: %lu lent pages of the reservation not back yet; trying again\n", resv_lent_n);
+			msleep(100);
+			continue;
+		}
+		first = end;
+	}
+}
+
+struct fki_mem_args { fki_u64 pa, len; int take, ret; };
+
+static void fki_mem_thunk(void *p)
+{
+	struct fki_mem_args *a = p;
+
+	local_irq_enable();
+	preempt_enable();
+	a->ret = a->take ? fki_mem_take_body(a->pa, a->len) : fki_mem_give_body(a->pa, a->len);
+	preempt_disable();
+	local_irq_disable();
+}
+
+int fki_mem_give(fki_u64 pa, fki_u64 len)
+{
+	struct fki_mem_args a = { pa, len, 0, -EIO };
+
+	fki_linux_runs_ext(fki_mem_thunk, &a);
+	return a.ret;
+}
+EXPORT_SYMBOL(fki_mem_give);
+
+int fki_mem_take(fki_u64 pa, fki_u64 len)
+{
+	struct fki_mem_args a = { pa, len, 1, -EIO };
+
+	fki_linux_runs_ext(fki_mem_thunk, &a);
+	return a.ret;
+}
+EXPORT_SYMBOL(fki_mem_take);
 
 int fki_contig_alloc(unsigned long size, struct fki_region *r)
 {
@@ -596,6 +766,7 @@ void fki_contig_free(struct fki_region *r)
 	}
 	fki_live_clear(r->pa);	/* no new holders from here */
 	if ((unsigned long)r->handle & 2) {
+		fki_mem_take_all();	/* the next run starts with the whole reservation */
 		resv_used = false;	/* back to the reservation, for the next run */
 		return;
 	}
@@ -984,6 +1155,7 @@ void fki_arch_exit(void)
 			msleep(100);
 		}
 		p_cma_release(*p_cma_area, resv_pg, resv_cnt);
+		kvfree(resv_lent);
 	}
 	if (carve_va) {
 		unsigned int n = 0;
