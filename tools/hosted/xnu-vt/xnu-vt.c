@@ -50,7 +50,14 @@ static void die(const char *fmt, ...)
 
 struct rec { uint16_t type, code; int32_t value; } __attribute__((packed));
 
-struct dev { int fd; char name[24]; int abs_min[2], abs_max[2], hires[2]; };
+/* touchpad: a multi-touch pad (a MacBook's): one finger moves the pointer, two scroll, a press is a click (with two
+ * fingers on the pad, the right button). res: its units a millimetre; last: where the finger was, have: whether last is
+ * of this touch; fingers: how many are on it; button: the one its press sent. */
+struct dev {
+    int fd; char name[24]; int abs_min[2], abs_max[2], hires[2];
+    int touchpad, res[2], last[2], have[2], fingers, button;
+    double scroll[2];
+};
 
 static int tty = -1, drm = -1, input = -1, old_kbmode = K_UNICODE, vt_num;
 struct fb_tail { uint64_t seq; uint32_t width, height; };
@@ -161,34 +168,54 @@ static void open_devices(void)
         int keyboard = BIT(ev, EV_KEY) && BIT(key, KEY_A) && BIT(key, KEY_ENTER);
         int mouse = BIT(ev, EV_REL) && BIT(rel, REL_X) && BIT(key, BTN_LEFT);
         int tablet = BIT(ev, EV_ABS) && BIT(abs, ABS_X) && BIT(abs, ABS_Y) && BIT(key, BTN_LEFT) && !BIT(abs, ABS_MT_SLOT);
-        if (!keyboard && !mouse && !tablet) {
+        int touchpad = BIT(ev, EV_ABS) && BIT(abs, ABS_X) && BIT(abs, ABS_Y) && BIT(key, BTN_LEFT) && BIT(abs, ABS_MT_SLOT) &&
+            BIT(key, BTN_TOUCH);
+        if (!keyboard && !mouse && !tablet && !touchpad) {
             close(fd);
             continue;
         }
         struct dev *v = &devs[ndev];
-        v->fd = fd;
+        *v = (struct dev){.fd = fd, .touchpad = touchpad};
         strcpy(v->name, e->d_name);
         v->hires[0] = BIT(rel, REL_WHEEL_HI_RES);
         v->hires[1] = BIT(rel, REL_HWHEEL_HI_RES);
-        for (int a = 0; a < 2 && tablet; a++) {
+        for (int a = 0; a < 2 && (tablet || touchpad); a++) {
             struct input_absinfo info;
             if (ioctl(fd, EVIOCGABS(a), &info) || info.maximum <= info.minimum)
                 die("%s: no range for its axis %d", path, a);
             v->abs_min[a] = info.minimum;
             v->abs_max[a] = info.maximum;
+            v->res[a] = info.resolution > 0 ? info.resolution : (info.maximum - info.minimum) / 100;   /* else: 10 cm across */
+            if (v->res[a] < 1)
+                v->res[a] = 1;
         }
-        if (ioctl(fd, EVIOCGRAB, 1))
+        if (active && ioctl(fd, EVIOCGRAB, 1))
             die("%s: grab: %s", path, strerror(errno));
         ndev++;
     }
     closedir(d);
 }
 
-static void close_devices(void)
+/* The devices stay open while the VT is not the active one, only not grabbed: a driver that powers its device down at
+ * the last close (a MacBook's touchpad under Asahi) refuses the next open with EPIPE, and the desktop's compositor
+ * closes them when it leaves for this VT. On: what they buffered meanwhile is dropped first. */
+static void grab_devices(int on)
 {
-    for (int i = 0; i < ndev; i++)
-        close(devs[i].fd);
-    ndev = 0;
+    int kept = 0;
+    for (int i = 0; i < ndev; i++) {
+        struct input_event drop[64];
+        while (on && read(devs[i].fd, drop, sizeof drop) > 0)
+            ;
+        if (ioctl(devs[i].fd, EVIOCGRAB, on)) {
+            if (errno != ENODEV)
+                die("%s: grab: %s", devs[i].name, strerror(errno));
+            close(devs[i].fd);   /* unplugged meanwhile */
+            continue;
+        }
+        devs[i].have[0] = devs[i].have[1] = devs[i].fingers = devs[i].button = 0;
+        devs[kept++] = devs[i];
+    }
+    ndev = kept;
 }
 
 static void pointer(void)
@@ -200,6 +227,66 @@ static void pointer(void)
 static void acquire(void);
 static void release(void);
 
+/* Output pixels a millimetre of a finger's travel, slow, and how much faster it goes when the finger is quick (a
+ * millimetre or more an event); scrolling's pixels a millimetre, as XnuInput's scroll service takes them (wheel units of
+ * 120 a 40-pixel notch). */
+#define PAD_GAIN 6.0
+#define PAD_ACCEL 2.0
+#define PAD_SCROLL 12.0
+
+static void touchpad_event(struct dev *v, const struct input_event *e)
+{
+    if (e->type == EV_KEY) {
+        int f = e->code == BTN_TOOL_FINGER ? 1 : e->code == BTN_TOOL_DOUBLETAP ? 2 : e->code == BTN_TOOL_TRIPLETAP ? 3 :
+            e->code == BTN_TOOL_QUADTAP ? 4 : e->code == BTN_TOOL_QUINTTAP ? 5 : 0;
+        if (f && e->value) {
+            v->fingers = f;
+            v->have[0] = v->have[1] = 0;   /* the emulated position jumps to another finger when their number changes */
+            v->scroll[0] = v->scroll[1] = 0;
+        } else if (e->code == BTN_TOUCH && !e->value) {
+            v->fingers = 0;
+            v->have[0] = v->have[1] = 0;
+        } else if (e->code == BTN_LEFT && e->value != 2 && scale) {
+            if (e->value)
+                v->button = v->fingers >= 2 ? BTN_RIGHT : BTN_LEFT;
+            if (v->button) {
+                put(EV_KEY, v->button, e->value);
+                if (e->value)   /* held, for release_keys when the VT is left with it down */
+                    held[v->button / 8] |= 1 << (v->button % 8);
+                else
+                    held[v->button / 8] &= ~(1 << (v->button % 8));
+            }
+            if (!e->value)
+                v->button = 0;
+        }
+        return;
+    }
+    if (e->type != EV_ABS || (e->code != ABS_X && e->code != ABS_Y) || !v->fingers || !scale)
+        return;
+    int a = e->code == ABS_Y;
+    int was = v->last[a], had = v->have[a];
+    v->last[a] = e->value;
+    v->have[a] = 1;
+    if (!had)
+        return;
+    double mm = (double)(e->value - was) / v->res[a];
+    if (v->fingers == 1) {
+        double fast = mm < 0 ? -mm : mm, pixels = mm * PAD_GAIN * (1 + PAD_ACCEL * (fast > 1 ? 1 : fast));
+        double *p = a ? &py : &px, max = (a ? height : width) - 1;
+        *p += pixels * (double)cell / scale;
+        *p = *p < 0 ? 0 : *p > max ? max : *p;
+        pointer();
+    } else if (v->fingers == 2) {
+        /* fingers moving down show what is above, as a MacBook's pad does with natural scrolling */
+        v->scroll[a] += mm * PAD_SCROLL * 3;
+        int units = (int)v->scroll[a];
+        if (units) {
+            v->scroll[a] -= units;
+            put(EV_REL, a ? REL_WHEEL_HI_RES : REL_HWHEEL_HI_RES, a ? units : -units);
+        }
+    }
+}
+
 static int read_device(struct dev *v)
 {
     struct input_event ev[64];
@@ -209,6 +296,8 @@ static int read_device(struct dev *v)
             const struct input_event *e = &ev[i];
             if (e->type == EV_SYN && e->code == SYN_REPORT) {
                 flush_input();
+            } else if (v->touchpad) {
+                touchpad_event(v, e);
             } else if (e->type == EV_KEY && e->value != 2) {   /* the hosted system repeats keys itself */
                 int ctrl = BIT(held, KEY_LEFTCTRL) || BIT(held, KEY_RIGHTCTRL), alt = BIT(held, KEY_LEFTALT) || BIT(held, KEY_RIGHTALT);
                 int fn = e->code >= KEY_F1 && e->code <= KEY_F10 ? e->code - KEY_F1 + 1 : e->code == KEY_F11 ? 11 : e->code == KEY_F12 ? 12 : 0;
@@ -494,8 +583,9 @@ static void acquire(void)
         pthread_mutex_unlock(&gpu_lock);
     } else if (drmModeSetCrtc(drm, crtc_id, fb_id, 0, 0, &conn_id, 1, &mode))
         die("drmModeSetCrtc: %s", strerror(errno));
-    open_devices();
     active = full = 1;
+    grab_devices(1);
+    open_devices();
     memset(dst, 0, dst_size);
     if (ask) {
         char text[32];
@@ -511,7 +601,7 @@ static void acquire(void)
 static void release(void)
 {
     release_keys();
-    close_devices();
+    grab_devices(0);
     if (gpu) {
         gpu_hold();
         vkp_release();
@@ -674,6 +764,7 @@ int main(int argc, char **argv)
     struct vt_stat state;
     if (ioctl(tty, VT_GETSTATE, &state))
         die("VT_GETSTATE: %s", strerror(errno));
+    open_devices();   /* while the desktop still has them open (grab_devices) */
     if (state.v_active == vt_num)
         acquire();
 
@@ -685,9 +776,9 @@ int main(int argc, char **argv)
     fprintf(stderr, "xnu-vt: VT %d, %s, %s\n", vt_num, card, fbpath);
     for (;;) {
         struct pollfd p[2 + MAX_DEV] = {{sfd, POLLIN, 0}, {tfd, POLLIN, 0}};
-        for (int i = 0; i < ndev; i++)
+        int n = active ? ndev : 0;   /* the devices stay open between the VT's turns, unread */
+        for (int i = 0; i < n; i++)
             p[2 + i] = (struct pollfd){devs[i].fd, POLLIN, 0};
-        int n = ndev;
         if (poll(p, 2 + n, -1) < 0) {
             if (errno == EINTR)
                 continue;
