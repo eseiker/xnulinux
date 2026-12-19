@@ -4406,10 +4406,16 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
     // (Apple's, under Mesa), the file beside the bundle asks the Metal layer to take it for one that does
     if (access("/Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs", F_OK) == 0)
         setenv("METAL2VULKAN_TILE_ORDERED_INPUTS", "1", 0);
-    // the file beside the bundle: textures over host pages always as shadows, never linear images over the pages
-    // (metal2vulkan's HostPageTexturePolicy::Shadow, through the bridge)
-    if (access("/Library/GPUBundles/XnuCpuMetal.shadow-host-pages", F_OK) == 0)
-        setenv("XNU_CPU_METAL_HOST_PAGE_TEXTURES", "shadow", 0);
+    // the file beside the bundle: the bridge's XNU_CPU_METAL_POLICY, a comma list of metal2vulkan's choices taken
+    // toward Metal's answer (exact, host-page-shadow, unstored-cleared, dont-care-kept)
+    if (FILE *pf = fopen("/Library/GPUBundles/XnuCpuMetal.policy", "r")) {
+        char policy[256] = {0};
+        size_t n = fread(policy, 1, sizeof(policy) - 1, pf);
+        fclose(pf);
+        while (n > 0 && (policy[n - 1] == '\n' || policy[n - 1] == ' ' || policy[n - 1] == '\r'))
+            policy[--n] = 0;
+        setenv("XNU_CPU_METAL_POLICY", policy, 0);
+    }
 
     auto configureLavapipeEnv = [&]() {
         // Configure Mesa lavapipe LLVM JIT disk cache (bounded, overridable by caller).

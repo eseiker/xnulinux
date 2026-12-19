@@ -379,12 +379,29 @@ pub extern "C" fn xm2v_device_open_direct(
             }
         }
         let mut opts = DeviceOptions::default();
-        // The plugin's XNU_CPU_METAL_HOST_PAGE_TEXTURES=shadow (the file XnuCpuMetal.shadow-host-pages beside the
-        // bundle): a texture over a no-copy buffer's host pages is always a shadow the encoders copy into and back,
-        // never a linear image over the pages, on a driver whose linear images over them come out with their rows
-        // apart from the buffer's (the icons of a Honeykrisp host, its rows shifted)
-        if std::env::var("XNU_CPU_METAL_HOST_PAGE_TEXTURES").as_deref() == Ok("shadow") {
-            opts.policy.host_page_textures = metal2vulkan::device::HostPageTexturePolicy::Shadow;
+        // The plugin's XNU_CPU_METAL_POLICY (the file XnuCpuMetal.policy beside the bundle): a comma list of the
+        // runtime's choices taken toward Metal's answer, to tell on one host which of them its rendering needs
+        if let Ok(list) = std::env::var("XNU_CPU_METAL_POLICY") {
+            for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                match name {
+                    "exact" => opts.policy = opts.policy.exact_answers(),
+                    "host-page-shadow" => {
+                        opts.policy.host_page_textures = metal2vulkan::device::HostPageTexturePolicy::Shadow
+                    }
+                    "unstored-cleared" => {
+                        opts.policy.unstored_dont_care_loads = metal2vulkan::device::UnstoredDontCarePolicy::Cleared
+                    }
+                    "dont-care-kept" => {
+                        opts.policy.dont_care_colors = metal2vulkan::device::DontCareColorPolicy::Kept
+                    }
+                    other => {
+                        return Err(format!(
+                            "XNU_CPU_METAL_POLICY: unknown choice `{other}` (exact, host-page-shadow, \
+                             unstored-cleared, dont-care-kept)"
+                        ));
+                    }
+                }
+            }
         }
         if let Some(loader) = cstr_opt(loader_path) {
             opts.loader = Some(PathBuf::from(loader));
