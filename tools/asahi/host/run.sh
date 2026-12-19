@@ -5,7 +5,8 @@
 # volumes' UUIDs in ../mac.conf). Nothing is installed and nothing outlives a reboot: the modules are loaded from that
 # directory, the collection is read from its fw/ through the kernel's firmware path (given back by stop.sh), and the
 # run's files are in its run/.
-#   CPUS (2), CPU_LIST (6,7: two Firestorm cores), RAM_MB, BOOTARGS
+#   CPUS (2), CPU_LIST (6,7: two Firestorm cores), RAM_MB, BOOTARGS. CPU_LIST may name every CPU: XNU's CPU gives its
+#   Linux CPU back while it is idle, or preempted in user code, and at least every 2 ms in its kernel (docs/smp.md)
 #   RESERVE_MB (5888 on a cma= boot; 0: none)
 #   DISK (../mac.img): the disk elsewhere, e.g. on a drive whose filesystem cannot hold this directory's links
 #   GPU=auto   the GPU bridge: drm/xnudrmd on the host's render node (off: the hosted system renders on its CPUs)
@@ -28,6 +29,15 @@ done
 . "$V/mac.conf"
 DISK=${DISK:-$V/mac.img}; [ -f "$DISK" ] || { echo "no disk at $DISK (DISK=)" >&2; exit 1; }
 CPUS=${CPUS:-2}; CPU_LIST=${CPU_LIST:-6,7}
+# XNU's efficiency cores (xnu.ko's ecpus: bit n for the n-th CPU of CPU_LIST), so its AMP scheduler keeps foreground
+# threads off them: the CPUs below the host's largest capacity (a MacBook's Blizzard cores)
+ECPUS=0; MAXCAP=$(cat /sys/devices/system/cpu/cpu*/cpu_capacity 2>/dev/null | sort -n | tail -1); n=0
+for c in ${CPU_LIST//,/ }; do
+  [ $n -lt "$CPUS" ] || break
+  cap=$(cat /sys/devices/system/cpu/cpu$c/cpu_capacity 2>/dev/null || echo "$MAXCAP")
+  [ "$cap" = "$MAXCAP" ] || ECPUS=$((ECPUS | 1 << n))
+  n=$((n + 1))
+done
 # a disk older than the collection's macOS 27 (mac.conf's MACOS: 15.6.1 here before) takes four more ("A macOS 15 disk on
 # the 27.2 collection" in README.md): on a disk of its own macOS, linux64_uc_pad=1 pads the user-client structures that
 # its frameworks pass in the size they already have
@@ -121,7 +131,8 @@ if [ "${GPU:-off}" = auto ]; then
   pkill -x xnudrmd 2>/dev/null || true
   : > "$H/run/xnudrmd.log"
   HOSTCPUS=$(for c in $(seq 0 $(($(nproc --all) - 1))); do case ",$CPU_LIST," in *",$c,"*) ;; *) printf '%s,' "$c";; esac; done)
-  setsid nohup taskset -c "${HOSTCPUS%,}" "$H/drm/xnudrmd" -v > "$H/run/xnudrmd.log" 2>&1 < /dev/null &
+  PIN=(); [ -z "$HOSTCPUS" ] || PIN=(taskset -c "${HOSTCPUS%,}")	# XNU on every CPU: xnudrmd shares them
+  setsid nohup "${PIN[@]}" "$H/drm/xnudrmd" -v > "$H/run/xnudrmd.log" 2>&1 < /dev/null &
   for _ in $(seq 1 100); do grep -q "xnudrmd: serving" "$H/run/xnudrmd.log" && break; sleep 0.1; done
   grep -q "xnudrmd: serving" "$H/run/xnudrmd.log" || { echo "xnudrmd did not start: $(tail -3 "$H/run/xnudrmd.log")" >&2; exit 1; }
   grep -E "xnudrmd: serving" "$H/run/xnudrmd.log" | tail -1
@@ -136,7 +147,7 @@ for try in 1 2 3; do
   setsid nohup insmod "$H/xnu.ko" mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image=xnu/kc.bin trustcache=xnu/trustcache-mac.bin \
     disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
     input_in="$H/run/input" fb_dump="$FB" fb_dump_ms="$FB_MS" fb_max_width="${FB_MAX%x*}" fb_max_height="${FB_MAX#*x}" keystore="$H/run/keystore.bin" bootargs="\"$BOOTARGS\"" \
-    serial="XN${ID:0:10}" ecid="0x${ID:10:12}" > "$H/run/insmod.log" 2>&1 < /dev/null &
+    serial="XN${ID:0:10}" ecid="0x${ID:10:12}" ecpus="$ECPUS" > "$H/run/insmod.log" 2>&1 < /dev/null &
   sleep 6
   LOG=$(journalctl -k -b -q --no-pager -o cat --since "@$T0")
   echo "$LOG" | grep -q "contiguous allocation failed" || break

@@ -127,7 +127,8 @@ in the hosted console `ifconfig en0 inet 192.168.77.2 netmask 255.255.255.0 up`,
     ~/xnuvm/host/view.sh                         # the screen, keyboard and pointer: as the user, no root
     sudo bash ~/xnuvm/host/stop.sh               # sync in the hosted system, both modules out
 
-`run.sh` takes `CPUS` (2), `CPU_LIST` (`6,7`: Firestorm cores), `RAM_MB`, `BOOTARGS`, `FB_MS` (33: how often the
+`run.sh` takes `CPUS` (2), `CPU_LIST` (`6,7`: Firestorm cores; it may name every CPU, which XNU's CPUs give back to
+Linux while idle, and the Blizzard ones among them are XNU's efficiency cores), `RAM_MB`, `BOOTARGS`, `FB_MS` (33: how often the
 screen is written) and `FB_MAX` (3840x2400: the largest mode that may be asked for). The desktop is there about a
 minute after `started`. The screen is 1280x800 until another mode is asked for.
 
