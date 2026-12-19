@@ -10,6 +10,7 @@
 #   DISK (../mac.img): the disk elsewhere, e.g. on a drive whose filesystem cannot hold this directory's links
 #   GPU=auto   the GPU bridge: drm/xnudrmd on the host's render node (off: the hosted system renders on its CPUs)
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for view.sh
+#   FB_MAX (3840x2400) the largest display mode xnu-vt --mode or fb_mode may ask for (a MacBook's panel: native@2)
 # The hosted system's memory, by what this boot's command line has (boot-once.sh):
 #   cma=6G@0x10180000000  fki.ko takes RESERVE_MB (5888) of that area when it loads; the Mac's GPU driver stays up
 #   mem=6G                the stretch of RAM Linux left out, as fki's carve-out; the Mac's GPU driver does not come up
@@ -40,6 +41,7 @@ esac
 BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10${OLD_MACOS:+ $OLD_MACOS}}
 # the screen: written FB_MS milliseconds apart (33), in memory (/dev/shm), where tools/hosted/xnu-view.py reads it
 FB=/dev/shm/xnu-fb.raw; FB_MS=${FB_MS:-33}
+FB_MAX=${FB_MAX:-3840x2400}
 mkdir -p "$H/run"; : > "$H/run/input"; rm -f "$H/run/fb.raw" "$FB"; : > "$FB"; ln -s "$FB" "$H/run/fb.raw"	# (removed first: in /dev/shm root may not open another user's file to create it)
 chown "${SUDO_UID:-0}:${SUDO_GID:-0}" "$FB"; chmod 644 "$FB"
 rm -f "$H/run/keystore.bin"; truncate -s 1M "$H/run/keystore.bin"
@@ -132,7 +134,7 @@ for try in 1 2 3; do
   T0=$(date +%s)
   setsid nohup insmod "$H/xnu.ko" mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image=xnu/kc.bin trustcache=xnu/trustcache-mac.bin \
     disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
-    input_in="$H/run/input" fb_dump="$FB" fb_dump_ms="$FB_MS" keystore="$H/run/keystore.bin" bootargs="\"$BOOTARGS\"" \
+    input_in="$H/run/input" fb_dump="$FB" fb_dump_ms="$FB_MS" fb_max_width="${FB_MAX%x*}" fb_max_height="${FB_MAX#*x}" keystore="$H/run/keystore.bin" bootargs="\"$BOOTARGS\"" \
     serial="XN${ID:0:10}" ecid="0x${ID:10:12}" > "$H/run/insmod.log" 2>&1 < /dev/null &
   sleep 6
   LOG=$(journalctl -k -b -q --no-pager -o cat --since "@$T0")

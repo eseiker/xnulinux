@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
@@ -36,7 +37,7 @@ static VkSurfaceKHR surface;
 static VkSwapchainKHR swapchain;
 static VkImage images[8];
 static uint32_t nimages, out_w, out_h, refresh_mhz;
-static int drm_fd;
+static int drm_fd, display_fd = -1;   /* display_fd: the copy of drm_fd the display was acquired with */
 static VkPhysicalDeviceMemoryProperties memory;
 static struct { VkBuffer buffer; VkDeviceMemory mem; } sources[VKP_SOURCES];
 static VkImage mid, palette;
@@ -258,7 +259,12 @@ void vkp_source(unsigned slot, void *base, int fd, size_t size)
 
 void vkp_acquire(void)
 {
-    CHECK(acquire_drm_display(pd, drm_fd, display));
+    /* Mesa's display code keeps the file it is given and closes it at vkReleaseDisplayEXT: give it a copy (the same
+     * open file, master with xnu-vt's), so xnu-vt's own still drops master when the VT is left */
+    display_fd = dup(drm_fd);
+    if (display_fd < 0)
+        vdie("dup of the DRM file failed");
+    CHECK(acquire_drm_display(pd, display_fd, display));
     VkDisplayModePropertiesKHR modes[128];
     uint32_t n = 128, best = UINT32_MAX;
     VkResult r = vkGetDisplayModePropertiesKHR(pd, display, &n, modes);
@@ -334,6 +340,9 @@ void vkp_release(void)
     swapchain = VK_NULL_HANDLE;
     surface = VK_NULL_HANDLE;
     CHECK(release_display(pd, display));
+    if (fcntl(display_fd, F_GETFD) >= 0)   /* a driver that leaves the file to its owner */
+        close(display_fd);
+    display_fd = -1;
 }
 
 static void fill(VkImage image, int colour, int32_t x0, int32_t y0, int32_t x1, int32_t y1)
