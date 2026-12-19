@@ -216,6 +216,12 @@ disabled.update({label: True for label in os.environ["DISABLE"].split()})
 with open(p, "wb") as f:
     plistlib.dump(disabled, f)
 os.chown(p, 0, 0); os.chmod(p, 0o644)
+# launchd of macOS 27 rewrites disabled.plist from its own list at the first boot that finds no disabled.migrated beside
+# it, dropping the daemons above (watchdogd, PerfPowerServices and coreaudiod ran, and the file kept none of them): the
+# marker says that step is done
+p = D + "/private/var/db/com.apple.xpc.launchd/disabled.migrated"
+open(p, "ab").close()
+os.chown(p, 0, 0); os.chmod(p, 0o644)
 # The hosted keyboard's type (ANSI), as Keyboard Setup Assistant records it for a keyboard it cannot identify by itself
 # (xnulinux Keyboard, vendor 0x1209, product 0x5801: "<product>-<vendor>-0"); without it the assistant opens at each login.
 p = D + "/Library/Preferences/com.apple.keyboardtype.plist"
