@@ -102,6 +102,12 @@ if [ -n "${RESERVE_MB:-}" ] && [ ! -d /sys/module/fki ]; then
   done
 fi
 [ -d /sys/module/fki ] || insmod "$H/fki.ko" cpu_list="$CPU_LIST" $CARVE
+# xnu0, the hosted system's link, is no network of the host's: NetworkManager, which takes every new Ethernet device,
+# would ask it for DHCP and report a failed connection each time (unmanaged-devices=interface-name:xnu0 in
+# /etc/NetworkManager/conf.d keeps it away from the start)
+if command -v nmcli > /dev/null && [ "$(nmcli -g GENERAL.STATE device show xnu0 2>/dev/null)" != "10 (unmanaged)" ]; then
+  nmcli device set xnu0 managed no
+fi
 journalctl -k -b -q --no-pager -o cat --since "-10s" | grep '^fki:' || true
 
 # GPU=auto: the bridge's Linux end (./drm/xnudrmd, with virglrenderer on the host's render node) before xnu.ko, off

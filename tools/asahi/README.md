@@ -147,6 +147,10 @@ screen is written). The desktop is there about a minute after `started`. The scr
   the 27.2 collection" below: `run.sh` adds them when `mac.conf`'s `MACOS` is older than 27, and leaves them out for
   a macOS 27 disk, whose frameworks a padded user-client structure (`linux64_uc_pad=1`) does not fit.
 
+`fki.ko` brings up `xnu0`, the hosted system's link, which NetworkManager takes for a network of the host's and reports
+as a failed connection. `run.sh` sets it unmanaged when it loads `fki.ko`; to keep NetworkManager away from it for
+good, `/etc/NetworkManager/conf.d/xnulinux.conf` with `[keyfile]` and `unmanaged-devices=interface-name:xnu0`.
+
 Stop the hosted system before the Mac sleeps, reboots or the guest is started: nothing else ends it cleanly.
 
 ### In a KVM guest instead
