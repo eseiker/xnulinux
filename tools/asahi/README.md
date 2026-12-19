@@ -326,8 +326,14 @@ On a second machine, a MacBook Pro with an M2 Pro (32 GB) under an Asahi kernel 
 window, fault, undef) passes, and `host/smoke.sh` with the collection without Apple's kexts runs `launchd` at EL0 on
 one CPU (Linux's CPU 8), to its fork, wait4 and halt.
 
-Not run with 16K pages: more than two CPUs on hardware, the GPU bridge, a macOS 27 disk, a 47-bit 16K kernel on
-hardware, and an EL0 host.
+On the same M2 Pro, a macOS 27.3 (`26C62`) disk from `scripts/mk-macvm-disk.sh` with the collection linked from
+27.3's kernelcache, from `host/run.sh` with `DISK=` on a USB drive, `CPUS=2 CPU_LIST=8,9 RESERVE_MB=0 RAM_MB=3072` (no
+`cma=` reservation: XNU's DRAM asked of Linux when `xnu.ko` loads): the desktop, rendered on the hosted CPUs, slowly.
+watchdogd stops itself on a trap (`brk #1`, SIGTRAP) a few seconds in, every run, and launchd starts it to panic the
+system when it exits: `run.sh` gives a macOS 27 disk `panic_on_crash_disabled=1`. Why watchdogd stops is open.
+
+Not run with 16K pages: more than two CPUs on hardware, the GPU bridge, a 47-bit 16K kernel on hardware, and an EL0
+host.
 
 ## Linux at EL2
 

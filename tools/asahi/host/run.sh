@@ -30,8 +30,10 @@ CPUS=${CPUS:-2}; CPU_LIST=${CPU_LIST:-6,7}
 # a disk older than the collection's macOS 27 (mac.conf's MACOS: 15.6.1 here before) takes four more ("A macOS 15 disk on
 # the 27.2 collection" in README.md): on a disk of its own macOS, linux64_uc_pad=1 pads the user-client structures that
 # its frameworks pass in the size they already have
+# A macOS 27.3 disk on a 16K host: watchdogd stops itself on a trap a few seconds in, and launchd started it to panic the
+# system when it exits; panic_on_crash_disabled=1 (XNU's own boot-arg: launchd's exit still panics) keeps the system up
 case ${MACOS:-} in
-  27*) OLD_MACOS= ;;
+  27*) OLD_MACOS="panic_on_crash_disabled=1" ;;
   [0-9]*) OLD_MACOS="linux64_sandbox_lax=1 iomfb_set_block_debug=1 linux64_uc_pad=1 xnuinput_fixed_axes=1" ;;
   *) echo "$V/mac.conf has no MACOS= (mk-macvm-disk.sh writes it): BOOTARGS= for this disk" >&2; [ -n "${BOOTARGS:-}" ] || exit 1 ;;
 esac
