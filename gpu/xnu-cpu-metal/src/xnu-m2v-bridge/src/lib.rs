@@ -379,6 +379,13 @@ pub extern "C" fn xm2v_device_open_direct(
             }
         }
         let mut opts = DeviceOptions::default();
+        // The plugin's XNU_CPU_METAL_HOST_PAGE_TEXTURES=shadow (the file XnuCpuMetal.shadow-host-pages beside the
+        // bundle): a texture over a no-copy buffer's host pages is always a shadow the encoders copy into and back,
+        // never a linear image over the pages, on a driver whose linear images over them come out with their rows
+        // apart from the buffer's (the icons of a Honeykrisp host, its rows shifted)
+        if std::env::var("XNU_CPU_METAL_HOST_PAGE_TEXTURES").as_deref() == Ok("shadow") {
+            opts.policy.host_page_textures = metal2vulkan::device::HostPageTexturePolicy::Shadow;
+        }
         if let Some(loader) = cstr_opt(loader_path) {
             opts.loader = Some(PathBuf::from(loader));
         }
