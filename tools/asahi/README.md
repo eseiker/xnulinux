@@ -37,7 +37,8 @@ image-based host, a container), the run half on the host as root:
 
 ### The run's directory
 
-Everything of a run is in one directory, `~/xnuvm/host`, beside the disk (`~/xnuvm/mac.img`, `~/xnuvm/mac.conf`).
+Everything of a run is in one directory, `~/xnuvm/host`, beside the disk (`~/xnuvm/mac.img`, `~/xnuvm/mac.conf`;
+`DISK=` for a disk elsewhere: the run's directory needs a filesystem with symbolic links and owners, exFAT has neither).
 The scripts of `host/` are linked into it, and find the rest by where they are:
 
     mkdir -p ~/xnuvm/host/fw/xnu

@@ -6,6 +6,7 @@
 # directory, the collection is read from its fw/ through the kernel's firmware path (given back by stop.sh), and the
 # run's files are in its run/.
 #   CPUS (2), CPU_LIST (6,7: two Firestorm cores), RAM_MB, BOOTARGS
+#   DISK (../mac.img): the disk elsewhere, e.g. on a drive whose filesystem cannot hold this directory's links
 #   GPU=auto   the GPU bridge: drm/xnudrmd on the host's render node (off: the hosted system renders on its CPUs)
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for view.sh
 # The hosted system's memory, by what this boot's command line has (boot-once.sh):
@@ -23,6 +24,7 @@ for m in fki xnu; do
   [ "$(modinfo -F vermagic "$H/$m.ko" | cut -d' ' -f1)" = "$(uname -r)" ] || { echo "$m.ko is not built for $(uname -r)" >&2; exit 1; }
 done
 . "$V/mac.conf"
+DISK=${DISK:-$V/mac.img}; [ -f "$DISK" ] || { echo "no disk at $DISK (DISK=)" >&2; exit 1; }
 CPUS=${CPUS:-2}; CPU_LIST=${CPU_LIST:-6,7}
 BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10 linux64_sandbox_lax=1 iomfb_set_block_debug=1 linux64_uc_pad=1 xnuinput_fixed_axes=1}
 # the screen: written FB_MS milliseconds apart (33), in memory (/dev/shm), where tools/hosted/xnu-view.py reads it
@@ -107,7 +109,7 @@ for try in 1 2 3; do
   fi
   T0=$(date +%s)
   setsid nohup insmod "$H/xnu.ko" mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image=xnu/kc.bin trustcache=xnu/trustcache-mac.bin \
-    disk="$V/mac.img" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
+    disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
     input_in="$H/run/input" fb_dump="$FB" fb_dump_ms="$FB_MS" keystore="$H/run/keystore.bin" bootargs="\"$BOOTARGS\"" \
     serial="XN${ID:0:10}" ecid="0x${ID:10:12}" > "$H/run/insmod.log" 2>&1 < /dev/null &
   sleep 6
