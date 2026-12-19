@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* xnu-vt's output through the GPU: the output is a Vulkan display taken from the DRM file, the hosted frame's memory is
- * imported where it lies and copied on the GPU into the swapchain's image. */
+ * imported where it lies (as a host allocation, or as fki's dma-buf of the pages where the driver has no such import)
+ * and copied on the GPU into the swapchain's image. */
 #include "xnu-vt-vk.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #define CHECK(call) do { VkResult r_ = (call); if (r_ != VK_SUCCESS) vdie(#call ": %d", (int)r_); } while (0)
@@ -43,6 +45,8 @@ static uint32_t mid_w, mid_h;
 static VkResult (*acquire_drm_display)(VkPhysicalDevice, int32_t, VkDisplayKHR);
 static VkResult (*release_display)(VkPhysicalDevice, VkDisplayKHR);
 static VkResult (*host_pointer_properties)(VkDevice, VkExternalMemoryHandleTypeFlagBits, const void *, VkMemoryHostPointerPropertiesEXT *);
+static VkResult (*fd_properties)(VkDevice, VkExternalMemoryHandleTypeFlagBits, int, VkMemoryFdPropertiesKHR *);
+static int dmabuf;
 
 static uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags flags)
 {
@@ -128,17 +132,38 @@ void vkp_init(int drm, uint32_t connector, uint32_t width, uint32_t height, uint
         ;
     if (qfam == nq)
         vdie("no graphics queue");
-    static const char *const dext[] = {"VK_KHR_swapchain", "VK_EXT_external_memory_host"};
+    /* the hosted pages as a host allocation where the driver imports one, else as a dma-buf */
+    VkExtensionProperties have[512];
+    uint32_t nhave = 512, host = 0, fd = 0, dma = 0;
+    r = vkEnumerateDeviceExtensionProperties(pd, NULL, &nhave, have);
+    if (r != VK_SUCCESS && r != VK_INCOMPLETE)
+        vdie("vkEnumerateDeviceExtensionProperties: %d", (int)r);
+    for (uint32_t i = 0; i < nhave; i++) {
+        host |= !strcmp(have[i].extensionName, "VK_EXT_external_memory_host");
+        fd |= !strcmp(have[i].extensionName, "VK_KHR_external_memory_fd");
+        dma |= !strcmp(have[i].extensionName, "VK_EXT_external_memory_dma_buf");
+    }
+    if (!host && !(fd && dma))
+        vdie("%s imports neither a host allocation nor a dma-buf", props.deviceName);
+    dmabuf = !host;
+    const char *dext[] = {"VK_KHR_swapchain", "VK_EXT_external_memory_host", NULL};
+    if (dmabuf) {
+        dext[1] = "VK_KHR_external_memory_fd";
+        dext[2] = "VK_EXT_external_memory_dma_buf";
+    }
     float priority = 1;
     VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = qfam, .queueCount = 1,
         .pQueuePriorities = &priority};
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
-        .enabledExtensionCount = 2, .ppEnabledExtensionNames = dext};
+        .enabledExtensionCount = dmabuf ? 3 : 2, .ppEnabledExtensionNames = dext};
     CHECK(vkCreateDevice(pd, &dci, NULL, &dev));
     vkGetDeviceQueue(dev, qfam, 0, &queue);
-    host_pointer_properties = (void *)vkGetDeviceProcAddr(dev, "vkGetMemoryHostPointerPropertiesEXT");
-    if (!host_pointer_properties)
-        vdie("no VK_EXT_external_memory_host");
+    if (dmabuf)
+        fd_properties = (void *)vkGetDeviceProcAddr(dev, "vkGetMemoryFdPropertiesKHR");
+    else
+        host_pointer_properties = (void *)vkGetDeviceProcAddr(dev, "vkGetMemoryHostPointerPropertiesEXT");
+    if (dmabuf ? !fd_properties : !host_pointer_properties)
+        vdie("no entry point for importing the hosted pages");
     VkCommandPool pool;
     VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = qfam};
@@ -182,10 +207,15 @@ void vkp_init(int drm, uint32_t connector, uint32_t width, uint32_t height, uint
     run();
     vkDestroyBuffer(dev, white, NULL);
     vkFreeMemory(dev, white_mem, NULL);
-    fprintf(stderr, "xnu-vt: vulkan: %s\n", props.deviceName);
+    fprintf(stderr, "xnu-vt: vulkan: %s, the hosted pages as %s\n", props.deviceName, dmabuf ? "a dma-buf" : "a host allocation");
 }
 
-void vkp_source(unsigned slot, void *base, size_t size)
+int vkp_dmabuf(void)
+{
+    return dmabuf;
+}
+
+void vkp_source(unsigned slot, void *base, int fd, size_t size)
 {
     if (sources[slot].buffer) {
         CHECK(vkDeviceWaitIdle(dev));
@@ -195,13 +225,27 @@ void vkp_source(unsigned slot, void *base, size_t size)
     }
     if (!base)
         return;
-    VkExternalMemoryBufferCreateInfo ext = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
-        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+    VkExternalMemoryHandleTypeFlagBits type = dmabuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT :
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    VkExternalMemoryBufferCreateInfo ext = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = type};
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &ext, .size = size,
         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
     CHECK(vkCreateBuffer(dev, &bci, NULL, &sources[slot].buffer));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(dev, sources[slot].buffer, &req);
+    if (dmabuf) {
+        VkMemoryFdPropertiesKHR props = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+        CHECK(fd_properties(dev, type, fd, &props));
+        int own = dup(fd);   /* the driver keeps the file it imports */
+        if (own < 0)
+            vdie("dup of the hosted pages' dma-buf failed");
+        VkImportMemoryFdInfoKHR import = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .handleType = type, .fd = own};
+        VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import, .allocationSize = size,
+            .memoryTypeIndex = memory_type(req.memoryTypeBits & props.memoryTypeBits, 0)};
+        CHECK(vkAllocateMemory(dev, &ai, NULL, &sources[slot].mem));
+        CHECK(vkBindBufferMemory(dev, sources[slot].buffer, sources[slot].mem, 0));
+        return;
+    }
     VkMemoryHostPointerPropertiesEXT host = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     CHECK(host_pointer_properties(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, base, &host));
     VkImportMemoryHostPointerInfoEXT import = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,

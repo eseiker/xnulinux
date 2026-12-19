@@ -83,7 +83,8 @@ struct fb_ctl {
 #define FB_CTL_SIZE 0x40000
 #define FB_CTL_RANGES ((FB_CTL_SIZE - 128) / 16)
 static volatile struct fb_ctl *ctl;
-static struct { uint32_t id; void *map; size_t len; unsigned long used; } surfaces[VKP_SOURCES];
+static uint64_t fb_pa;   /* where ctl is */
+static struct { uint32_t id; void *map; size_t len; unsigned long used; int dmabuf; } surfaces[VKP_SOURCES];   /* dmabuf: -1 none */
 static unsigned long surface_clock, waits, recopies, forced, imported;
 static pthread_mutex_t gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 static int gpu, gpu_on, gpu_wanted;
@@ -403,6 +404,23 @@ static void *foreign(const struct range *ranges, unsigned count, size_t len)
     return p;
 }
 
+/* The same pages as a dma-buf, for a GPU that imports one (vkp_dmabuf); -1 where the GPU takes the mapping itself. */
+static int foreign_dmabuf(const struct range *ranges, unsigned count)
+{
+    if (!vkp_dmabuf())
+        return -1;
+    struct foreign_arg { uint64_t ranges, count; } arg = {(uintptr_t)ranges, count};
+    int hc = open("/dev/xnu-hostcall", O_RDWR | O_CLOEXEC);
+    if (hc < 0)
+        die("/dev/xnu-hostcall: %s", strerror(errno));
+    int fd = ioctl(hc, _IOW('X', 6, struct foreign_arg), &arg);   /* XNU_HOSTCALL_FOREIGN_DMABUF */
+    if (fd < 0)
+        die("the hosted system's memory at %#llx (%u ranges) as a dma-buf: %s", (unsigned long long)ranges[0].pa, count,
+            strerror(errno));
+    close(hc);
+    return fd;
+}
+
 static void gpu_hold(void)
 {
     __atomic_store_n(&gpu_wanted, 1, __ATOMIC_RELEASE);
@@ -444,13 +462,16 @@ static int frame_view(struct vkp_view *v, uint32_t seq, const char *const *rows)
                 return 0;
             source = oldest;
             if (surfaces[source].map) {
-                vkp_source(source, NULL, 0);
+                vkp_source(source, NULL, -1, 0);
                 munmap(surfaces[source].map, surfaces[source].len);
+                if (surfaces[source].dmabuf >= 0)
+                    close(surfaces[source].dmabuf);
             }
             surfaces[source].map = foreign(ranges, count, len);
+            surfaces[source].dmabuf = foreign_dmabuf(ranges, count);
             surfaces[source].len = len;
             surfaces[source].id = id;
-            vkp_source(source, surfaces[source].map, len);
+            vkp_source(source, surfaces[source].map, surfaces[source].dmabuf, len);
             imported++;
         }
         surfaces[source].used = ++surface_clock;
@@ -715,6 +736,7 @@ int main(int argc, char **argv)
         if (!f || fscanf(f, "%llu", (unsigned long long *)&all.pa) != 1 || !all.pa)
             die("xnu.ko's fb_pa: is the hosted system up, with a display?");
         fclose(f);
+        fb_pa = all.pa;
         ctl = foreign(&all, 1, all.len);
         if (ctl->magic != FB_CTL_MAGIC || !ctl->max_width || !ctl->max_height)
             die("%#llx is not the hosted display's memory", (unsigned long long)all.pa);
@@ -747,7 +769,9 @@ int main(int argc, char **argv)
     if (gpu) {
         pthread_t thread;
         vkp_init(drm, conn_id, mode_w, mode_h, (uint32_t)((uint64_t)mode.clock * 1000000 / ((uint64_t)mode.htotal * mode.vtotal)));
-        vkp_source(0, (void *)ctl, FB_CTL_SIZE + room);
+        struct range all = {fb_pa, FB_CTL_SIZE + room};
+        surfaces[0].dmabuf = foreign_dmabuf(&all, 1);
+        vkp_source(0, (void *)ctl, surfaces[0].dmabuf, FB_CTL_SIZE + room);
         if (pthread_create(&thread, NULL, present_main, NULL))
             die("no presenting thread");
     }
