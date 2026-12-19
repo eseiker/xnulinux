@@ -76,6 +76,8 @@ run() {
   grep -qw hfsplus /proc/filesystems || modprobe hfsplus 2>/dev/null || true
   if ! grep -qw hfsplus /proc/filesystems && [ -f "$O/hfsplus.ko" ]; then
     [ "$(modinfo -F vermagic "$O/hfsplus.ko" | cut -d' ' -f1)" = "$(uname -r)" ] || { echo "hfsplus.ko is not built for $(uname -r)" >&2; exit 2; }
+    # what it uses of other modules first (a kernel with CONFIG_CDROM=m: cdrom.ko, for HFS+ on a CD), as modprobe would
+    for m in $(modinfo -F depends "$O/hfsplus.ko" | tr , ' '); do modprobe "$m" || { echo "hfsplus.ko needs $m, which did not load" >&2; exit 2; }; done
     insmod "$O/hfsplus.ko" && own_hfsplus=1
   fi
   grep -qw hfsplus /proc/filesystems || { echo "this kernel has no hfsplus (CONFIG_HFSPLUS_FS): build with HFSPLUS_SRC=<its fs/hfsplus>" >&2; exit 2; }
