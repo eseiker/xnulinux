@@ -123,6 +123,9 @@ static void release_keys(void)
 
 /* Keyboards, mice and absolute pointers not open yet (at the VT's start, and those plugged in later); a device with
  * only a power or lid key stays with the system. */
+static char refused[MAX_DEV][sizeof devs[0].name];
+static int nrefused;
+
 static void open_devices(void)
 {
     DIR *d = opendir("/dev/input");
@@ -137,14 +140,20 @@ static void open_devices(void)
             continue;
         for (int i = 0; i < ndev; i++)
             open_already |= !strcmp(devs[i].name, e->d_name);
+        for (int i = 0; i < nrefused; i++)
+            open_already |= !strcmp(refused[i], e->d_name);
         if (open_already)
             continue;
         snprintf(path, sizeof path, "/dev/input/%s", e->d_name);
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0 && errno == ENOENT)
             continue;
-        if (fd < 0)
-            die("%s: %s", path, strerror(errno));
+        if (fd < 0) {   /* a device whose driver refuses an open (EPIPE from one of a MacBook's under Asahi) stays the system's */
+            fprintf(stderr, "xnu-vt: %s: %s: left to the system\n", path, strerror(errno));
+            if (nrefused < MAX_DEV)
+                strcpy(refused[nrefused++], e->d_name);   /* asked once: the scan each second does not ask again */
+            continue;
+        }
         ioctl(fd, EVIOCGBIT(0, sizeof ev), ev);
         ioctl(fd, EVIOCGBIT(EV_KEY, sizeof key), key);
         ioctl(fd, EVIOCGBIT(EV_REL, sizeof rel), rel);
