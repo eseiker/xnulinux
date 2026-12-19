@@ -106,7 +106,7 @@ fi
 # would ask it for DHCP and report a failed connection each time (unmanaged-devices=interface-name:xnu0 in
 # /etc/NetworkManager/conf.d keeps it away from the start)
 if command -v nmcli > /dev/null && [ "$(nmcli -g GENERAL.STATE device show xnu0 2>/dev/null)" != "10 (unmanaged)" ]; then
-  nmcli device set xnu0 managed no
+  nmcli device set xnu0 managed no || echo "NetworkManager did not take xnu0 as unmanaged: it may report a failed connection" >&2
 fi
 journalctl -k -b -q --no-pager -o cat --since "-10s" | grep '^fki:' || true
 
