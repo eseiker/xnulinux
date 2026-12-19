@@ -141,9 +141,14 @@ minute after `started`. The screen is 1280x800 until another mode is asked for.
 - **On a VT of its own.** `tools/hosted/xnu-vt` (`docs/display.md`) with `--output gpu` shows the hosted frames
   through Honeykrisp with no copy on the CPU, at the panel's refresh (120 Hz on an M2 Pro MacBook Pro), the pages
   imported as fki's dma-buf; `--mode native@2` gives macOS the panel's resolution at twice the density. Start it from
-  the desktop (the touchpad is opened then) and switch with Fn+Ctrl+Option+F8:
+  the desktop (the touchpad is opened then) and switch with Fn+Ctrl+Option+F8. The output is the display subsystem's
+  card, not the GPU's (`…406400000.gpu-card` has no KMS), and its number changes between boots:
 
-      sudo xnu-vt --tty /dev/tty8 --card /dev/dri/card2 --output gpu --mode native@2 --input ~/xnuvm/host/run/input
+      sudo xnu-vt --tty /dev/tty8 --card /dev/dri/by-path/platform-soc:display-subsystem-card --output gpu \
+          --mode native@2 --input ~/xnuvm/host/run/input
+
+  Open: coming back to the desktop from `--output gpu` has frozen the desktop (twice, the kernel still logging);
+  `--output kms` has not.
 
 - **The pointer** shown is Fedora's: the hosted cursor is a layer of its own that is not in the picture.
 - **The console** is `/dev/xnu-chan0`, a root shell of the hosted system, the user's after `run.sh`:
