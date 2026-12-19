@@ -9,8 +9,8 @@
 // (no reservation of fki's) answers -EOPNOTSUPP, and the driver lends nothing after that.
 //
 // The system's own need comes first, whatever the host asks: while its memory pressure is above normal, or its pages
-// that hold no process's live memory (free, inactive, speculative) are fewer than kKeep / 2, it takes chunks back; and it
-// lends only while the pressure is normal, those pages stay at kKeep or more after the chunk, and kQuiet seconds have
+// that hold no process's live memory (free, inactive, speculative) are fewer than half of keep() (a 16th of its memory),
+// it takes chunks back; and it lends only while the pressure is normal, those pages stay at keep() or more after the chunk, and kQuiet seconds have
 // passed since it last took memory back for its own need (so that lending does not undo at once what the need took).
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
@@ -22,17 +22,19 @@ extern "C" long linux64_balloon(uint64_t op, uint64_t pa, uint64_t len);
 // The kernel's own measures (osfmk/vm/vm_resident.c; bsd/kern/kern_memorystatus_notify.c, a vm_pressure_level_t)
 extern "C" unsigned int vm_page_free_count, vm_page_inactive_count, vm_page_speculative_count;
 extern "C" int memorystatus_vm_pressure_level;
+extern "C" uint64_t max_mem;			// the system's memory (osfmk/arm64/arm_vm_init.c)
 
 namespace {
 enum : uint64_t { kTarget = 0, kGive = 1, kTake = 2 };	// linux64/linux64_abi.h's enum linux64_balloon_op
 enum : int64_t { kEINVAL = 22, kEOPNOTSUPP = 95, kEBUSY = 16, kENXIO = 6 };	// Linux's errno values
 constexpr uint64_t kChunk = 2ULL << 20;		// what is wired and lent at a time
 constexpr uint64_t kStep = 256ULL << 20;	// at most this much lent or taken back a second
-constexpr uint64_t kKeep = 1ULL << 30;		// pages without a process's live memory the system keeps (see above)
 constexpr unsigned kQuiet = 30;			// seconds without lending after the system took memory back for itself
 enum : int { kPressureNormal = 0 };		// bsd/sys/event_private.h's kVMPressureNormal
 
 // The system's pages that hold no process's live memory: what lending a chunk takes from first
+// The pages without a process's live memory the system keeps: a 16th of its memory (1 GiB of 16)
+uint64_t keep() { return max_mem / 16; }
 uint64_t spare() { return ((uint64_t)vm_page_free_count + vm_page_inactive_count + vm_page_speculative_count) * page_size; }
 
 // A chunk lent: its memory, and its runs (in getPhysicalSegment's order) the host has: from the taken-th to the lent-th.
@@ -70,7 +72,7 @@ bool XnuBalloon::start(IOService *provider)
 	thread_deallocate(thread);
 	registerService();
 	IOLog("XnuBalloon: lends the host what it asks for (now %ld MiB) and the system can spare (%llu MiB kept), %llu MiB "
-	    "a second at most\n", target >> 20, kKeep >> 20, kStep >> 20);
+	    "a second at most\n", target >> 20, keep() >> 20, kStep >> 20);
 	return true;
 }
 
@@ -148,7 +150,7 @@ void XnuBalloon::run(void *self, wait_result_t)
 		long target = linux64_balloon(kTarget, 0, 0);
 		if (target < 0) continue;
 		for (uint64_t moved = 0; moved < kStep; moved += kChunk) {
-			bool need = memorystatus_vm_pressure_level != kPressureNormal || spare() < kKeep / 2;
+			bool need = memorystatus_vm_pressure_level != kPressureNormal || spare() < keep() / 2;
 			if (!need) needed = false;
 			if (need && b->fChunks) {
 				if (!needed) IOLog("XnuBalloon: the system needs its memory (pressure %d, %llu MiB spare): "
@@ -156,7 +158,7 @@ void XnuBalloon::run(void *self, wait_result_t)
 				needed = true; b->fQuiet = kQuiet;
 				if (!b->takeBack()) break;
 			} else if (!need && !b->fQuiet && b->fLent + kChunk <= (uint64_t)target && !b->fOff &&
-			    spare() >= kKeep + kChunk) {
+			    spare() >= keep() + kChunk) {
 				if (!b->lend()) break;
 			} else if (b->fLent > (uint64_t)target && b->fChunks) {
 				if (!b->takeBack()) break;
