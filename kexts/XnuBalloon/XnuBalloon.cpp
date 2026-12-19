@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: APSL-2.0
 // XnuBalloon: memory of the hosted system lent to the host while the system does not need it.
 //
-// Once a second it asks the host how much it wants lent (linux64_balloon, LINUX64_BALLOON_TARGET: xnu.ko's balloon_mb)
+// Once a second it asks the host how much it wants lent (linux64_balloon, LINUX64_BALLOON_TARGET: xnu.ko's balloon_mb),
+// telling it what the system has spare (spare(): xnu.ko's balloon_spare_mb, for the host to size the balloon by),
 // and moves towards it by at most kStep a second: to lend, it wires a chunk of the system's memory (kChunk, in one
 // physical run where the system has one, else in whatever runs it gets) and lends each run (LINUX64_BALLOON_GIVE); to
 // take back, the host gives the runs of the last chunk lent back (LINUX64_BALLOON_TAKE, zeroed) and the chunk is freed.
@@ -65,7 +66,7 @@ OSDefineMetaClassAndStructors(XnuBalloon, IOService)
 bool XnuBalloon::start(IOService *provider)
 {
 	if (!IOService::start(provider)) return false;
-	long target = linux64_balloon(kTarget, 0, 0);
+	long target = linux64_balloon(kTarget, spare(), 0);
 	if (target == -kENXIO) { IOLog("XnuBalloon: not on a host that borrows memory\n"); return false; }
 	thread_t thread;
 	if (kernel_thread_start(run, this, &thread) != KERN_SUCCESS) return false;
@@ -147,7 +148,7 @@ void XnuBalloon::run(void *self, wait_result_t)
 	for (;;) {
 		IOSleep(1000);
 		if (b->fQuiet) b->fQuiet--;
-		long target = linux64_balloon(kTarget, 0, 0);
+		long target = linux64_balloon(kTarget, spare(), 0);
 		if (target < 0) continue;
 		for (uint64_t moved = 0; moved < kStep; moved += kChunk) {
 			bool need = memorystatus_vm_pressure_level != kPressureNormal || spare() < keep() / 2;

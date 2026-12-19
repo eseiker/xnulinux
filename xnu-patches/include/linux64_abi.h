@@ -23,7 +23,7 @@
 #ifndef _LINUX64_ABI_H_
 #define _LINUX64_ABI_H_
 
-#define LINUX64_ABI_VERSION 12	/* 12: LINUX64_CALL_BALLOON (11: linux64_page_shift, which the host reads from the image) */
+#define LINUX64_ABI_VERSION 13	/* 13: the balloon's TARGET reports XNU's spare memory (12: LINUX64_CALL_BALLOON) */
 
 enum linux64_call {
 	LINUX64_CALL_KERNEL_TABLES  = 210,	/* boot: a1 = XNU's kernel L1 table; the host installs its kernel-range entries */
@@ -234,7 +234,8 @@ struct linux64_shm_req {
 
 /*
  * The balloon (LINUX64_CALL_BALLOON): memory XNU lends the host while it does not need it. LINUX64_BALLOON_TARGET:
- * result is how many bytes the host wants lent (its user sets it; XNU lends or takes back towards it at its own pace).
+ * result is how many bytes the host wants lent (its user sets it; XNU lends or takes back towards it at its own pace);
+ * pa is what XNU has spare as it asks (bytes of free, inactive and speculative pages), for the host to size it by.
  * LINUX64_BALLOON_GIVE: the len bytes at physical address pa (whole pages, wired by the lender) are the host's until
  * LINUX64_BALLOON_TAKE gives them back, zeroed; XNU touches none of them meanwhile. result: 0 or a negative errno of
  * the host's: -EINVAL (not whole pages; some lent already, or not lent), -EFAULT (not XNU's memory), -EOPNOTSUPP (memory

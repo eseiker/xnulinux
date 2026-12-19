@@ -13,7 +13,7 @@
 #   GPU (auto where drm/xnudrmd and a render node are there; off: the hosted system renders on its CPUs) the GPU
 #              bridge: drm/xnudrmd on the host's render node
 #   BALLOON (auto on a boot with fki's reservation; off: the size is left to balloon_mb by hand) balloon.sh sizes the
-#              balloon from the host's need: the hosted system has its memory while the host has enough
+#              balloon so that the host and the hosted system keep alike headroom
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for view.sh
 #   FB_MAX (3840x2400) the largest display mode xnu-vt --mode or fb_mode may ask for (a MacBook's panel: native@2)
 # The hosted system's memory, by what this boot's command line has (boot-once.sh):
@@ -179,6 +179,6 @@ chmod a+r "$FB" 2>/dev/null || true
 # the balloon lends only into fki's reservation (with none the host answers that it cannot take memory back)
 if [ "${CARVE%%=*}" = reserve_mb ] && [ "${BALLOON:-auto}" != off ]; then
   setsid nohup bash "$H/balloon.sh" > "$H/run/balloon.log" 2>&1 < /dev/null &
-  echo "balloon: sized from the host's need (run/balloon.log; BALLOON=off: by hand)"
+  echo "balloon: sized to keep both systems' headroom alike (run/balloon.log; BALLOON=off: by hand)"
 fi
 echo "started: kernel log with journalctl -k -f, stop with sudo bash $H/stop.sh"

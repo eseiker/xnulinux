@@ -333,12 +333,14 @@ static char *gpu_model;
 module_param(gpu_model, charp, 0444);
 /*
  * The balloon (kexts/XnuBalloon, LINUX64_CALL_BALLOON): MiB of the hosted system's memory the host wants lent to Linux,
- * which may be written while it runs (the system lends or takes back towards it at its own pace), and the MiB it has
- * lent. Only memory of fki's reservation (reserve_mb) can be lent.
+ * which may be written while it runs (the system lends or takes back towards it at its own pace), the MiB it has
+ * lent, and the MiB it had spare when it last asked (free, inactive and speculative pages: tools/asahi/host/balloon.sh
+ * keeps the host's headroom and this alike). Only memory of fki's reservation (reserve_mb) can be lent.
  */
-static unsigned long balloon_mb, balloon_lent_mb;
+static unsigned long balloon_mb, balloon_lent_mb, balloon_spare_mb;
 module_param(balloon_mb, ulong, 0644);
 module_param(balloon_lent_mb, ulong, 0444);
+module_param(balloon_spare_mb, ulong, 0444);
 static unsigned long balloon_lent;	/* bytes */
 /* The serial number, the memory's type and maker, and the disk's medium ("Solid State" or "Rotational", for XnuDisk). */
 static char *serial, *dram_type, *dram_vendor, *disk_medium;
@@ -1068,8 +1070,10 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 	if (call == LINUX64_CALL_BALLOON) {		/* XNU's memory lent to Linux: the target, or one run lent or back */
 		struct linux64_balloon_req *q = (struct linux64_balloon_req *)a1;
 		if (!q) return 0;
-		if (q->op == LINUX64_BALLOON_TARGET)
+		if (q->op == LINUX64_BALLOON_TARGET) {
+			WRITE_ONCE(balloon_spare_mb, q->pa >> 20);
 			q->result = (long)(READ_ONCE(balloon_mb) << 20);
+		}
 		else if (q->op == LINUX64_BALLOON_GIVE || q->op == LINUX64_BALLOON_TAKE) {
 			int give = q->op == LINUX64_BALLOON_GIVE;
 			u64_t pa = q->pa, len = q->len;
