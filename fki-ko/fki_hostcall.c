@@ -14,8 +14,8 @@
  *
  * The other way round, the service maps pages of the foreign kernel that a request names by physical address
  * (XNU_HOSTCALL_FOREIGN): it gets a file whose mmap() is those pages, in order, as pages a driver can pin (a GPU that
- * imports the mapping). Only pages of the foreign kernel's memory are taken (the carve-out's, or the reservation's):
- * they stay where they are, and stay until fki goes. XNU_HOSTCALL_FOREIGN_DMABUF gives the same pages as a dma-buf,
+ * imports the mapping). Only pages of the foreign kernel's memory are taken (the carve-out's, or the host's pages it was
+ * given): they stay where they are, and go back to Linux only once no one holds them. XNU_HOSTCALL_FOREIGN_DMABUF gives the same pages as a dma-buf,
  * for a GPU whose driver imports one but no process's mapping (Honeykrisp, Asahi's Vulkan driver); the service maps
  * the pages for itself with XNU_HOSTCALL_FOREIGN. XNU_HOSTCALL_FOREIGN_HELD says whether the host still holds any of such pages; the foreign kernel
  * reuses them after.
