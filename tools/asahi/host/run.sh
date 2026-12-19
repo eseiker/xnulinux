@@ -42,6 +42,7 @@ BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override
 # the screen: written FB_MS milliseconds apart (33), in memory (/dev/shm), where tools/hosted/xnu-view.py reads it
 FB=/dev/shm/xnu-fb.raw; FB_MS=${FB_MS:-33}
 FB_MAX=${FB_MAX:-3840x2400}
+FB_MB=$(( (${FB_MAX%x*} * ${FB_MAX#*x} * 4 + 1048575) >> 20 ))	# the room for that mode, in the boot data beside the RAM
 mkdir -p "$H/run"; : > "$H/run/input"; rm -f "$H/run/fb.raw" "$FB"; : > "$FB"; ln -s "$FB" "$H/run/fb.raw"	# (removed first: in /dev/shm root may not open another user's file to create it)
 chown "${SUDO_UID:-0}:${SUDO_GID:-0}" "$FB"; chmod 644 "$FB"
 rm -f "$H/run/keystore.bin"; truncate -s 1M "$H/run/keystore.bin"
@@ -52,7 +53,7 @@ if grep -q 'cma=6G@0x10180000000' /proc/cmdline && [ "${RESERVE_MB:-}" != 0 ]; t
   # fki.ko takes the area when it loads: 5888 of its 6144 MiB, the rest stays the drivers' (DMA). RESERVE_MB=0: no
   # reservation, XNU's DRAM asked of Linux in one piece when xnu.ko loads (RAM_MB, as on a boot without cma=)
   RESERVE_MB=${RESERVE_MB:-5888}
-  RAM_MB=${RAM_MB:-$((RESERVE_MB - 32 - 132))}	# up to 32 MiB to the first block boundary, then the image and the boot data
+  RAM_MB=${RAM_MB:-$((RESERVE_MB - 32 - 132 - FB_MB))}	# up to 32 MiB to the first block boundary, then the image, the boot data and the screen
   CARVE="reserve_mb=$RESERVE_MB"
 elif grep -qw 'mem=6G' /proc/cmdline; then
   # where this boot has things, for the record and for the checks below
@@ -78,7 +79,7 @@ PY
 )
   CARVE_BASE=${CARVE_BASE:-$1}; CARVE_MB=${CARVE_MB:-$2}
   [ "${CARVE_MB:-0}" -ge 2048 ] || { echo "the stretch Linux leaves is ${CARVE_MB:-0} MiB: $H/run/hostinfo-mem.txt" >&2; exit 1; }
-  RAM_MB=${RAM_MB:-$((CARVE_MB - 132))}	# the image, the boot data and the block below the image take the rest
+  RAM_MB=${RAM_MB:-$((CARVE_MB - 132 - FB_MB))}	# the image, the boot data, the screen and the block below the image take the rest
   CARVE="carve_base=$CARVE_BASE carve_mb=$CARVE_MB"
   echo "carve-out: $CARVE_MB MiB at $CARVE_BASE, RAM_MB=$RAM_MB"
 else
