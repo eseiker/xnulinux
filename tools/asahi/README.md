@@ -219,9 +219,8 @@ panel's from the start.
   `run.sh` starts `balloon.sh` to size it so that the two keep alike headroom: the host's `MemAvailable` and
   what macOS has spare (`balloon_spare_mb`, its free, inactive and speculative pages) are moved towards each other
   while they are more than `BALLOON_SLACK_PCT` (5) percent of the host's memory apart (`run/balloon.log`).
-  `kexts/XnuBalloon` moves by 256 MiB a second at most and puts macOS first: it lends only while macOS's memory pressure is normal and a 16th of its memory stays in free,
-  inactive and speculative pages, and takes chunks back when the pressure rises or those fall under half of that,
-  whatever it was asked. `balloon_lent_mb` says how much is lent. `BALLOON=off` leaves the size to the hand:
+  `kexts/XnuBalloon` moves by 256 MiB a second at most and puts macOS first: it lends only while macOS's memory pressure (the kernel's own level, Activity Monitor's) is
+  normal, and takes chunks back whatever it was asked when the pressure rises. `balloon_lent_mb` says how much is lent. `BALLOON=off` leaves the size to the hand:
   `echo 2048 | sudo tee /sys/module/xnu/parameters/balloon_mb`, `echo 0` for it all back. Linux puts only movable
   pages (the page cache, processes' memory) in what it is lent. (After `git pull`, link the new `host/*.sh` again.)
 
