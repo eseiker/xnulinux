@@ -18,7 +18,7 @@
 # Exit status 0: all four lines; 1: not; 2: could not run.
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd); P=$(cd "$D/../../.." && pwd); Q=$P/tools/qemu-smoke
-LINES=("hello from XNU user space" "getpid() = 1" "child after fork" "parent reaped child; halting")
+HELLO=("hello from XNU user space" "getpid() = 1" "child after fork" "parent reaped child; halting")
 
 build() {
   local K=$1 KC=$2 O=$3 uuid last sectors
@@ -114,12 +114,12 @@ run() {
   pid=$!
   since() { dmesg | awk -v m="$T0" 'f { sub(/^\[[^]]*\] */, ""); print } index($0, m) { f = 1 }'; }
   for _ in $(seq 1 $((TIMEOUT * 2))); do
-    since | grep -qF "EL0HELLO: ${LINES[3]}" && break
+    since | grep -qF "EL0HELLO: ${HELLO[3]}" && break
     kill -0 "$pid" 2>/dev/null || break
     sleep 0.5
   done
   log=$(since); printf '%s\n' "$log" > "$O/kernel.log"
-  for l in "${LINES[@]}"; do
+  for l in "${HELLO[@]}"; do
     if grep -qF "EL0HELLO: $l" <<< "$log"; then echo "$l"; else echo "MISSING: $l"; bad=1; fi
   done
   grep -E '^fki: xnu: monitor' <<< "$log" | tail -1 | grep -oE 'el0exc=[0-9]+ kfaults=[0-9]+' | sed 's/^/  /' || true
