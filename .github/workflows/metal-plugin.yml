@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Build gpu/xnu-cpu-metal (XnuCpuMetal.bundle, arm64 + arm64e, with lavapipe and the Venus driver of gpu/venus) on a macOS
-# runner; the arm64e LLVM is cached.
+# runner; the arm64e LLVM is cached. Started by a push to ci/metal-plugin or by hand.
 name: metal-plugin
 "on":
   workflow_call:
