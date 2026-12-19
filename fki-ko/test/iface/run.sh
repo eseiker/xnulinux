@@ -6,7 +6,8 @@
 # (and loads the module for that group) and fpload.c the process whose FP/SIMD registers a foreign entry must not touch.
 # On an arm64 Linux host of the project: root (sudo), fki.ko built in ../.. and not in use (no hosted system: the test
 # loads and unloads fki.ko itself, with the parameters each group of checks needs, and at the end loads it again with
-# those it found), the kernel's headers, cc, ip, losetup.
+# those it found), the kernel's headers (KDIR: /lib/modules/$(uname -r)/build by default), cc, ip, losetup. It runs as
+# the user and asks sudo itself: sudo before it would drop KDIR.
 #   run.sh            every group but the last
 #   run.sh NAME...    only these: enter clock idle cpus mem fault fp file blob net netq netwake chan shm unload reload
 #                     cpulist cpulist-bad reserve carve carve-hole
@@ -40,7 +41,7 @@ cleanup() {
 trap cleanup EXIT
 cp "$D/main.c" "$D/asm.S" "$D/Makefile" "$W/"; mkdir "$W/fki-ko"; cp "$P/fki-ko/fki.h" "$W/fki-ko/"
 log=$(make -s -C "$K" M="$W" KBUILD_EXTRA_SYMBOLS="$P/fki-ko/Module.symvers" modules 2>&1) && [ -e "$W/ifacetest.ko" ] ||
-  { echo "$log" | grep -iE "error|\*\*\*" | head -10 >&2; echo "the test module did not build" >&2; exit 2; }
+  { echo "$log" | grep -iE "error|\*\*\*" | head -10 >&2; echo "the test module did not build against $K (KDIR: the tree fki.ko was built with)" >&2; exit 2; }
 cc -O2 -Wall -o "$W/netpeer" "$D/netpeer.c" && cc -O2 -Wall -o "$W/fpload" "$D/fpload.c" && cc -O2 -Wall -o "$W/chanpeer" "$D/chanpeer.c" &&
   cc -O2 -Wall -o "$W/shmpeer" "$D/shmpeer.c" ||
   { echo "the helpers did not build" >&2; exit 2; }
