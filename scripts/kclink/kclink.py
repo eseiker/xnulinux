@@ -331,10 +331,16 @@ def main():
     for n in kept:
         for name, v in old_entries[n].exports().items():
             kept_exports.setdefault(name, u64(v + slide))
-    native_exports = {}
+    # a name more than one native kext defines (each its own _native_kext_start) is none of them for the others: a kext
+    # that lacks it is told so, instead of linking against another kext's (XNU: "start pointer is outside of kext range")
+    native_exports, defined_by = {}, {}
     for spec, kx in specs:
         for name, where in kx.globals.items():
             native_exports.setdefault(name, kx.addr_of(where))
+            defined_by[name] = defined_by.get(name, 0) + 1
+    for name, n in defined_by.items():
+        if n > 1:
+            del native_exports[name]
 
     def resolve(name):
         for table in (native_exports, kexports, kept_exports, ksyms):     # ksyms: the kernel's private symbols too

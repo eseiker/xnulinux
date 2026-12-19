@@ -180,6 +180,11 @@ class Natives(unittest.TestCase):
                       self.refused('--native', w.native(SPEC_THREE, [o])))
         self.assertIn(f'{THREE}: unresolved symbols: _nowhere',
                       self.refused('--native', w.native(SPEC_THREE, kext_three('_nowhere'))))
+        # a name two native kexts define (as each defines its own _native_kext_start) is neither one's for a third
+        again = w.native(dict(SPEC_ONE, name='Again', bundle='org.example.kext.again'), kext_one())
+        self.assertIn(f'{THREE}: unresolved symbols: _one_start',
+                      self.refused('--native', self.one, again,
+                                   w.native(dict(SPEC_THREE, start='_one_start'), kext_three('_kernel_data'))))
         big = kext_three('_kernel_data')
         big[0].section('__DATA', '__bss', zerofill=0x10000)
         self.assertIn(f'{THREE}: no room for its __DATA (0x100d0 bytes) in __DATA',

@@ -11,6 +11,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <kern/thread.h>
+#include <mach/kmod.h>
 
 extern "C" long linux64_balloon(uint64_t op, uint64_t pa, uint64_t len);
 
@@ -138,4 +139,9 @@ void XnuBalloon::run(void *self, wait_result_t)
 				break;
 		}
 	}
+}
+
+extern "C" {
+kern_return_t native_kext_start(kmod_info_t *, void *) { return KERN_SUCCESS; }
+kern_return_t native_kext_stop(kmod_info_t *, void *) { return KERN_SUCCESS; }
 }
