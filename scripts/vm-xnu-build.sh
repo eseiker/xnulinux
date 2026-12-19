@@ -44,6 +44,11 @@ patch_cctools() {
     grep -n -B3 'thread_state_data_t\[' "$T"
   done
 }
+# The pinned sources setup-linux.py checks must be clean: on a second run, take back patch_cctools' edits to them first
+# (patch_cctools puts them back after the toolchain step)
+for d in toolchains/linux-sources/*/; do
+  [ -d "$d/.git" ] && git -C "$d" checkout -q -- .
+done
 python3 scripts/setup-env.py toolchain --jobs 12
 patch_cctools
 # libclang_rt.cc_kext comes from the CLTools package (unpacked only; Darling is not needed for it)
