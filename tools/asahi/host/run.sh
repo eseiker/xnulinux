@@ -113,11 +113,12 @@ fi
 journalctl -k -b -q --no-pager -o cat --since "-10s" | grep '^fki:' || true
 
 # GPU=auto: the bridge's Linux end (./drm/xnudrmd, with virglrenderer on the host's render node) before xnu.ko, off
-# XNU's CPUs, and never restarted while XNU runs
+# XNU's CPUs (every CPU but CPU_LIST's), and never restarted while XNU runs
 if [ "${GPU:-off}" = auto ]; then
   pkill -x xnudrmd 2>/dev/null || true
   : > "$H/run/xnudrmd.log"
-  setsid nohup taskset -c 0-5 "$H/drm/xnudrmd" -v > "$H/run/xnudrmd.log" 2>&1 < /dev/null &
+  HOSTCPUS=$(for c in $(seq 0 $(($(nproc --all) - 1))); do case ",$CPU_LIST," in *",$c,"*) ;; *) printf '%s,' "$c";; esac; done)
+  setsid nohup taskset -c "${HOSTCPUS%,}" "$H/drm/xnudrmd" -v > "$H/run/xnudrmd.log" 2>&1 < /dev/null &
   for _ in $(seq 1 100); do grep -q "xnudrmd: serving" "$H/run/xnudrmd.log" && break; sleep 0.1; done
   grep -q "xnudrmd: serving" "$H/run/xnudrmd.log" || { echo "xnudrmd did not start: $(tail -3 "$H/run/xnudrmd.log")" >&2; exit 1; }
   grep -E "xnudrmd: serving" "$H/run/xnudrmd.log" | tail -1
