@@ -9,6 +9,8 @@
 #   smoke.sh build KDIR KC OUT    where the kernel tree and the compilers are: fki.ko and xnu.ko against KDIR, launchd,
 #                                 the disk; KC copied in. Needs make, cc, clang, ld64.lld, python3, sgdisk, mkfs.hfsplus
 #                                 and modinfo (Fedora: gdisk, hfsplus-tools, lld, kmod).
+#                                 HFSPLUS_SRC: fs/hfsplus of the kernel's own version, built into hfsplus.ko for a
+#                                 kernel without it (RHEL's: no CONFIG_HFSPLUS_FS); the run loads it for the copy.
 #   sudo smoke.sh run OUT         on the host, as root: launchd onto the disk (the host kernel's hfsplus), both modules
 #                                 loaded, XNU booted, its EL0HELLO lines waited for, both modules unloaded.
 #     CPUS (1), CPU_LIST (8,9: an M2 Pro's last two performance cores), RAM_MB (2048: asked of Linux in one piece),
@@ -29,6 +31,14 @@ build() {
   make -s -C "$K" M="$W/fki-ko" modules
   make -s -C "$K" M="$W/xnu-ko" KBUILD_EXTRA_SYMBOLS="$W/fki-ko/Module.symvers" modules
   cp "$W/fki-ko/fki.ko" "$W/xnu-ko/xnu.ko" "$O/"
+  if [ -n "${HFSPLUS_SRC:-}" ]; then
+    [ -f "$HFSPLUS_SRC/super.c" ] || { echo "HFSPLUS_SRC=$HFSPLUS_SRC: no fs/hfsplus there" >&2; exit 2; }
+    cp -r "$HFSPLUS_SRC" "$W/hfsplus"
+    make -s -C "$K" M="$W/hfsplus" CONFIG_HFSPLUS_FS=m modules
+    cp "$W/hfsplus/hfsplus.ko" "$O/"
+  else
+    rm -f "$O/hfsplus.ko"
+  fi
   cp "$KC" "$O/fw/xnu/kc-free.bin"
   # launchd: a static image (mkstatic.py) of ld64.lld's ad-hoc signed output
   clang --target=arm64-apple-macos13 -O1 -ffreestanding -fno-stack-protector -fno-builtin -fPIC -c "$Q/launchd.c" -o "$W/launchd.o"
@@ -60,9 +70,15 @@ run() {
   . "$O/disk.conf"
   CPUS=${CPUS:-1}; CPU_LIST=${CPU_LIST:-8,9}; RAM_MB=${RAM_MB:-2048}; TIMEOUT=${TIMEOUT:-300}
 
-  # launchd onto the volume: Linux's hfsplus mounts a journaled one only with force
+  # launchd onto the volume: Linux's hfsplus mounts a journaled one only with force. A kernel without it gets the
+  # build's hfsplus.ko (HFSPLUS_SRC) for the copy, unloaded after it
+  local own_hfsplus=
   grep -qw hfsplus /proc/filesystems || modprobe hfsplus 2>/dev/null || true
-  grep -qw hfsplus /proc/filesystems || { echo "this kernel has no hfsplus (CONFIG_HFSPLUS_FS): launchd cannot be put on the disk" >&2; exit 2; }
+  if ! grep -qw hfsplus /proc/filesystems && [ -f "$O/hfsplus.ko" ]; then
+    [ "$(modinfo -F vermagic "$O/hfsplus.ko" | cut -d' ' -f1)" = "$(uname -r)" ] || { echo "hfsplus.ko is not built for $(uname -r)" >&2; exit 2; }
+    insmod "$O/hfsplus.ko" && own_hfsplus=1
+  fi
+  grep -qw hfsplus /proc/filesystems || { echo "this kernel has no hfsplus (CONFIG_HFSPLUS_FS): build with HFSPLUS_SRC=<its fs/hfsplus>" >&2; exit 2; }
   lo=$(losetup --find --show --offset "$PART_OFF" --sizelimit "$PART_LEN" "$O/disk.img")
   mnt=$(mktemp -d)
   if mount -t hfsplus -o force "$lo" "$mnt"; then
@@ -71,6 +87,7 @@ run() {
     umount "$mnt"; m=0
   else m=1; fi
   rmdir "$mnt"; losetup -d "$lo"; sync
+  [ -z "$own_hfsplus" ] || rmmod hfsplus
   [ $m = 0 ] || { echo "the disk's volume did not mount" >&2; exit 2; }
 
   # the collection through the kernel's firmware path, given back at the end

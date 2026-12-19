@@ -19,6 +19,7 @@ reaches EL0, forks and halts. It needs no boot entry and no reboot. The build ha
 image-based host, a container), the run half on the host as root:
 
     bash tools/asahi/host/smoke.sh build "$K" kc-free.bin ~/xnusmoke     # make, clang, lld, gdisk, hfsplus-tools
+    # a kernel without hfsplus (RHEL's): HFSPLUS_SRC=<fs/hfsplus of its version> builds one for the run
     sudo bash tools/asahi/host/smoke.sh run ~/xnusmoke                   # CPUS, CPU_LIST (8,9), RAM_MB (2048)
 
 ### What it takes
