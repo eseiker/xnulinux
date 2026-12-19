@@ -25,7 +25,15 @@ static long xfork(long *child)	/* Darwin's fork trap: x0 is the other side's pid
 static unsigned long len(const char *s) { unsigned long n = 0; while (s[n]) n++; return n; }
 static void put(long fd, const char *s) { sys(4, fd, (long)s, len(s)); }
 
-void start(void)
+/*
+ * The entry: XNU leaves sp at the argument block of a static image (argc, argv, envp, the apple strings), which is 8- or
+ * 16-byte aligned by how many pointers that block has, and the C code below needs 16 (an sp-relative access with sp
+ * not 16-byte aligned is an SP alignment fault at EL0). dyld's own entry aligns it the same way.
+ */
+__asm__(".globl _start\n.p2align 2\n_start:\n"
+	"\tmov x29, #0\n\tmov x30, #0\n\tmov x9, sp\n\tand sp, x9, #~15\n\tbl _launchd_main\n\tb .\n");
+
+void launchd_main(void)
 {
 	long fd = sys(5, (long)"/dev/console", 2, 0), child, pid;
 	int status = 0;
