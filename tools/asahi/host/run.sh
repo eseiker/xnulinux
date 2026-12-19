@@ -5,8 +5,9 @@
 # volumes' UUIDs in ../mac.conf). Nothing is installed and nothing outlives a reboot: the modules are loaded from that
 # directory, the collection is read from its fw/ through the kernel's firmware path (given back by stop.sh), and the
 # run's files are in its run/.
-#   CPUS (2), CPU_LIST (6,7: two Firestorm cores), RAM_MB, BOOTARGS. CPU_LIST may name every CPU: XNU's CPU gives its
-#   Linux CPU back while it is idle, or preempted in user code, and at least every 2 ms in its kernel (docs/smp.md)
+#   CPU_LIST (every CPU, the fastest first: XNU boots on the first), CPUS (CPU_LIST's count), RAM_MB, BOOTARGS.
+#   XNU's CPU gives its Linux CPU back while it is idle, or preempted in user code, and at least every 2 ms in its
+#   kernel (docs/smp.md), so the host keeps what the hosted system does not use. CPU_LIST=6,7 CPUS=2: two cores only
 #   RESERVE_MB (on a cma= boot, the area less 256 MiB: 5888 of cma=6G; 0: none)
 #   DISK (../mac.img): the disk elsewhere, e.g. on a drive whose filesystem cannot hold this directory's links
 #   GPU=auto   the GPU bridge: drm/xnudrmd on the host's render node (off: the hosted system renders on its CPUs)
@@ -29,7 +30,12 @@ for m in fki xnu; do
 done
 . "$V/mac.conf"
 DISK=${DISK:-$V/mac.img}; [ -f "$DISK" ] || { echo "no disk at $DISK (DISK=)" >&2; exit 1; }
-CPUS=${CPUS:-2}; CPU_LIST=${CPU_LIST:-6,7}
+if [ -z "${CPU_LIST:-}" ]; then
+  CPU_LIST=$(for d in /sys/devices/system/cpu/cpu[0-9]*; do
+      [ "$(cat "$d/online" 2>/dev/null || echo 1)" = 1 ] && echo "$(cat "$d/cpu_capacity" 2>/dev/null || echo 0) ${d##*cpu}"
+    done | sort -k1,1nr -k2,2n | awk '{ printf "%s%s", s, $2; s = "," }')
+fi
+CPUS=${CPUS:-$(echo "$CPU_LIST" | tr ',' '\n' | wc -l)}
 # XNU's efficiency cores (xnu.ko's ecpus: bit n for the n-th CPU of CPU_LIST), so its AMP scheduler keeps foreground
 # threads off them: the CPUs below the host's largest capacity (a MacBook's Blizzard cores)
 ECPUS=0; MAXCAP=$(cat /sys/devices/system/cpu/cpu*/cpu_capacity 2>/dev/null | sort -n | tail -1); n=0
