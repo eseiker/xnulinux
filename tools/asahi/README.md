@@ -11,6 +11,16 @@ time). The sections after this one are the record of how it got there. Three thi
 entry, the start and the stop. Nothing is installed into the system: no module in `/lib/modules`, no service, and
 the default boot entry stays as it is.
 
+### First: a hosted XNU with no Apple binary
+
+Before a macOS disk, `host/smoke.sh` boots XNU from the collection without Apple's kexts (16K: the `kc-free-16k`
+artifact of `.github/workflows/qemu-smoke.yml`) and a small HFS+ disk whose only program is a static `launchd`, which
+reaches EL0, forks and halts. It needs no boot entry and no reboot. The build half runs where the compilers are (on an
+image-based host, a container), the run half on the host as root:
+
+    bash tools/asahi/host/smoke.sh build "$K" kc-free.bin ~/xnusmoke     # make, clang, lld, gdisk, hfsplus-tools
+    sudo bash tools/asahi/host/smoke.sh run ~/xnusmoke                   # CPUS, CPU_LIST (8,9), RAM_MB (2048)
+
 ### What it takes
 
 - The Mac's own Fedora with the 16K kernel, and `kernel-16k-devel` of the same version (unpacked from its RPM is
