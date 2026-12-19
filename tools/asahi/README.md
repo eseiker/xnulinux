@@ -175,7 +175,9 @@ as a failed connection. `run.sh` tells it to leave `xnu0` alone before loading `
 (`/run/NetworkManager/conf.d`); for good, the same `[keyfile]` and `unmanaged-devices=interface-name:xnu0` in
 `/etc/NetworkManager/conf.d/xnulinux.conf`.
 
-Stop the hosted system before the Mac sleeps, reboots or the guest is started: nothing else ends it cleanly.
+Stop the hosted system before the Mac sleeps, reboots or the guest is started: nothing else ends it cleanly. A suspend
+with it running froze the machine on resume, so `run.sh` blocks sleep (`systemd-inhibit`, the lid included) until
+`xnu.ko` is unloaded.
 
 ### In a KVM guest instead
 

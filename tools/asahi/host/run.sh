@@ -176,6 +176,14 @@ echo "$LOG" | grep -E '^fki: (xnu|carve|[0-9])' | tail -25 | cut -c1-160
 [ ! -e /dev/xnu-chan0 ] || chown "${SUDO_UID:-0}" /dev/xnu-chan0
 chmod a+r "$FB" 2>/dev/null || true
 [ -d /sys/module/xnu ] || { echo "xnu.ko is not loaded: $(cat "$H/run/insmod.log")" >&2; exit 1; }
+# No sleep while it runs: neither module takes the CPUs XNU is on through a suspend (README.md, "Start, look, stop"), and
+# the machine froze on resume. A block on logind's sleep (the lid and the menu's Suspend included) for as long as xnu.ko
+# is loaded; without logind the run goes on with a warning.
+if command -v systemd-inhibit > /dev/null; then
+  setsid nohup systemd-inhibit --what=sleep --mode=block --who=xnulinux --why="a hosted macOS is running" \
+    bash -c 'while [ -d /sys/module/xnu ]; do sleep 5; done' > /dev/null 2>&1 < /dev/null &
+  echo "sleep blocked while the hosted system runs (stop.sh first, then suspend)"
+else echo "no systemd-inhibit: do not suspend while the hosted system runs (the machine freezes on resume)" >&2; fi
 # the balloon lends only into fki's reservation (with none the host answers that it cannot take memory back)
 if [ "${CARVE%%=*}" = reserve_mb ] && [ "${BALLOON:-auto}" != off ]; then
   setsid nohup bash "$H/balloon.sh" > "$H/run/balloon.log" 2>&1 < /dev/null &
