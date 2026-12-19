@@ -12,6 +12,8 @@
 #   DISK (../mac.img): the disk elsewhere, e.g. on a drive whose filesystem cannot hold this directory's links
 #   GPU (auto where drm/xnudrmd and a render node are there; off: the hosted system renders on its CPUs) the GPU
 #              bridge: drm/xnudrmd on the host's render node
+#   BALLOON (auto on a boot with fki's reservation; off: the size is left to balloon_mb by hand) balloon.sh sizes the
+#              balloon from the host's need: the hosted system has its memory while the host has enough
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for view.sh
 #   FB_MAX (3840x2400) the largest display mode xnu-vt --mode or fb_mode may ask for (a MacBook's panel: native@2)
 # The hosted system's memory, by what this boot's command line has (boot-once.sh):
@@ -173,5 +175,10 @@ echo "$LOG" | grep -E '^fki: (xnu|carve|[0-9])' | tail -25 | cut -c1-160
 # the hosted console and the screen, for the user who started this
 [ ! -e /dev/xnu-chan0 ] || chown "${SUDO_UID:-0}" /dev/xnu-chan0
 chmod a+r "$FB" 2>/dev/null || true
-if [ -d /sys/module/xnu ]; then echo "started: kernel log with journalctl -k -f, stop with sudo bash $H/stop.sh"
-else echo "xnu.ko is not loaded: $(cat "$H/run/insmod.log")" >&2; exit 1; fi
+[ -d /sys/module/xnu ] || { echo "xnu.ko is not loaded: $(cat "$H/run/insmod.log")" >&2; exit 1; }
+# the balloon lends only into fki's reservation (with none the host answers that it cannot take memory back)
+if [ "${CARVE%%=*}" = reserve_mb ] && [ "${BALLOON:-auto}" != off ]; then
+  setsid nohup bash "$H/balloon.sh" > "$H/run/balloon.log" 2>&1 < /dev/null &
+  echo "balloon: sized from the host's need (run/balloon.log; BALLOON=off: by hand)"
+fi
+echo "started: kernel log with journalctl -k -f, stop with sudo bash $H/stop.sh"
