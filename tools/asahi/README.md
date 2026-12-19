@@ -54,7 +54,7 @@ The scripts of `host/` are linked into it, and find the rest by where they are:
 |---|---|
 | `fki.ko`, `xnu.ko` | built for the running kernel (`run.sh` refuses another's) |
 | `fw/xnu/kc.bin`, `fw/xnu/trustcache-mac.bin` | read through the kernel's firmware path, which `run.sh` sets and `stop.sh` gives back |
-| `drm/xnudrmd` | for `GPU=auto` only ("The Mac's GPU" below) |
+| `drm/xnudrmd` | the GPU bridge: where it and a render node are there, `run.sh` starts it (`GPU=auto`; `GPU=off` without) ("The Mac's GPU" below) |
 | `run/` | the run's files: `input` (keys and pointer), `fb.raw` (a link to the screen in `/dev/shm`), the keystore, logs |
 
 ### Memory: one boot entry

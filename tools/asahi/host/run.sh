@@ -10,7 +10,8 @@
 #   kernel (docs/smp.md), so the host keeps what the hosted system does not use. CPU_LIST=6,7 CPUS=2: two cores only
 #   RESERVE_MB (on a cma= boot, the area less 256 MiB: 5888 of cma=6G; 0: none)
 #   DISK (../mac.img): the disk elsewhere, e.g. on a drive whose filesystem cannot hold this directory's links
-#   GPU=auto   the GPU bridge: drm/xnudrmd on the host's render node (off: the hosted system renders on its CPUs)
+#   GPU (auto where drm/xnudrmd and a render node are there; off: the hosted system renders on its CPUs) the GPU
+#              bridge: drm/xnudrmd on the host's render node
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for view.sh
 #   FB_MAX (3840x2400) the largest display mode xnu-vt --mode or fb_mode may ask for (a MacBook's panel: native@2)
 # The hosted system's memory, by what this boot's command line has (boot-once.sh):
@@ -135,7 +136,12 @@ journalctl -k -b -q --no-pager -o cat --since "-10s" | grep '^fki:' || true
 
 # GPU=auto: the bridge's Linux end (./drm/xnudrmd, with virglrenderer on the host's render node) before xnu.ko, off
 # XNU's CPUs (every CPU but CPU_LIST's), and never restarted while XNU runs
-if [ "${GPU:-off}" = auto ]; then
+if [ -z "${GPU:-}" ]; then
+  GPU=off; [ -x "$H/drm/xnudrmd" ] && ls /dev/dri/renderD* > /dev/null 2>&1 && GPU=auto
+  echo "GPU=$GPU"
+fi
+case $GPU in auto|off) ;; *) echo "GPU=$GPU: auto or off" >&2; exit 1 ;; esac
+if [ "$GPU" = auto ]; then
   pkill -x xnudrmd 2>/dev/null || true
   : > "$H/run/xnudrmd.log"
   HOSTCPUS=$(for c in $(seq 0 $(($(nproc --all) - 1))); do case ",$CPU_LIST," in *",$c,"*) ;; *) printf '%s,' "$c";; esac; done)
