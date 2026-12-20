@@ -3124,6 +3124,10 @@ static XcmBuffer *xcmSurfaceBacking(id self, IOSurfaceRef surface, uint8_t *root
 
 // A texture over the surface's own pages; nil where the device does not import them.
 static XcmTexture *xcmNewTextureOverIOSurface(id self, MTLTextureDescriptor *desc, IOSurfaceRef surface, NSUInteger plane) {
+    // A device that imports no pages by their pointer (Venus) would make the no-copy buffer below a copy of the whole
+    // surface, which the import check then discards: WindowServer did that for each IOSurface texture it made, about
+    // half its main thread on an M2 Pro. Such a device's texture copies the surface's pixels (the caller's path).
+    if (!xm2v_device_imports_host_pointers(gXm2vDevice)) return nil;
     if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return nil;
     uint8_t *root = (uint8_t *)IOSurfaceGetBaseAddress(surface);
     size_t alloc = IOSurfaceGetAllocSize(surface), page = (size_t)getpagesize();

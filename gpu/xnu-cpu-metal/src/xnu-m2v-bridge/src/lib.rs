@@ -507,6 +507,13 @@ pub extern "C" fn xm2v_device_max_buffer_length(dev: *const Device) -> u64 {
     guard(0, || Ok(get(dev)?.properties().max_buffer_length))
 }
 
+/// Whether a no-copy buffer on the device can use its pages in place (`xm2v_buffer_imported`); false on Venus, where
+/// every one is a copy of its pages.
+#[no_mangle]
+pub extern "C" fn xm2v_device_imports_host_pointers(dev: *const Device) -> bool {
+    guard(false, || Ok(get(dev)?.imports_host_pointers()))
+}
+
 #[no_mangle]
 pub extern "C" fn xm2v_device_max_threads_per_threadgroup(
     dev: *const Device,
