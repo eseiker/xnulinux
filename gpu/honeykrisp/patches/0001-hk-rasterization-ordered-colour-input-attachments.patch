@@ -10,11 +10,14 @@ fills) then draws every overlapping fragment over the pixel as it was before the
 triangle fans their paths are filled with.
 
 The hardware reads the tile in rasterization order (wait_pix before ld_tile, as the GL driver's coherent fbfetch
-does). Where a pipeline asks for rasterization-order colour access and its state fixes the tilebuffer (the colour
-formats, one sample, no spilled render target, a static input attachment map), a colour input attachment's read is a
-read of the tile: lowered to load_output with fb_fetch_output before nir_lower_input_attachments, then by
-agx_nir_lower_tilebuffer, after the outputs went to the epilog, against the layout hk_CmdBeginRendering builds from
-the same formats (agx_build_tilebuffer_layout). The tile holds only the format's channels: the others read as an image
+does). Where the fragment shader's state fixes the tilebuffer (the colour formats, one sample, no spilled render
+target, a static input attachment map), a read of a colour attachment as an input attachment is a read of the tile,
+whether or not the pipeline asks for rasterization order: in a graphics pipeline library (metal2vulkan's pipelines)
+the colour blend state that carries the flag is another library's, compiled apart from the fragment shader, and the
+tile holds every earlier write of the pixel, which a read after a barrier reads too. The read is lowered to
+load_output with fb_fetch_output before nir_lower_input_attachments, then by agx_nir_lower_tilebuffer, after the
+outputs went to the epilog, against the layout hk_CmdBeginRendering builds from the same formats
+(agx_build_tilebuffer_layout). The tile holds only the format's channels: the others read as an image
 read reads them (0, and 1 in alpha or in the alpha of a format without one). The fragment key carries that state.
 Every other read stays a texture fetch. VK_EXT_rasterization_order_attachment_access is exposed for colour.
 
@@ -87,7 +90,7 @@ index bbfda00..c5a51c8 100644
        .robustBufferAccess2 = true,
        .robustImageAccess2 = true,
 diff --git a/src/asahi/vulkan/hk_shader.c b/src/asahi/vulkan/hk_shader.c
-index da99bff..942f98f 100644
+index da99bff..3298299 100644
 --- a/src/asahi/vulkan/hk_shader.c
 +++ b/src/asahi/vulkan/hk_shader.c
 @@ -23,6 +23,7 @@
@@ -119,7 +122,7 @@ index da99bff..942f98f 100644
  
  struct hk_vs_key {
     struct agx_velem_key attribs[32];
-@@ -223,14 +233,169 @@ hk_populate_vs_key(struct hk_vs_key *key,
+@@ -223,14 +233,172 @@ hk_populate_vs_key(struct hk_vs_key *key,
     }
  }
  
@@ -137,11 +140,15 @@ index da99bff..942f98f 100644
 +                                      key->tib_samples, true);
 +}
 +
-+/* Colour input attachments are read from the tile, in rasterization order,
-+ * where the pipeline asks for that order and its state fixes the tilebuffer:
-+ * the colour formats, one sample (an input attachment of a multisampled render
-+ * reads any sample), no spilled render target, and the input attachment map.
-+ * Elsewhere they are read as images, ordered between draws by barriers alone.
++/* Colour input attachments that are the render's colour attachments are read
++ * from the tile, in rasterization order, where the fragment shader's state
++ * fixes the tilebuffer: the colour formats, one sample (an input attachment of
++ * a multisampled render reads any sample), no spilled render target, and the
++ * input attachment map. Whether the pipeline asks for that order does not
++ * matter: in a graphics pipeline library the colour blend state that carries
++ * the flag is another library's, compiled apart from the fragment shader, and
++ * the tile holds every earlier write of the pixel, which is what a read after
++ * a barrier reads too. Elsewhere they are read as images.
 + */
 +static void
 +hk_populate_fs_tib_key(struct hk_fs_key *key,
@@ -159,8 +166,7 @@ index da99bff..942f98f 100644
 +                BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP));
 +   }
 +
-+   if (!(state->rasterization_order_access & VK_IMAGE_ASPECT_COLOR_BIT) ||
-+       state->rp == NULL || state->ms == NULL ||
++   if (state->rp == NULL || state->ms == NULL ||
 +       state->rp->attachments == MESA_VK_RP_ATTACHMENT_INFO_INVALID ||
 +       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
 +       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP) ||
@@ -290,7 +296,7 @@ index da99bff..942f98f 100644
  
     if (state->pipeline_flags &
         VK_PIPELINE_CREATE_2_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)
-@@ -256,6 +421,8 @@ hk_populate_fs_key(struct hk_fs_key *key,
+@@ -256,6 +424,8 @@ hk_populate_fs_key(struct hk_fs_key *key,
     const struct vk_multisample_state *ms = state->ms;
     if (ms != NULL && ms->sample_shading_enable)
        key->force_sample_shading = true;
@@ -299,7 +305,7 @@ index da99bff..942f98f 100644
  }
  
  enum hk_feature_key {
-@@ -280,7 +447,12 @@ hk_hash_graphics_state(struct vk_physical_device *device,
+@@ -280,7 +450,12 @@ hk_hash_graphics_state(struct vk_physical_device *device,
        struct hk_vs_key key;
        hk_populate_vs_key(&key, state);
        _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
@@ -313,7 +319,7 @@ index da99bff..942f98f 100644
        struct hk_fs_key key;
        hk_populate_fs_key(&key, state);
        _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
-@@ -788,7 +960,8 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
+@@ -788,7 +963,8 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
               const struct vk_pipeline_robustness_state *rs, bool is_multiview,
               uint32_t set_layout_count,
               struct vk_descriptor_set_layout *const *set_layouts,
@@ -323,7 +329,7 @@ index da99bff..942f98f 100644
  {
     if (HK_PERF(dev, NOROBUST)) {
        rs = &vk_robustness_disabled;
-@@ -800,6 +973,14 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
+@@ -800,6 +976,14 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
     NIR_PASS(_, nir, nir_opt_access, &access_options);
  
     if (nir->info.stage == MESA_SHADER_FRAGMENT) {
@@ -338,7 +344,7 @@ index da99bff..942f98f 100644
        NIR_PASS(_, nir, nir_lower_input_attachments,
                 &(nir_input_attachment_options){
                    .use_view_id_for_layer = is_multiview,
-@@ -1074,6 +1255,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
+@@ -1074,6 +1258,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                 nir_xfb_info *xfb_info, unsigned set_count)
  {
     unsigned nr_vbos = 0;
@@ -346,7 +352,7 @@ index da99bff..942f98f 100644
     bool kill_psiz = false;
  
     /* For now, only shader objects are supported */
-@@ -1091,6 +1273,17 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
+@@ -1091,6 +1276,17 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
        NIR_PASS(_, nir, agx_nir_lower_discard_zs_emit);
        NIR_PASS(_, nir, agx_nir_lower_fs_output_to_epilog,
                 &shader->info.fs.epilog_key);
@@ -364,7 +370,7 @@ index da99bff..942f98f 100644
        NIR_PASS(_, nir, agx_nir_lower_sample_mask);
  
        if (nir->info.fs.uses_sample_shading) {
-@@ -1195,6 +1388,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
+@@ -1195,6 +1391,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
  
     assert(nir->info.io_lowered);
     agx_compile_shader_nir(nir, &backend_key, &shader->b);
@@ -372,7 +378,7 @@ index da99bff..942f98f 100644
  
     if (lock)
        simple_mtx_unlock(lock);
-@@ -1318,7 +1512,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
+@@ -1318,7 +1515,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
  
     if (!nir->info.io_lowered) {
        hk_lower_nir(dev, nir, info->robustness, false, info->set_layout_count,
@@ -381,7 +387,7 @@ index da99bff..942f98f 100644
     }
  
     mesa_shader_stage sw_stage = nir->info.stage;
-@@ -1606,7 +1800,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
+@@ -1606,7 +1803,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
        nir_shader *nir = info->nir;
  
        hk_lower_nir(dev, nir, info->robustness, is_multiview,

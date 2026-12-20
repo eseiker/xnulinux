@@ -44,8 +44,9 @@ meson setup mesa/build mesa "${NATIVE[@]}" --prefix="$PREFIX" --buildtype=releas
 ninja -C mesa/build install > ninja.log 2>&1 || { grep -E "error|FAILED" ninja.log | head -30; exit 1; }
 ICD=$(ls "$PREFIX"/share/vulkan/icd.d/asahi_icd.*.json)
 VK_DRIVER_FILES="$ICD" vulkaninfo 2>/dev/null | grep -E "deviceName|driverInfo|rasterizationOrderColorAttachmentAccess" | sort -u
-# The patch's check (test/ordered-read.c): a rasterization-ordered input attachment read compiles to a read of the tile,
-# a plain one to a texture fetch, for the formats macOS's surfaces take (R8, RGBA8, BGRA8, RGBA16F)
+# The patch's check (test/ordered-read.c): a read of the colour attachment as an input attachment compiles to a read of
+# the tile, with or without the rasterization-order flags, for the formats macOS's surfaces take (R8, RGBA8, BGRA8,
+# RGBA16F)
 glslangValidator -V "$HERE"/test/fullscreen.vert -o fullscreen.spv > /dev/null
 glslangValidator -V "$HERE"/test/ordered-read.frag -o ordered-read.spv > /dev/null
 cc -O2 "$HERE"/test/ordered-read.c -o ordered-read -lvulkan
@@ -53,6 +54,6 @@ for fmt in 9 37 44 97; do
   VK_DRIVER_FILES="$ICD" FMT=$fmt AGX_MESA_DEBUG=shaders ./ordered-read ordered > ordered.log 2>&1 &&
     grep -q ld_tile ordered.log || { echo "format $fmt: the ordered read is not a read of the tile (ordered.log)" >&2; exit 1; }
 done
-VK_DRIVER_FILES="$ICD" AGX_MESA_DEBUG=shaders ./ordered-read plain > plain.log 2>&1 && ! grep -q ld_tile plain.log ||
-  { echo "the plain read reads the tile, or failed (plain.log)" >&2; exit 1; }
+VK_DRIVER_FILES="$ICD" AGX_MESA_DEBUG=shaders ./ordered-read plain > plain.log 2>&1 && grep -q ld_tile plain.log ||
+  { echo "the read without the flags is not a read of the tile (plain.log)" >&2; exit 1; }
 echo "installed: $ICD (ordered input attachment reads from the tile: checked)"

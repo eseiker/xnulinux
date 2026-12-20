@@ -2,7 +2,8 @@
 // A pipeline whose fragment shader reads its colour attachment as an input attachment, in a subpass that reads and
 // writes it, with or without rasterization-order access (argv[1]: "ordered" or "plain"), of format FMT (a VkFormat
 // number; R8G8B8A8_UNORM). Only creates the pipeline: the driver compiles the shader, which AGX_MESA_DEBUG=shaders
-// prints, where build.sh looks for the read of the tile (ld_tile) in the ordered one and its absence in the plain one.
+// prints, where build.sh looks for the read of the tile (ld_tile) in both: a fragment shader compiled in a graphics
+// pipeline library does not see the colour blend state's flag, so the patch reads the tile without it too.
 // fullscreen.spv and ordered-read.spv are read from the current directory.
 #include <stdio.h>
 #include <stdlib.h>
