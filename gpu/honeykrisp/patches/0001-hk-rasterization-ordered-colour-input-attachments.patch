@@ -18,6 +18,41 @@ the same formats (agx_build_tilebuffer_layout). The tile holds only the format's
 read reads them (0, and 1 in alpha or in the alpha of a format without one). The fragment key carries that state.
 Every other read stays a texture fetch. VK_EXT_rasterization_order_attachment_access is exposed for colour.
 
+A draw whose render's tilebuffer differs from the one such a shader was compiled for (formats or samples) is logged
+once per shader (mesa_logw), since the read would then take the wrong bytes of the tile.
+
+diff --git a/src/asahi/vulkan/hk_cmd_draw.c b/src/asahi/vulkan/hk_cmd_draw.c
+index 417d4b3..fc6f1fc 100644
+--- a/src/asahi/vulkan/hk_cmd_draw.c
++++ b/src/asahi/vulkan/hk_cmd_draw.c
+@@ -2323,6 +2323,27 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
+    struct hk_linked_shader *linked_fs = gfx->linked[MESA_SHADER_FRAGMENT];
+    bool linked_fs_dirty = IS_LINKED_DIRTY(FRAGMENT);
+ 
++   /* A shader that reads colour input attachments from the tile was compiled
++    * for the pipeline's formats: say so where the render's tilebuffer differs
++    */
++   if (fs && fs->info.fs.tib_samples && !fs->tib_mismatch_logged) {
++      const struct agx_tilebuffer_layout *tib = &render->tilebuffer;
++      bool same = tib->nr_samples == fs->info.fs.tib_samples;
++      for (unsigned i = 0; i < HK_MAX_RTS; ++i)
++         same &= tib->logical_format[i] == fs->info.fs.tib_formats[i];
++
++      if (!same) {
++         fs->tib_mismatch_logged = true;
++         mesa_logw("hk: a shader reads the tile laid out for %u sample(s) and "
++                   "formats %u %u %u %u, but the render has %u and %u %u %u %u",
++                   fs->info.fs.tib_samples, fs->info.fs.tib_formats[0],
++                   fs->info.fs.tib_formats[1], fs->info.fs.tib_formats[2],
++                   fs->info.fs.tib_formats[3], tib->nr_samples,
++                   tib->logical_format[0], tib->logical_format[1],
++                   tib->logical_format[2], tib->logical_format[3]);
++      }
++   }
++
+    bool varyings_dirty = gfx->dirty & HK_DIRTY_VARYINGS;
+ 
+    bool face_dirty =
 diff --git a/src/asahi/vulkan/hk_physical_device.c b/src/asahi/vulkan/hk_physical_device.c
 index bbfda00..c5a51c8 100644
 --- a/src/asahi/vulkan/hk_physical_device.c
@@ -45,7 +80,7 @@ index bbfda00..c5a51c8 100644
        .robustBufferAccess2 = true,
        .robustImageAccess2 = true,
 diff --git a/src/asahi/vulkan/hk_shader.c b/src/asahi/vulkan/hk_shader.c
-index da99bff..4447d63 100644
+index da99bff..c254eb3 100644
 --- a/src/asahi/vulkan/hk_shader.c
 +++ b/src/asahi/vulkan/hk_shader.c
 @@ -23,6 +23,7 @@
@@ -250,7 +285,7 @@ index da99bff..4447d63 100644
     bool kill_psiz = false;
  
     /* For now, only shader objects are supported */
-@@ -1091,6 +1237,14 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
+@@ -1091,6 +1237,17 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
        NIR_PASS(_, nir, agx_nir_lower_discard_zs_emit);
        NIR_PASS(_, nir, agx_nir_lower_fs_output_to_epilog,
                 &shader->info.fs.epilog_key);
@@ -261,11 +296,14 @@ index da99bff..4447d63 100644
 +         NIR_PASS(_, nir, agx_nir_lower_tilebuffer, &tib, NULL, NULL, NULL,
 +                  &reads_tib);
 +         reads_tib = true;
++         shader->info.fs.tib_samples = key->fs.tib_samples;
++         memcpy(shader->info.fs.tib_formats, key->fs.tib_formats,
++                sizeof(key->fs.tib_formats));
 +      }
        NIR_PASS(_, nir, agx_nir_lower_sample_mask);
  
        if (nir->info.fs.uses_sample_shading) {
-@@ -1195,6 +1349,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
+@@ -1195,6 +1352,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
  
     assert(nir->info.io_lowered);
     agx_compile_shader_nir(nir, &backend_key, &shader->b);
@@ -273,7 +311,7 @@ index da99bff..4447d63 100644
  
     if (lock)
        simple_mtx_unlock(lock);
-@@ -1318,7 +1473,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
+@@ -1318,7 +1476,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
  
     if (!nir->info.io_lowered) {
        hk_lower_nir(dev, nir, info->robustness, false, info->set_layout_count,
@@ -282,7 +320,7 @@ index da99bff..4447d63 100644
     }
  
     mesa_shader_stage sw_stage = nir->info.stage;
-@@ -1606,7 +1761,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
+@@ -1606,7 +1764,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
        nir_shader *nir = info->nir;
  
        hk_lower_nir(dev, nir, info->robustness, is_multiview,
@@ -292,3 +330,31 @@ index da99bff..4447d63 100644
  
        if (nir->xfb_info) {
           /* Fold constant offset srcs for IO. */
+diff --git a/src/asahi/vulkan/hk_shader.h b/src/asahi/vulkan/hk_shader.h
+index 382f7f1..ed7aa89 100644
+--- a/src/asahi/vulkan/hk_shader.h
++++ b/src/asahi/vulkan/hk_shader.h
+@@ -81,7 +81,12 @@ struct hk_shader_info {
+          bool early_fragment_tests;
+          bool writes_memory;
+ 
+-         uint8_t _pad[7];
++         /* Nonzero when colour input attachments are read from the tile laid
++          * out for these formats and samples (hk_shader.c, hk_fs_key)
++          */
++         uint8_t tib_samples;
++         uint8_t _pad[6];
++         uint16_t tib_formats[HK_MAX_RTS];
+       } fs;
+ 
+       struct {
+@@ -147,6 +152,9 @@ struct hk_shader {
+    /* BO for any uploaded shader part */
+    struct agx_bo *bo;
+ 
++   /* A draw's render was laid out otherwise than the tile reads (logged once) */
++   bool tib_mismatch_logged;
++
+    /* Cache of fast linked variants */
+    struct {
+       simple_mtx_t lock;
