@@ -297,6 +297,61 @@ out:
 	*outlen = 8 + sizeof(*rh) + rh->payload_len;
 }
 
+/* -v: every 5 s of host calls, how long the one call slot was busy and with what. The hosted system makes one host
+ * call at a time (fki's single slot), the calling CPU waiting, so what is busy here is what every other GPU request of the
+ * hosted system waited behind. */
+struct kind { uint32_t key, calls, nready; uint64_t ns, max; };
+static struct kind kinds[48];
+static uint64_t win_start, win_busy, win_calls;
+
+static uint64_t mono_ns(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000000000ull + t.tv_nsec;
+}
+
+static void note(const struct xnudrm_hdr *h, int st, uint64_t ns)
+{
+	uint32_t key = h->op << 16 | (h->op == XNUDRM_IOCTL ? (uint32_t)(h->arg0 & 0xffff) : 0), i;
+	for (i = 0; i < sizeof kinds / sizeof kinds[0] && kinds[i].calls && kinds[i].key != key; i++) ;
+	if (i == sizeof kinds / sizeof kinds[0]) i--;	/* the rest share the last */
+	kinds[i].key = key;
+	kinds[i].calls++;
+	kinds[i].nready += h->op == XNUDRM_FENCE_WAIT && st == -XNUDRM_ETIME;
+	kinds[i].ns += ns;
+	if (ns > kinds[i].max) kinds[i].max = ns;
+	win_busy += ns;
+	win_calls++;
+}
+
+static int by_time(const void *a, const void *b)
+{
+	const struct kind *x = a, *y = b;
+	return x->ns < y->ns ? 1 : x->ns > y->ns ? -1 : 0;
+}
+
+static void report(uint64_t now)
+{
+	double secs = (now - win_start) / 1e9;
+	unsigned i;
+	qsort(kinds, sizeof kinds / sizeof kinds[0], sizeof kinds[0], by_time);
+	fprintf(stderr, "stats: %.1f s: %llu calls (%.0f/s), the slot busy %.0f ms (%.0f%%); by time:", secs,
+	    (unsigned long long)win_calls, win_calls / secs, win_busy / 1e6, win_busy / 1e7 / secs);
+	for (i = 0; i < 6 && kinds[i].calls; i++) {
+		uint32_t op = kinds[i].key >> 16;
+		fprintf(stderr, " %s%s%#x x%u %.1f ms (max %.2f)", i ? "; " : "",
+		    op == XNUDRM_IOCTL ? "ioctl " : op == XNUDRM_FENCE_WAIT ? "fence wait " : "op ",
+		    op == XNUDRM_IOCTL ? kinds[i].key & 0xffff : op, kinds[i].calls, kinds[i].ns / 1e6, kinds[i].max / 1e6);
+		if (kinds[i].nready)
+			fprintf(stderr, " %u not yet", kinds[i].nready);
+	}
+	fputc('\n', stderr);
+	memset(kinds, 0, sizeof kinds);
+	win_start = now;
+	win_busy = win_calls = 0;
+}
+
 int main(int argc, char **argv)
 {
 	int a;
@@ -331,15 +386,15 @@ int main(int argc, char **argv)
 			perror("read");
 			return 1;
 		}
-		struct timespec t0, t1;
-		if (verbose) clock_gettime(CLOCK_MONOTONIC, &t0);
+		uint64_t t0 = verbose ? mono_ns() : 0;
 		serve(msg, (size_t)n, rep, &rn);
 		if (verbose) {	/* the hosted CPU that made the call waits this long */
 			const struct xnudrm_hdr *h = (const void *)(msg + 8);
-			long ms;
-			clock_gettime(CLOCK_MONOTONIC, &t1);
-			ms = (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000;
-			if (ms >= 20 && h->op != XNUDRM_FENCE_WAIT) fprintf(stderr, "slow: op %u arg0 %#llx of client %u took %ld ms\n", h->op, (unsigned long long)h->arg0, h->client, ms);
+			uint64_t t1 = mono_ns(), ms = (t1 - t0) / 1000000;
+			if (ms >= 20 && h->op != XNUDRM_FENCE_WAIT) fprintf(stderr, "slow: op %u arg0 %#llx of client %u took %llu ms\n", h->op, (unsigned long long)h->arg0, h->client, (unsigned long long)ms);
+			if (!win_start) win_start = t0;
+			note(h, ((const struct xnudrm_hdr *)(rep + 8))->status, t1 - t0);
+			if (t1 - win_start >= 5000000000ull) report(t1);
 		}
 		if (write(hc, rep, rn) < 0 && errno != ESTALE) perror("write");
 	}
