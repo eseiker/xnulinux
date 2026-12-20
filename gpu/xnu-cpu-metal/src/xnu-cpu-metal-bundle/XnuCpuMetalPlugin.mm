@@ -4417,8 +4417,10 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
         setenv("XNU_CPU_METAL_POLICY", policy, 0);
     }
     // the file beside the bundle: the bridge's messages (metal2vulkan's notices, failed calls) also into
-    // xnu-cpu-metal-<process>-<pid>.log in the process's own temporary directory, which a sandboxed process may write
+    // xnu-cpu-metal-<process>-<pid>.log in the process's own temporary directory, which a sandboxed process may write,
+    // and into the system log, which every process may (the icon services' sandbox refuses their own directories)
     if (access("/Library/GPUBundles/XnuCpuMetal.log", F_OK) == 0) {
+        setenv("XNU_CPU_METAL_LOG_SYSLOG", "1", 0);
         char dir[512] = {0};
         if (confstr(_CS_DARWIN_USER_TEMP_DIR, dir, sizeof(dir)) > 0) {
             char path[768];

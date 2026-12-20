@@ -56,14 +56,33 @@ fn log_file() -> Option<&'static std::sync::Mutex<std::fs::File>> {
     .as_ref()
 }
 
-/// A line on stderr, and in `log_file`. A failed write is left at that: `eprintln!` panics on one, and the host process
-/// may have no stderr to write to (a sandboxed service), where a panic's unwind ends an arm64e process.
+/// Whether `stderr_line` also sends each line to the system log (`XNU_CPU_METAL_LOG_SYSLOG`, set with
+/// `XNU_CPU_METAL_LOG_FILE`): a sandboxed process (the icon services) may write neither its stderr nor a file, but
+/// always the log, where `log show --predicate 'process == "..."'` reads it.
+fn log_syslog() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("XNU_CPU_METAL_LOG_SYSLOG").is_some())
+}
+
+unsafe extern "C" {
+    fn syslog(priority: std::os::raw::c_int, format: *const std::os::raw::c_char, ...);
+}
+
+/// A line on stderr, in `log_file` and, where asked, in the system log. A failed write is left at that: `eprintln!`
+/// panics on one, and the host process may have no stderr to write to (a sandboxed service), where a panic's unwind
+/// ends an arm64e process.
 fn stderr_line(line: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr().lock(), "{line}");
     if let Some(f) = log_file() {
         if let Ok(mut f) = f.lock() {
             let _ = writeln!(f, "{line}");
+        }
+    }
+    if log_syslog() {
+        if let Ok(c) = std::ffi::CString::new(line) {
+            // LOG_NOTICE (5) of LOG_USER: kept in the log store, as `log show` reads it
+            unsafe { syslog(5, c"xnu-cpu-metal: %s".as_ptr(), c.as_ptr()) };
         }
     }
 }
