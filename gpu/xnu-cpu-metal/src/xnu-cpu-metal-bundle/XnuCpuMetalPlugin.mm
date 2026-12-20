@@ -4282,6 +4282,22 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
 }
 
 - (id)initWithAcceleratorPort:(unsigned)port {
+    // the file beside the bundle: process names (one a line) that get no Metal device, so their frameworks take their
+    // paths without Metal (to tell whether the Metal layer is what draws a picture wrong)
+    if (FILE *nf = fopen("/Library/GPUBundles/XnuCpuMetal.no-metal", "r")) {
+        char name[256];
+        bool refused = false;
+        while (!refused && fgets(name, sizeof(name), nf)) {
+            name[strcspn(name, "\r\n")] = 0;
+            refused = name[0] && strcmp(name, getprogname()) == 0;
+        }
+        fclose(nf);
+        if (refused) {
+            os_log(OS_LOG_DEFAULT, "XnuCpuMetal: %{public}s[%d]: no Metal device (XnuCpuMetal.no-metal)", getprogname(),
+                   (int)getpid());
+            return nil;
+        }
+    }
     static NSMutableArray *kept;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ kept = [NSMutableArray array]; });
