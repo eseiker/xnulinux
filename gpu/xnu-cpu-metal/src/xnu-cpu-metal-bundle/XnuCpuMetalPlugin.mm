@@ -4450,6 +4450,25 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
     // on an M2 Pro, during which no other GPU request of the hosted system goes through
     if (access("/Library/GPUBundles/XnuCpuMetal.log-memory", F_OK) == 0)
         setenv("METAL2VULKAN_LOG_MEMORY", "1", 0);
+    // XnuCpuMetal.env: a NAME=VALUE a line, set in every process the plugin loads in where the process does not set it
+    // itself, for metal2vulkan's other diagnostics (METAL2VULKAN_ENCODER_TIMES, METAL2VULKAN_QUEUE_TIMES) without a
+    // switch of their own; a line that is no NAME=VALUE is said and left out
+    if (FILE *ef = fopen("/Library/GPUBundles/XnuCpuMetal.env", "r")) {
+        char line[512];
+        while (fgets(line, sizeof(line), ef)) {
+            line[strcspn(line, "\r\n")] = 0;
+            char *eq = strchr(line, '=');
+            if (!line[0] || line[0] == '#')
+                continue;
+            if (!eq || eq == line) {
+                fprintf(stderr, "XnuCpuMetal: XnuCpuMetal.env: not NAME=VALUE: %s\n", line);
+                continue;
+            }
+            *eq = 0;
+            setenv(line, eq + 1, 0);
+        }
+        fclose(ef);
+    }
 
     auto configureLavapipeEnv = [&]() {
         // Configure Mesa lavapipe LLVM JIT disk cache (bounded, overridable by caller).
