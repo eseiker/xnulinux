@@ -176,7 +176,8 @@ minute after `started`. The screen is 1280x800 until another mode is asked for.
   Coming back to `--output gpu`'s VT after another VT had the display (the desktop or a text console; the first
   time on the VT was always right) froze every VT, the kernel still logging: the VT switch waits for xnu-vt, and
   xnu-vt released the Vulkan display when it left and acquired it again when it came back. It now keeps the display
-  and its swapchain and only drops master; not yet run on the Mac. `--output kms` did not freeze.
+  and its swapchain and only drops master, and comes back from the desktop and from a text console alike.
+  `--output kms` did not freeze.
 
 - **The pointer** shown is Fedora's: the hosted cursor is a layer of its own that is not in the picture.
 - **The console** is `/dev/xnu-chan0`, a root shell of the hosted system, the user's after `run.sh`:
