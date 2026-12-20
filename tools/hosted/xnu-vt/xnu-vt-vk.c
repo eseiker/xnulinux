@@ -7,7 +7,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <fcntl.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
@@ -37,14 +36,13 @@ static VkSurfaceKHR surface;
 static VkSwapchainKHR swapchain;
 static VkImage images[8];
 static uint32_t nimages, out_w, out_h, refresh_mhz;
-static int drm_fd, display_fd = -1;   /* display_fd: the copy of drm_fd the display was acquired with */
+static int drm_fd;
 static VkPhysicalDeviceMemoryProperties memory;
 static struct { VkBuffer buffer; VkDeviceMemory mem; } sources[VKP_SOURCES];
 static VkImage mid, palette;
 static VkDeviceMemory mid_mem, palette_mem;
 static uint32_t mid_w, mid_h;
 static VkResult (*acquire_drm_display)(VkPhysicalDevice, int32_t, VkDisplayKHR);
-static VkResult (*release_display)(VkPhysicalDevice, VkDisplayKHR);
 static VkResult (*host_pointer_properties)(VkDevice, VkExternalMemoryHandleTypeFlagBits, const void *, VkMemoryHostPointerPropertiesEXT *);
 static VkResult (*fd_properties)(VkDevice, VkExternalMemoryHandleTypeFlagBits, int, VkMemoryFdPropertiesKHR *);
 static int dmabuf;
@@ -110,8 +108,7 @@ void vkp_init(int drm, uint32_t connector, uint32_t width, uint32_t height, uint
     CHECK(vkCreateInstance(&ici, NULL, &inst));
     VkResult (*get_drm_display)(VkPhysicalDevice, int32_t, uint32_t, VkDisplayKHR *) = (void *)vkGetInstanceProcAddr(inst, "vkGetDrmDisplayEXT");
     acquire_drm_display = (void *)vkGetInstanceProcAddr(inst, "vkAcquireDrmDisplayEXT");
-    release_display = (void *)vkGetInstanceProcAddr(inst, "vkReleaseDisplayEXT");
-    if (!get_drm_display || !acquire_drm_display || !release_display)
+    if (!get_drm_display || !acquire_drm_display)
         vdie("no VK_EXT_acquire_drm_display");
     VkPhysicalDevice pds[8];
     uint32_t n = 8;
@@ -259,9 +256,14 @@ void vkp_source(unsigned slot, void *base, int fd, size_t size)
 
 void vkp_acquire(void)
 {
-    /* Mesa's display code keeps the file it is given and closes it at vkReleaseDisplayEXT: give it a copy (the same
-     * open file, master with xnu-vt's), so xnu-vt's own still drops master when the VT is left */
-    display_fd = dup(drm_fd);
+    /* Once: the display and the swapchain are kept while the VT is left. Released and acquired again after another
+     * VT had the display (the desktop, a text console), the acquire never returned and held the VT switch with it;
+     * kept, Mesa sets the mode again at the first present after master is back. */
+    if (swapchain)
+        return;
+    /* Mesa's display code keeps the file it is given: give it a copy (the same open file, master with xnu-vt's), so
+     * xnu-vt's own drops master when the VT is left */
+    int display_fd = dup(drm_fd);
     if (display_fd < 0)
         vdie("dup of the DRM file failed");
     CHECK(acquire_drm_display(pd, display_fd, display));
@@ -335,14 +337,6 @@ void vkp_acquire(void)
 void vkp_release(void)
 {
     CHECK(vkDeviceWaitIdle(dev));
-    vkDestroySwapchainKHR(dev, swapchain, NULL);
-    vkDestroySurfaceKHR(inst, surface, NULL);
-    swapchain = VK_NULL_HANDLE;
-    surface = VK_NULL_HANDLE;
-    CHECK(release_display(pd, display));
-    if (fcntl(display_fd, F_GETFD) >= 0)   /* a driver that leaves the file to its owner */
-        close(display_fd);
-    display_fd = -1;
 }
 
 static void fill(VkImage image, int colour, int32_t x0, int32_t y0, int32_t x1, int32_t y1)

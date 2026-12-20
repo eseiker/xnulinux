@@ -25,6 +25,8 @@ int vkp_dmabuf(void);
 /* `base` page aligned, whole pages, and the same pages as a dma-buf (`fd`, kept by the caller) where vkp_dmabuf();
  * NULL drops the slot */
 void vkp_source(unsigned slot, void *base, int fd, size_t size);
+/* acquire: on the VT, with master (the display and its swapchain the first time, kept after); release: off it, the GPU
+ * idle, before master is dropped */
 void vkp_acquire(void);
 void vkp_release(void);
 /* begin waits for a free image (vertical sync); copy returns when the GPU has copied, and may be repeated; end queues. */
