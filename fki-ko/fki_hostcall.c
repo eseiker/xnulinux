@@ -32,6 +32,7 @@
 #include <linux/mutex.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/timekeeping.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
@@ -83,14 +84,57 @@ static int hc_copying;			/* a read() or write() is copying out of or into hc_buf
 struct hc_call { const void *req; unsigned long len; void *reply; unsigned long max; long result; };
 static DEFINE_MUTEX(hc_mutex);		/* one call at a time through the single slot (several CPUs may call) */
 
+/*
+ * hc_stats (writable in /sys/module/fki/parameters): every that many seconds of calls, where a call's time went, in
+ * the kernel log: waiting for the slot (another CPU's call in it), until the service read it (its wakeup), the service's
+ * own work, and until the calling CPU ran again after the reply (its wakeup). The calling foreign CPU waits for all of it.
+ */
+static unsigned int hc_stats;
+module_param(hc_stats, uint, 0644);
+static u64 hc_t_read, hc_t_reply;	/* the call in flight's: read by the service, replied (under hc_lock) */
+struct hc_part { u64 sum, max; };
+static struct { u64 start, n; struct hc_part slot, wake, serve, back; } hc_win;
+
+static void hc_part_add(struct hc_part *p, u64 ns)
+{
+	p->sum += ns;
+	if (ns > p->max)
+		p->max = ns;
+}
+
+static void hc_note(u64 entry, u64 posted, u64 end)
+{
+	u64 period = (u64)READ_ONCE(hc_stats) * NSEC_PER_SEC, n;
+
+	if (!period)
+		return;
+	if (!hc_win.start)
+		hc_win.start = entry;
+	hc_win.n++;
+	hc_part_add(&hc_win.slot, posted - entry);
+	hc_part_add(&hc_win.wake, hc_t_read - posted);
+	hc_part_add(&hc_win.serve, hc_t_reply - hc_t_read);
+	hc_part_add(&hc_win.back, end - hc_t_reply);
+	if (end - hc_win.start < period)
+		return;
+	n = hc_win.n;
+	pr_info("fki: %llu host calls in %llu ms, us mean/max: slot %llu/%llu, service woken %llu/%llu, served %llu/%llu, caller woken %llu/%llu\n",
+		n, (end - hc_win.start) / NSEC_PER_MSEC,
+		hc_win.slot.sum / n / 1000, hc_win.slot.max / 1000, hc_win.wake.sum / n / 1000, hc_win.wake.max / 1000,
+		hc_win.serve.sum / n / 1000, hc_win.serve.max / 1000, hc_win.back.sum / n / 1000, hc_win.back.max / 1000);
+	memset(&hc_win, 0, sizeof(hc_win));
+}
+
 static void hc_call_body(void *p)
 {
 	struct hc_call *c = p;
 	static u64 seq;
 	long r;
+	u64 entry, posted;
 
 	local_irq_enable();
 	preempt_enable();
+	entry = ktime_get_ns();
 	mutex_lock(&hc_mutex);
 	if (!hc_buf)
 		hc_buf = kvmalloc(HC_MAX, GFP_KERNEL);
@@ -111,6 +155,7 @@ static void hc_call_body(void *p)
 	hc_seq = ++seq;
 	hc_state = 1;
 	spin_unlock(&hc_lock);
+	posted = ktime_get_ns();
 	wake_up_interruptible(&hc_req_wait);
 	/* until the reply, or the service closing its device with the call unanswered */
 	wait_event_timeout(hc_done_wait, READ_ONCE(hc_state) == 3 || !READ_ONCE(hc_open), HC_TIMEOUT);
@@ -127,6 +172,7 @@ static void hc_call_body(void *p)
 		goto out;
 	}
 	spin_unlock(&hc_lock);
+	hc_note(entry, posted, ktime_get_ns());
 	r = hc_result;
 	if (r >= 0) {
 		unsigned long n = min_t(unsigned long, hc_len, c->max);
@@ -175,6 +221,7 @@ static ssize_t hc_read(struct file *f, char __user *buf, size_t n, loff_t *off)
 		return err;
 	}
 	hc_state = 2;
+	hc_t_read = ktime_get_ns();
 	seq = hc_seq;
 	len = hc_len;
 	hc_copying = 1;
@@ -216,6 +263,7 @@ static ssize_t hc_write(struct file *f, const char __user *buf, size_t n, loff_t
 	if (!err) {
 		hc_len = n - 8;
 		hc_result = 0;
+		hc_t_reply = ktime_get_ns();
 		hc_state = 3;
 	}
 	spin_unlock(&hc_lock);
