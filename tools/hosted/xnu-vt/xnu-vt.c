@@ -3,11 +3,12 @@
  * and pointers (XnuInput's input_in). Runs as root; Ctrl-Alt-F<n> leaves for VT n.
  *
  *     xnu-vt --tty /dev/tty8 [--output kms|gpu] [--mode native|native@2|WIDTHxHEIGHT[@2]] [--card /dev/dri/card0]
- *            [--fb /dev/shm/xnu-fb.raw] [--fps 60] [--input /var/tmp/xnu-input]
+ *            [--fb /dev/shm/xnu-fb.raw] [--fps 60] [--input /var/tmp/xnu-input] [--stats SECONDS]
  *
  * kms copies xnu.ko's fb_dump into a dumb buffer; gpu shows each frame from the hosted system's own memory (xnu-vt-vk.c).
  * --mode asks xnu.ko for a display mode when the VT is entered. The hosted pointer image is not in the frame: an arrow is
- * drawn where the pointer was sent.
+ * drawn where the pointer was sent. --stats (gpu) says every SECONDS on the VT how many frames were shown and how many
+ * macOS swapped, the longest time between two shown, and where a frame's time went.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -29,6 +30,7 @@
 #include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
+#include <time.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -90,6 +92,8 @@ static struct { uint32_t id; void *map; size_t len; unsigned long used; int dmab
 static unsigned long surface_clock, waits, recopies, forced, imported;
 static pthread_mutex_t gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 static int gpu, gpu_on, gpu_wanted;
+static unsigned stats_s;   /* --stats; its window starts again when the VT is entered (stats_reset, under gpu_lock) */
+static int stats_reset;
 static drmModeModeInfo mode;
 static uint8_t *dst;
 static struct dev devs[MAX_DEV];
@@ -513,9 +517,20 @@ static int frame_view(struct vkp_view *v, uint32_t seq, const char *const *rows)
     return 1;
 }
 
+static uint64_t now_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
+}
+
 static void *present_main(void *arg)
 {
     static const char *rows[ARROW_H + 1];
+    /* --stats: microseconds in the window, by where they went */
+    uint64_t since = 0, last = 0, longest = 0, t_image = 0, t_wait = 0, t_copy = 0, t_present = 0;
+    unsigned long shown = 0;
+    uint32_t first_seq = 0;
     (void)arg;
     for (int i = 0; i < ARROW_H; i++)
         rows[i] = arrow[i];
@@ -531,28 +546,59 @@ static void *present_main(void *arg)
             continue;
         }
         struct vkp_view v = {0};
+        uint64_t t0 = now_us();
+        if (stats_reset) {
+            stats_reset = 0;
+            since = t0;
+            last = longest = t_image = t_wait = t_copy = t_present = shown = 0;
+            first_seq = ctl->frame_seq & ~1u;
+        }
         vkp_frame_begin();
+        uint64_t t1 = now_us(), copying = 0;
         /* a whole frame: unchanged, and no swap taken after it, before the copy and after; after 12 ms, as it is */
         for (int tries = 0;; tries++) {
-            int last = tries >= 40;
+            int final = tries >= 40;
             uint32_t seq = __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE);
-            if (!last && ((seq & 1) || ctl->frame_submits != ctl->frame_serial)) {
+            if (!final && ((seq & 1) || ctl->frame_submits != ctl->frame_serial)) {
                 waits++;
                 usleep(300);
                 continue;
             }
-            if (!frame_view(&v, seq, rows) && !last)
+            if (!frame_view(&v, seq, rows) && !final)
                 continue;
+            uint64_t c = now_us();
             vkp_frame_copy(&v);
-            if (last)
+            copying += now_us() - c;
+            if (final)
                 forced++;
-            if (last || (__atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE) == seq && ctl->frame_submits == ctl->frame_serial))
+            if (final || (__atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE) == seq && ctl->frame_submits == ctl->frame_serial))
                 break;
             recopies++;
         }
+        uint64_t t2 = now_us();
         vkp_frame_end(&v);
         ctl->present_beat = ctl->present_beat + 1;
         frames++;
+        if (stats_s) {
+            uint64_t t3 = now_us();
+            t_image += t1 - t0;
+            t_copy += copying;
+            t_wait += t2 - t1 - copying;
+            t_present += t3 - t2;
+            if (last && t3 - last > longest)
+                longest = t3 - last;
+            last = t3;
+            shown++;
+            if (t3 - since >= (uint64_t)stats_s * 1000000) {
+                double secs = (t3 - since) / 1e6, n = shown;
+                uint32_t swaps = ((ctl->frame_seq & ~1u) - first_seq) / 2;
+                fprintf(stderr, "xnu-vt: %.1f s: %lu frames shown (%.1f/s), %u swapped by macOS (%.1f/s), %.1f ms the longest between two; "
+                        "a frame's ms: %.2f for an image, %.2f waiting for a whole frame, %.2f copying, %.2f presenting\n",
+                        secs, shown, n / secs, swaps, swaps / secs, longest / 1e3, t_image / n / 1e3, t_wait / n / 1e3,
+                        t_copy / n / 1e3, t_present / n / 1e3);
+                stats_reset = 1;
+            }
+        }
         pthread_mutex_unlock(&gpu_lock);
     }
     return NULL;
@@ -623,6 +669,7 @@ static void acquire(void)
         gpu_hold();
         vkp_acquire();
         gpu_on = 1;
+        stats_reset = 1;
         pthread_mutex_unlock(&gpu_lock);
     } else if (drmModeSetCrtc(drm, crtc_id, fb_id, 0, 0, &conn_id, 1, &mode))
         die("drmModeSetCrtc: %s", strerror(errno));
@@ -743,6 +790,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--fps")) fps = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--mode")) ask = argv[i + 1];
         else if (!strcmp(argv[i], "--output")) output = argv[i + 1];
+        else if (!strcmp(argv[i], "--stats")) stats_s = atoi(argv[i + 1]);
         else die("unknown option %s", argv[i]);
     }
     if (!ttypath || sscanf(ttypath, "/dev/tty%d", &vt_num) != 1 || vt_num < 1)

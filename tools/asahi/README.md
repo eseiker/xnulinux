@@ -168,7 +168,8 @@ minute after `started`. The screen is 1280x800 until another mode is asked for.
   through Honeykrisp with no copy on the CPU, at the panel's refresh (120 Hz on an M2 Pro MacBook Pro), the pages
   imported as fki's dma-buf; `--mode native@2` gives macOS the panel's resolution at twice the density. Start it from
   the desktop (the touchpad is opened then) and switch with Fn+Ctrl+Option+F8. The output is the display subsystem's
-  card, not the GPU's (`…406400000.gpu-card` has no KMS), and its number changes between boots:
+  card, not the GPU's (`…406400000.gpu-card` has no KMS), and its number changes between boots (`--stats 5` adds a
+  line every five seconds: frames shown and swapped by macOS a second, and where a frame's time went):
 
       sudo xnu-vt --tty /dev/tty8 --card /dev/dri/by-path/platform-soc:display-subsystem-card --output gpu \
           --mode native@2 --input ~/xnuvm/host/run/input
