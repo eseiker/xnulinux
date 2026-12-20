@@ -595,7 +595,7 @@ static void *present_main(void *arg)
                 uint32_t swaps = ((ctl->frame_seq & ~1u) - first_seq) / 2;
                 fprintf(stderr, "xnu-vt: %.1f s: %lu frames shown (%.1f/s), %u swapped by macOS (%.1f/s), %.1f ms the longest between two; "
                         "a frame's ms: %.2f for an image, %.2f waiting for a whole frame, %.2f copying, %.2f presenting "
-                        "(%.2f in vkQueuePresentKHR, %.2f for the arrow and the layout after it)\n",
+                        "(%.2f in vkQueuePresentKHR, %.2f waiting for the arrow's pass)\n",
                         secs, shown, n / secs, swaps, swaps / secs, longest / 1e3, t_image / n / 1e3, t_wait / n / 1e3,
                         t_copy / n / 1e3, t_present / n / 1e3, vkp_present_us / n / 1e3, vkp_fence_us / n / 1e3);
                 stats_reset = 1;
