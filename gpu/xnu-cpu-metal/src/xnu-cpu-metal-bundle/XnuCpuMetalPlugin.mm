@@ -26,6 +26,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <errno.h>
+#include <signal.h>
 #include <unistd.h>
 #include <deque>
 #include <functional>
@@ -380,6 +382,8 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
 - (BOOL)displayFenced;
 - (void)displayWritePending;
 - (void)displayWriteDone;
+- (void)surfaceWritePending;
+- (void)surfaceWriteDone;
 @end
 
 // MTLTextureSwizzleChannels as xnu_m2v.h takes it: a byte each, red lowest
@@ -419,6 +423,51 @@ static std::unordered_map<uint32_t, __weak id> gIOSurfaceLastWrittenTexture;
 static std::unordered_map<uint32_t, std::vector<__weak id>> gIOSurfaceEarlierWriters;
 // One copy between a surface's memory and a texture at a time (-syncToIOSurface, -syncFromIOSurfaceIfNeeded).
 static std::mutex gIOSurfaceCopyLock;
+
+// In-place surfaces written by this process's frames in flight (-surfaceWritePending), by surface id.
+static std::mutex gSurfaceWritingLock;
+static std::unordered_map<uint32_t, int> gSurfaceWriting;
+static CFStringRef xcmSurfaceWritingKey(void) {
+    static CFStringRef key = CFStringCreateWithFormat(nullptr, nullptr, CFSTR("XnuCpuMetalWriting.%d"), (int)getpid());
+    return key;
+}
+
+// Until no other process has a frame in flight that draws into the surface's pages (their XnuCpuMetalWriting.<pid> values),
+// at most 100 ms: a writer that died with its value true is skipped, and one that holds it longer is said, once.
+static void xcmWaitIOSurfaceOtherWriters(IOSurfaceRef surf) {
+    CFStringRef own = xcmSurfaceWritingKey();
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    useconds_t pause = 50;
+    for (;;) {
+        bool writing = false;
+        CFDictionaryRef values = IOSurfaceCopyAllValues(surf);
+        if (values) {
+            CFIndex n = CFDictionaryGetCount(values);
+            std::vector<const void *> keys((size_t)n), vals((size_t)n);
+            CFDictionaryGetKeysAndValues(values, keys.data(), vals.data());
+            for (CFIndex i = 0; i < n && !writing; i++) {
+                CFStringRef k = (CFStringRef)keys[i];
+                if (CFGetTypeID(k) != CFStringGetTypeID() || vals[i] != kCFBooleanTrue || CFEqual(k, own) ||
+                    !CFStringHasPrefix(k, CFSTR("XnuCpuMetalWriting.")))
+                    continue;
+                char name[64];
+                int pid = CFStringGetCString(k, name, sizeof(name), kCFStringEncodingUTF8) ? atoi(name + 19) : 0;
+                writing = pid > 0 && (kill(pid, 0) == 0 || errno == EPERM);
+            }
+            CFRelease(values);
+        }
+        if (!writing) return;
+        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start > 100000000ull) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: surface %u still drawn by another process after 100 ms: read as it is",
+                             IOSurfaceGetID(surf));
+            return;
+        }
+        usleep(pause);
+        if (pause < 1000) pause *= 2;
+    }
+}
 
 static void xcmRecordIOSurfaceWriter(IOSurfaceRef surf, id cmdBuf, id texture) {
     if (!surf || !cmdBuf) return;
@@ -580,7 +629,17 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
 }
 
 - (void)syncFromIOSurfaceIfNeeded {
-    if (!_iosurface || !_handle || _iosurfaceInPlace) return;
+    if (!_iosurface || !_handle) return;
+    if (_iosurfaceInPlace) {
+        // The GPU reads the surface's own pages: nothing to copy, but its writers must have finished. One of this
+        // process through this texture is ordered by the runtime; one through another texture of the surface (Core
+        // Animation makes a texture of a surface again and again) is not, nor one of another process, whose device is
+        // another context of the host's renderer: read early, the pages were half drawn (black areas in windows).
+        id writer = xcmIOSurfaceWriterThrough(_iosurface, self);
+        if (!(writer && !xcmCommandBufferFlushedIOSurfaces(writer))) xcmFlushIOSurfaceWriter(_iosurface);
+        xcmWaitIOSurfaceOtherWriters(_iosurface);
+        return;
+    }
     // The surface's last writer drew through this texture and has not written the pixels back yet: the texture is ahead of
     // the surface, there is nothing to take from it and no reason to wait for the GPU.
     id writer = xcmIOSurfaceWriterThrough(_iosurface, self);
@@ -691,6 +750,23 @@ static std::unordered_map<uint32_t, int> gDisplayPending;   // by surface id; ab
     if (--it->second > 0) return;
     gDisplayPending.erase(it);
     IOSurfaceSetValue(_iosurface, CFSTR("XnuDisplayPending"), kCFBooleanFalse);
+}
+// A frame that draws into a surface's own pages (_iosurfaceInPlace), from its commit until it completes: the surface's
+// value XnuCpuMetalWriting.<pid> is true, so another process waits before its GPU reads the pages
+// (xcmWaitIOSurfaceOtherWriters). By surface, as gDisplayPending.
+- (void)surfaceWritePending {
+    if (!_iosurface || !_iosurfaceInPlace) return;
+    std::lock_guard<std::mutex> lk(gSurfaceWritingLock);
+    if (gSurfaceWriting[IOSurfaceGetID(_iosurface)]++ == 0) IOSurfaceSetValue(_iosurface, xcmSurfaceWritingKey(), kCFBooleanTrue);
+}
+- (void)surfaceWriteDone {
+    if (!_iosurface || !_iosurfaceInPlace) return;
+    std::lock_guard<std::mutex> lk(gSurfaceWritingLock);
+    auto it = gSurfaceWriting.find(IOSurfaceGetID(_iosurface));
+    if (it == gSurfaceWriting.end()) return;
+    if (--it->second > 0) return;
+    gSurfaceWriting.erase(it);
+    IOSurfaceSetValue(_iosurface, xcmSurfaceWritingKey(), kCFBooleanFalse);
 }
 - (id<MTLDevice>)device { return _device; }
 - (MTLTextureType)textureType { return _textureType; }
@@ -2373,6 +2449,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         for (XcmTexture *tex in _dirtyIOSurfaceTextures) {
             [tex syncToIOSurface];
             if (_displayOnly) [tex displayWriteDone];
+            [tex surfaceWriteDone];
         }
         [_dirtyIOSurfaceTextures removeAllObjects];
     }
@@ -2453,6 +2530,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         if (_displayOnly) {
             for (XcmTexture *tex in _dirtyIOSurfaceTextures) [tex displayWritePending];
         }
+        for (XcmTexture *tex in _dirtyIOSurfaceTextures) [tex surfaceWritePending];
         nRet = _retainedResources.count;
         if (nRet) retSnapshot = [_retainedResources copy];
         needsWait = (nSched || nComp || nDirty || nRet);
