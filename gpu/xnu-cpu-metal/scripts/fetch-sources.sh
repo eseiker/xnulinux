@@ -39,7 +39,7 @@ mkdir -p "$ROOT/build"
 # the tarball and the tree under another name until they are whole: an error page, a transfer cut short or a failed
 # unpacking is not what the next run finds there
 M="$ROOT/build/mesa-26.3.1.tar.xz"
-[ -f "$M" ] || { curl -fsSLo "$M.part" https://archive.mesa3d.org/mesa-26.3.1.tar.xz; mv "$M.part" "$M"; }
+[ -f "$M" ] || { curl -fsSL --connect-timeout 30 --retry 5 --retry-all-errors --retry-delay 10 -o "$M.part" https://archive.mesa3d.org/mesa-26.3.1.tar.xz; mv "$M.part" "$M"; }
 [ -d mesa ] || { rm -rf "$ROOT/build/mesa.part"; mkdir "$ROOT/build/mesa.part"; tar -C "$ROOT/build/mesa.part" --strip-components=1 -xf "$M"; mv "$ROOT/build/mesa.part" mesa; }   # MIT (lavapipe)
 
 apply_patches metal2vulkan  metal2vulkan

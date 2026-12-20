@@ -35,7 +35,7 @@ if [ -n "$V" ]; then
   export PATH=$L/bin:$PATH
 fi
 # (under another name until it is whole: an error page or a transfer cut short is not the tarball of the next run)
-[ -f mesa-$MESA.tar.xz ] || { curl -fsSLo mesa-$MESA.tar.xz.part https://archive.mesa3d.org/mesa-$MESA.tar.xz; mv mesa-$MESA.tar.xz.part mesa-$MESA.tar.xz; }
+[ -f mesa-$MESA.tar.xz ] || { curl -fsSL --connect-timeout 30 --retry 5 --retry-all-errors --retry-delay 10 -o mesa-$MESA.tar.xz.part https://archive.mesa3d.org/mesa-$MESA.tar.xz; mv mesa-$MESA.tar.xz.part mesa-$MESA.tar.xz; }
 rm -rf mesa && mkdir mesa && tar -C mesa --strip-components=1 -xf mesa-$MESA.tar.xz
 for p in "$HERE"/patches/*.patch; do patch -d mesa -p1 --no-backup-if-mismatch -s < "$p"; done
 meson setup mesa/build mesa "${NATIVE[@]}" --prefix="$PREFIX" --buildtype=release -Dvulkan-drivers=asahi -Dgallium-drivers= \
