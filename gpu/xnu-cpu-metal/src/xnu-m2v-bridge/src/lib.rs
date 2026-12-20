@@ -429,10 +429,12 @@ pub extern "C" fn xm2v_device_open_direct(
                     "dont-care-kept" => {
                         opts.policy.dont_care_colors = metal2vulkan::device::DontCareColorPolicy::Kept
                     }
+                    // patch 0010's switch, read once by the runtime's first render pass
+                    "dont-care-load-kept" => std::env::set_var("METAL2VULKAN_DONT_CARE_LOADS_KEPT", "1"),
                     other => {
                         return Err(format!(
                             "XNU_CPU_METAL_POLICY: unknown choice `{other}` (exact, host-page-shadow, \
-                             unstored-cleared, dont-care-kept)"
+                             unstored-cleared, dont-care-kept, dont-care-load-kept)"
                         ));
                     }
                 }

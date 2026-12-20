@@ -4407,7 +4407,8 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
     if (access("/Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs", F_OK) == 0)
         setenv("METAL2VULKAN_TILE_ORDERED_INPUTS", "1", 0);
     // the file beside the bundle: the bridge's XNU_CPU_METAL_POLICY, a comma list of metal2vulkan's choices taken
-    // toward Metal's answer (exact, host-page-shadow, unstored-cleared, dont-care-kept)
+    // toward Metal's answer (exact, host-page-shadow, unstored-cleared, dont-care-kept,
+    // dont-care-load-kept)
     if (FILE *pf = fopen("/Library/GPUBundles/XnuCpuMetal.policy", "r")) {
         char policy[256] = {0};
         size_t n = fread(policy, 1, sizeof(policy) - 1, pf);
