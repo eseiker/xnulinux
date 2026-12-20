@@ -4445,6 +4445,11 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
             setenv("XNU_CPU_METAL_LOG_FILE", path, 0);
         }
     }
+    // XnuCpuMetal.log-memory: metal2vulkan's memory log (a line per VkDeviceMemory made or freed, and per placement of
+    // 4 MiB or more), into those messages: each 64 MiB block WindowServer makes through Venus is a host call of 20 to 48 ms
+    // on an M2 Pro, during which no other GPU request of the hosted system goes through
+    if (access("/Library/GPUBundles/XnuCpuMetal.log-memory", F_OK) == 0)
+        setenv("METAL2VULKAN_LOG_MEMORY", "1", 0);
 
     auto configureLavapipeEnv = [&]() {
         // Configure Mesa lavapipe LLVM JIT disk cache (bounded, overridable by caller).
