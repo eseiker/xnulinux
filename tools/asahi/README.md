@@ -83,7 +83,7 @@ the same in each case (`view.sh`, below).
 |---|---|---|---|
 | no Metal | nothing | nothing | `sudo bash ~/xnuvm/host/run.sh` |
 | CPU rendering | `/Library/GPUBundles/XnuCpuMetal.bundle` | nothing | the same |
-| the Mac's GPU | the bundle built with the Venus driver, and the file `/Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` | a `cma=` boot, virglrenderer 1.3.0 with the repository's patch, `drm/xnudrmd` | `sudo GPU=auto bash ~/xnuvm/host/run.sh` |
+| the Mac's GPU | the bundle built with the Venus driver | a `cma=` boot, virglrenderer 1.3.0 with the repository's patch, `drm/xnudrmd` | `sudo GPU=auto bash ~/xnuvm/host/run.sh` |
 
 - **No Metal.** A disk without the bundle has no Metal device at all. Not run here: every disk had the bundle.
 - **CPU rendering.** The bundle (`gpu/xnu-cpu-metal/README.md`, built on macOS; `scripts/mk-macvm-disk.sh` puts it
@@ -106,16 +106,18 @@ the same in each case (`view.sh`, below).
         cp gpu/xnu-drm/xnudrmd ~/xnuvm/host/drm/
 
   - On the disk: the bundle with `libvulkan_virtio.dylib` in it (`gpu/venus/build-darwin.sh`, then the bundle's own
-    build) and `gpu/xnu-cpu-metal/patches/metal2vulkan/0009`. In the running system, from its console:
-    `touch /Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` (Honeykrisp orders a tile's reads without saying so
-    in a way the Metal layer knows; without the file WindowServer ends a second after the login).
+    build) and `gpu/xnu-cpu-metal/patches/metal2vulkan/0009`. Nothing else: with Fedora's Honeykrisp alone
+    (`xnudrmd` pointed at its ICD only) and no file beside the bundle, the login, the desktop and the Dock came out
+    right. On earlier runs WindowServer ended a second after the login without the file
+    `/Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` (`touch` it from the console; it makes the Metal layer
+    take Honeykrisp for a device that orders a tile's reads); what changed between is not known, so the file stays
+    for a system that ends so.
   - Optional, and needed by no scene seen so far: Honeykrisp with `gpu/honeykrisp/patches` (Mesa 26.3.1), for
     `xnudrmd` alone. In a Fedora toolbox, `bash gpu/honeykrisp/build.sh` installs it into `~/xnuvm/host/mesa` and
     checks that a rasterization-ordered input attachment read compiles to a read of the tile. Fedora's Honeykrisp
     reads every input attachment as a texture in memory, so overlapping fragments of one draw read the pixel as it was
     before the draw; the patch reads it from the tile, in the order the hardware keeps. The broken icons it was first
-    taken to fix were drawn earlier and kept (the next point): with the system's Honeykrisp and the file above, once
-    they were drawn again, the desktop and the Dock showed nothing wrong. `run.sh` points `xnudrmd` at it
+    taken to fix were drawn earlier and kept (the next point). `run.sh` points `xnudrmd` at it
     (`VK_DRIVER_FILES`) when it is there; the desktop's other Vulkan programs keep the system's. With it, remove
     `/Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` on the disk: the file makes the Metal layer leave the
     rasterization-order flags off every pipeline (patch 0009), and the patched driver reads the tile only for pipelines
@@ -458,10 +460,11 @@ render ends it, so a read sees earlier draws but not the same draw's fragments. 
 broken (`exact` and every other choice of `XnuCpuMetal.policy` alike), and `gpu/honeykrisp/patches/0001` was written
 for it: it reads colour input attachments of rasterization-ordered pipelines from the tile instead, in the order the
 hardware keeps, and exposes `VK_EXT_rasterization_order_attachment_access`, with which the Metal layer needs no
-`tile-ordered-inputs`. The Dock's icons stayed broken with it too, and came out right on either driver once the icon
-style was changed and changed back: they had been drawn at an earlier stage and kept. With the system's Honeykrisp
-and the file, and the icons drawn again, the desktop showed nothing wrong; the stage that drew them was not found
-again. That a scene with overlapping reads in one draw comes out wrong on the system's driver is still to be seen.
+`tile-ordered-inputs`. The Dock's icons stayed broken with it too, and came out right once the icon style was changed
+and changed back: they had been drawn at an earlier stage and kept. Then, with `xnudrmd` given Fedora's Honeykrisp's
+ICD alone, no file and no patch, WindowServer stayed up and printed no failed pipeline, and the desktop and the Dock
+came out right. Neither the WindowServer that ended nor the stage that drew the broken icons was seen again. That a
+scene with overlapping reads in one draw comes out wrong on the system's driver is still to be seen.
 
 ## Open
 
