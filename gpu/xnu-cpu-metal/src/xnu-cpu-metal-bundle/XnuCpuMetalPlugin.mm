@@ -4416,6 +4416,16 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
             policy[--n] = 0;
         setenv("XNU_CPU_METAL_POLICY", policy, 0);
     }
+    // the file beside the bundle: the bridge's messages (metal2vulkan's notices, failed calls) also into
+    // xnu-cpu-metal-<process>-<pid>.log in the process's own temporary directory, which a sandboxed process may write
+    if (access("/Library/GPUBundles/XnuCpuMetal.log", F_OK) == 0) {
+        char dir[512] = {0};
+        if (confstr(_CS_DARWIN_USER_TEMP_DIR, dir, sizeof(dir)) > 0) {
+            char path[768];
+            snprintf(path, sizeof(path), "%sxnu-cpu-metal-%s-%d.log", dir, getprogname(), (int)getpid());
+            setenv("XNU_CPU_METAL_LOG_FILE", path, 0);
+        }
+    }
 
     auto configureLavapipeEnv = [&]() {
         // Configure Mesa lavapipe LLVM JIT disk cache (bounded, overridable by caller).

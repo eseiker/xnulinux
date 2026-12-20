@@ -45,11 +45,27 @@ fn trace_errors() -> bool {
     *ON.get_or_init(|| std::env::var_os("XNU_CPU_METAL_TRACE").is_some())
 }
 
-/// A line on stderr. A failed write is left at that: `eprintln!` panics on one, and the host process may have no
-/// stderr to write to (a sandboxed service), where a panic's unwind ends an arm64e process.
+/// The file `XNU_CPU_METAL_LOG_FILE` names (the plugin's, where the file `XnuCpuMetal.log` is beside the bundle): every
+/// line `stderr_line` writes goes there too, for the processes whose stderr nobody reads (Dock, the icon services).
+fn log_file() -> Option<&'static std::sync::Mutex<std::fs::File>> {
+    static FILE: OnceLock<Option<std::sync::Mutex<std::fs::File>>> = OnceLock::new();
+    FILE.get_or_init(|| {
+        let path = std::env::var_os("XNU_CPU_METAL_LOG_FILE")?;
+        std::fs::OpenOptions::new().create(true).append(true).open(path).ok().map(std::sync::Mutex::new)
+    })
+    .as_ref()
+}
+
+/// A line on stderr, and in `log_file`. A failed write is left at that: `eprintln!` panics on one, and the host process
+/// may have no stderr to write to (a sandboxed service), where a panic's unwind ends an arm64e process.
 fn stderr_line(line: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr().lock(), "{line}");
+    if let Some(f) = log_file() {
+        if let Ok(mut f) = f.lock() {
+            let _ = writeln!(f, "{line}");
+        }
+    }
 }
 
 fn set_error(msg: impl Into<String>) {
