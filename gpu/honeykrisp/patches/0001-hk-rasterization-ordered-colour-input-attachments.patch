@@ -21,7 +21,12 @@ Every other read stays a texture fetch. VK_EXT_rasterization_order_attachment_ac
 A draw whose render's tilebuffer differs from the one such a shader was compiled for (formats or samples) is logged
 once per shader (mesa_logw), since the read would then take the wrong bytes of the tile. For bisecting on the
 hardware: HK_TILE_INPUTS=0 reads every input attachment as an image, HK_TILE_INPUTS=single reads from the tile only in
-pipelines with one colour attachment, and HK_TILE_INPUTS_LOG=1 logs each tile-reading pipeline's layout.
+pipelines with one colour attachment, and HK_TILE_INPUTS_LOG=1 logs each fragment shader's pipeline state as the
+choice sees it and each tile-reading pipeline's layout.
+
+hk_hash_graphics_state hashed only the vertex key of a part holding both the vertex and the fragment stage, so a
+cached fragment shader of another fragment key (other tile reads, but also zs_self_dep or forced sample shading) could
+be taken for it: it now hashes both.
 
 diff --git a/src/asahi/vulkan/hk_cmd_draw.c b/src/asahi/vulkan/hk_cmd_draw.c
 index 417d4b3..fc6f1fc 100644
@@ -82,7 +87,7 @@ index bbfda00..c5a51c8 100644
        .robustBufferAccess2 = true,
        .robustImageAccess2 = true,
 diff --git a/src/asahi/vulkan/hk_shader.c b/src/asahi/vulkan/hk_shader.c
-index da99bff..5c839b3 100644
+index da99bff..942f98f 100644
 --- a/src/asahi/vulkan/hk_shader.c
 +++ b/src/asahi/vulkan/hk_shader.c
 @@ -23,6 +23,7 @@
@@ -114,7 +119,7 @@ index da99bff..5c839b3 100644
  
  struct hk_vs_key {
     struct agx_velem_key attribs[32];
-@@ -223,6 +233,146 @@ hk_populate_vs_key(struct hk_vs_key *key,
+@@ -223,14 +233,169 @@ hk_populate_vs_key(struct hk_vs_key *key,
     }
  }
  
@@ -142,6 +147,18 @@ index da99bff..5c839b3 100644
 +hk_populate_fs_tib_key(struct hk_fs_key *key,
 +                       const struct vk_graphics_pipeline_state *state)
 +{
++   if (getenv("HK_TILE_INPUTS_LOG")) {
++      mesa_logi("hk: fs state: order 0x%x rp %s ms %s rp-info %s samples %d "
++                "dynamic samples %d dynamic input map %d",
++                state->rasterization_order_access, state->rp ? "yes" : "no",
++                state->ms ? "yes" : "no",
++                state->rp && state->rp->attachments !=
++                                MESA_VK_RP_ATTACHMENT_INFO_INVALID ? "yes" : "no",
++                state->ms ? (int)state->ms->rasterization_samples : -1,
++                BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES),
++                BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP));
++   }
++
 +   if (!(state->rasterization_order_access & VK_IMAGE_ASPECT_COLOR_BIT) ||
 +       state->rp == NULL || state->ms == NULL ||
 +       state->rp->attachments == MESA_VK_RP_ATTACHMENT_INFO_INVALID ||
@@ -174,14 +191,6 @@ index da99bff..5c839b3 100644
 +         k.tib_input_rt[index] = c;
 +   }
 +
-+   /* HK_TILE_INPUTS (bisecting on hardware): 0 reads every input attachment
-+    * as an image; single only in pipelines with one colour attachment
-+    */
-+   const char *only = getenv("HK_TILE_INPUTS");
-+   if (only && (!strcmp(only, "0") ||
-+                (!strcmp(only, "single") && k.tib_rt_count != 1)))
-+      return;
-+
 +   if (getenv("HK_TILE_INPUTS_LOG")) {
 +      mesa_logi("hk: tile reads: %u rt(s), formats %u %u %u %u, input->rt "
 +                "%d %d %d %d",
@@ -189,6 +198,14 @@ index da99bff..5c839b3 100644
 +                k.tib_formats[2], k.tib_formats[3], k.tib_input_rt[0],
 +                k.tib_input_rt[1], k.tib_input_rt[2], k.tib_input_rt[3]);
 +   }
++
++   /* HK_TILE_INPUTS (bisecting on hardware): 0 reads every input attachment
++    * as an image; single only in pipelines with one colour attachment
++    */
++   const char *only = getenv("HK_TILE_INPUTS");
++   if (only && (!strcmp(only, "0") ||
++                (!strcmp(only, "single") && k.tib_rt_count != 1)))
++      return;
 +
 +   key->tib_samples = k.tib_samples;
 +   key->tib_rt_count = k.tib_rt_count;
@@ -261,7 +278,19 @@ index da99bff..5c839b3 100644
  static void
  hk_populate_fs_key(struct hk_fs_key *key,
                     const struct vk_graphics_pipeline_state *state)
-@@ -256,6 +406,8 @@ hk_populate_fs_key(struct hk_fs_key *key,
+ {
+    memset(key, 0, sizeof(*key));
+ 
+-   if (state == NULL)
++   if (state == NULL) {
++      if (getenv("HK_TILE_INPUTS_LOG"))
++         mesa_logi("hk: fs state: none (a shader object or a library without it)");
+       return;
++   }
+ 
+    if (state->pipeline_flags &
+        VK_PIPELINE_CREATE_2_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)
+@@ -256,6 +421,8 @@ hk_populate_fs_key(struct hk_fs_key *key,
     const struct vk_multisample_state *ms = state->ms;
     if (ms != NULL && ms->sample_shading_enable)
        key->force_sample_shading = true;
@@ -270,7 +299,21 @@ index da99bff..5c839b3 100644
  }
  
  enum hk_feature_key {
-@@ -788,7 +940,8 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
+@@ -280,7 +447,12 @@ hk_hash_graphics_state(struct vk_physical_device *device,
+       struct hk_vs_key key;
+       hk_populate_vs_key(&key, state);
+       _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
+-   } else if (state && (stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
++   }
++
++   /* (not else: a part with the vertex and fragment stages has both keys, and
++    * a cached fragment shader of another key, say other tile reads, is wrong)
++    */
++   if (state && (stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
+       struct hk_fs_key key;
+       hk_populate_fs_key(&key, state);
+       _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
+@@ -788,7 +960,8 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
               const struct vk_pipeline_robustness_state *rs, bool is_multiview,
               uint32_t set_layout_count,
               struct vk_descriptor_set_layout *const *set_layouts,
@@ -280,7 +323,7 @@ index da99bff..5c839b3 100644
  {
     if (HK_PERF(dev, NOROBUST)) {
        rs = &vk_robustness_disabled;
-@@ -800,6 +953,14 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
+@@ -800,6 +973,14 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
     NIR_PASS(_, nir, nir_opt_access, &access_options);
  
     if (nir->info.stage == MESA_SHADER_FRAGMENT) {
@@ -295,7 +338,7 @@ index da99bff..5c839b3 100644
        NIR_PASS(_, nir, nir_lower_input_attachments,
                 &(nir_input_attachment_options){
                    .use_view_id_for_layer = is_multiview,
-@@ -1074,6 +1235,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
+@@ -1074,6 +1255,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
                 nir_xfb_info *xfb_info, unsigned set_count)
  {
     unsigned nr_vbos = 0;
@@ -303,7 +346,7 @@ index da99bff..5c839b3 100644
     bool kill_psiz = false;
  
     /* For now, only shader objects are supported */
-@@ -1091,6 +1253,17 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
+@@ -1091,6 +1273,17 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
        NIR_PASS(_, nir, agx_nir_lower_discard_zs_emit);
        NIR_PASS(_, nir, agx_nir_lower_fs_output_to_epilog,
                 &shader->info.fs.epilog_key);
@@ -321,7 +364,7 @@ index da99bff..5c839b3 100644
        NIR_PASS(_, nir, agx_nir_lower_sample_mask);
  
        if (nir->info.fs.uses_sample_shading) {
-@@ -1195,6 +1368,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
+@@ -1195,6 +1388,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
  
     assert(nir->info.io_lowered);
     agx_compile_shader_nir(nir, &backend_key, &shader->b);
@@ -329,7 +372,7 @@ index da99bff..5c839b3 100644
  
     if (lock)
        simple_mtx_unlock(lock);
-@@ -1318,7 +1492,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
+@@ -1318,7 +1512,7 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
  
     if (!nir->info.io_lowered) {
        hk_lower_nir(dev, nir, info->robustness, false, info->set_layout_count,
@@ -338,7 +381,7 @@ index da99bff..5c839b3 100644
     }
  
     mesa_shader_stage sw_stage = nir->info.stage;
-@@ -1606,7 +1780,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
+@@ -1606,7 +1800,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
        nir_shader *nir = info->nir;
  
        hk_lower_nir(dev, nir, info->robustness, is_multiview,
