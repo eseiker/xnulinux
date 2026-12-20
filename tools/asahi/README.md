@@ -109,15 +109,20 @@ the same in each case (`view.sh`, below).
     build) and `gpu/xnu-cpu-metal/patches/metal2vulkan/0009`. In the running system, from its console:
     `touch /Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` (Honeykrisp orders a tile's reads without saying so
     in a way the Metal layer knows; without the file WindowServer ends a second after the login).
-  - Honeykrisp with `gpu/honeykrisp/patches` (Mesa 26.3.1), for `xnudrmd` alone: in a Fedora toolbox,
-    `bash gpu/honeykrisp/build.sh` installs it into `~/xnuvm/host/mesa` and checks that a rasterization-ordered input
-    attachment read compiles to a read of the tile. Fedora's Honeykrisp reads every input attachment as a texture in
-    memory, so overlapping fragments of one draw read the pixel as it was before the draw: macOS's icons came out as
-    the triangle fans their paths are filled with, and translucent layers flickered. `run.sh` points `xnudrmd` at it
+  - Optional, and needed by no scene seen so far: Honeykrisp with `gpu/honeykrisp/patches` (Mesa 26.3.1), for
+    `xnudrmd` alone. In a Fedora toolbox, `bash gpu/honeykrisp/build.sh` installs it into `~/xnuvm/host/mesa` and
+    checks that a rasterization-ordered input attachment read compiles to a read of the tile. Fedora's Honeykrisp
+    reads every input attachment as a texture in memory, so overlapping fragments of one draw read the pixel as it was
+    before the draw; the patch reads it from the tile, in the order the hardware keeps. The broken icons it was first
+    taken to fix were drawn earlier and kept (the next point): with the system's Honeykrisp and the file above, once
+    they were drawn again, the desktop and the Dock showed nothing wrong. `run.sh` points `xnudrmd` at it
     (`VK_DRIVER_FILES`) when it is there; the desktop's other Vulkan programs keep the system's. With it, remove
     `/Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` on the disk: the file makes the Metal layer leave the
     rasterization-order flags off every pipeline (patch 0009), and the patched driver reads the tile only for pipelines
     that ask for the order.
+  - Icons drawn while the rendering was wrong stay wrong after it is fixed: the Dock showed them across restarts of
+    the system and of the Dock, and after the IconServices caches under `/private/var/folders` were removed. System
+    Settings → Appearance → Icon & widget style, changed and changed back, draws every icon again.
   - `run.sh` starts `xnudrmd` before `xnu.ko`, on the cores the hosted system does not have, and says
     `xnudrmd: serving virglrenderer (Venus)`; its log is `run/xnudrmd.log`. In the hosted system
     `Virtio-GPU Venus (Apple M1 Pro (G13S C0))` is the device.
@@ -450,9 +455,13 @@ the read when `METAL2VULKAN_TILE_ORDERED_INPUTS=1`, which the plugin sets where 
 on the GPU (17 clients of `xnudrmd`, a render process each). The overlapping fragments of one draw are not ordered:
 Honeykrisp reads an input attachment as a texture in memory (`nir_lower_input_attachments`), and a barrier inside a
 render ends it, so a read sees earlier draws but not the same draw's fragments. Icons and translucent layers came out
-broken (`exact` and every other choice of `XnuCpuMetal.policy` alike); `gpu/honeykrisp/patches/0001` reads colour
-input attachments of rasterization-ordered pipelines from the tile instead, in the order the hardware keeps, and
-exposes `VK_EXT_rasterization_order_attachment_access`, with which the Metal layer needs no `tile-ordered-inputs`.
+broken (`exact` and every other choice of `XnuCpuMetal.policy` alike), and `gpu/honeykrisp/patches/0001` was written
+for it: it reads colour input attachments of rasterization-ordered pipelines from the tile instead, in the order the
+hardware keeps, and exposes `VK_EXT_rasterization_order_attachment_access`, with which the Metal layer needs no
+`tile-ordered-inputs`. The Dock's icons stayed broken with it too, and came out right on either driver once the icon
+style was changed and changed back: they had been drawn at an earlier stage and kept. With the system's Honeykrisp
+and the file, and the icons drawn again, the desktop showed nothing wrong; the stage that drew them was not found
+again. That a scene with overlapping reads in one draw comes out wrong on the system's driver is still to be seen.
 
 ## Open
 
