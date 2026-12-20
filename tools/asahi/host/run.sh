@@ -152,7 +152,10 @@ if [ "$GPU" = auto ]; then
   # (HK_TILE_INPUTS and HK_TILE_INPUTS_LOG, the patch's switches for bisecting, pass through: sudo VAR=... bash run.sh)
   ICD=(); for j in "$H"/mesa/share/vulkan/icd.d/asahi_icd.*.json; do [ -e "$j" ] && ICD=(env VK_DRIVER_FILES="$j"); done
   [ ${#ICD[@]} = 0 ] || echo "xnudrmd on ${ICD[1]#VK_DRIVER_FILES=}"
-  setsid nohup "${ICD[@]}" "${PIN[@]}" "$H/drm/xnudrmd" -v > "$H/run/xnudrmd.log" 2>&1 < /dev/null &
+  # real-time: each host call holds a hosted CPU until xnudrmd has run, and among the render servers and the desktop on the
+  # host's CPUs it waited up to 9 ms to be scheduled (fki's hc_stats), under 1 ms so; it sleeps between calls, and the
+  # render servers it starts do not inherit it (--reset-on-fork)
+  setsid nohup "${ICD[@]}" "${PIN[@]}" chrt --reset-on-fork -f 10 "$H/drm/xnudrmd" -v > "$H/run/xnudrmd.log" 2>&1 < /dev/null &
   for _ in $(seq 1 100); do grep -q "xnudrmd: serving" "$H/run/xnudrmd.log" && break; sleep 0.1; done
   grep -q "xnudrmd: serving" "$H/run/xnudrmd.log" || { echo "xnudrmd did not start: $(tail -3 "$H/run/xnudrmd.log")" >&2; exit 1; }
   grep -E "xnudrmd: serving" "$H/run/xnudrmd.log" | tail -1
