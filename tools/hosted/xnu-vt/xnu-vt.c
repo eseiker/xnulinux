@@ -51,12 +51,14 @@ static void die(const char *fmt, ...)
 struct rec { uint16_t type, code; int32_t value; } __attribute__((packed));
 
 /* touchpad: a multi-touch pad (a MacBook's): one finger moves the pointer, two scroll, a press is a click (with two
- * fingers on the pad, the right button). res: its units a millimetre; last: where the finger was, have: whether last is
- * of this touch; fingers: how many are on it; button: the one its press sent. */
+ * fingers on the pad, the right button), and a tap of two fingers is the right button too. res: its units a millimetre;
+ * last: where the finger was, have: whether last is of this touch; fingers: how many are on it; button: the one its
+ * press sent; touch: when the touch began (seconds), most: the most fingers it had, travel: how far they went (mm),
+ * pressed: whether it pressed the pad. */
 struct dev {
     int fd; char name[24]; int abs_min[2], abs_max[2], hires[2];
-    int touchpad, res[2], last[2], have[2], fingers, button;
-    double scroll[2];
+    int touchpad, res[2], last[2], have[2], fingers, button, most, pressed;
+    double scroll[2], touch, travel;
 };
 
 static int tty = -1, drm = -1, input = -1, old_kbmode = K_UNICODE, vt_num;
@@ -234,6 +236,10 @@ static void release(void);
 #define PAD_GAIN 6.0
 #define PAD_ACCEL 2.0
 #define PAD_SCROLL 12.0
+/* A tap: the fingers off the pad within this many seconds of the first touching it, having gone less than this many
+ * millimetres, without pressing it (libinput's tap is 180 ms and about 1.3 mm of travel) */
+#define TAP_SECONDS 0.25
+#define TAP_MM 2.0
 
 static void touchpad_event(struct dev *v, const struct input_event *e)
 {
@@ -242,14 +248,29 @@ static void touchpad_event(struct dev *v, const struct input_event *e)
             e->code == BTN_TOOL_QUADTAP ? 4 : e->code == BTN_TOOL_QUINTTAP ? 5 : 0;
         if (f && e->value) {
             v->fingers = f;
+            v->most = f > v->most ? f : v->most;
             v->have[0] = v->have[1] = 0;   /* the emulated position jumps to another finger when their number changes */
             v->scroll[0] = v->scroll[1] = 0;
+        } else if (e->code == BTN_TOUCH && e->value) {
+            v->touch = e->input_event_sec + e->input_event_usec / 1e6;
+            v->most = v->fingers;
+            v->travel = 0;
+            v->pressed = 0;
         } else if (e->code == BTN_TOUCH && !e->value) {
+            double now = e->input_event_sec + e->input_event_usec / 1e6;
+            if (v->most == 2 && !v->pressed && now - v->touch < TAP_SECONDS && v->travel < TAP_MM && scale) {
+                put(EV_KEY, BTN_RIGHT, 1);   /* a two-finger tap: the right button, down and up */
+                flush_input();
+                put(EV_KEY, BTN_RIGHT, 0);
+            }
             v->fingers = 0;
+            v->most = 0;
             v->have[0] = v->have[1] = 0;
         } else if (e->code == BTN_LEFT && e->value != 2 && scale) {
-            if (e->value)
+            if (e->value) {
                 v->button = v->fingers >= 2 ? BTN_RIGHT : BTN_LEFT;
+                v->pressed = 1;
+            }
             if (v->button) {
                 put(EV_KEY, v->button, e->value);
                 if (e->value)   /* held, for release_keys when the VT is left with it down */
@@ -271,6 +292,7 @@ static void touchpad_event(struct dev *v, const struct input_event *e)
     if (!had)
         return;
     double mm = (double)(e->value - was) / v->res[a];
+    v->travel += mm < 0 ? -mm : mm;
     if (v->fingers == 1) {
         double fast = mm < 0 ? -mm : mm, pixels = mm * PAD_GAIN * (1 + PAD_ACCEL * (fast > 1 ? 1 : fast));
         double *p = a ? &py : &px, max = (a ? height : width) - 1;

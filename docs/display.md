@@ -56,7 +56,8 @@ display shows macOS and its keyboards and pointers go to XnuInput. Ctrl-Alt-F<n>
   other. A mode smaller than the output is shown at the largest whole factor that fits, centred.
 
 A multi-touch pad (a MacBook's under Asahi) is a pointer too: one finger moves it, two scroll, pressing the pad clicks,
-with two fingers on it the right button. The input devices stay open while the desktop has the screen (only not
+with two fingers on it the right button, as is a tap of two fingers (off the pad within 250 ms, less than 2 mm
+of travel, no press). The input devices stay open while the desktop has the screen (only not
 grabbed): the MacBook's pad refuses an open that comes after the compositor closed it.
 
 With NVIDIA's driver both outputs need `nvidia-drm` loaded with `modeset=1`. The hosted pointer's image is a layer of
