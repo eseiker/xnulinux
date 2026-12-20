@@ -114,7 +114,10 @@ the same in each case (`view.sh`, below).
     attachment read compiles to a read of the tile. Fedora's Honeykrisp reads every input attachment as a texture in
     memory, so overlapping fragments of one draw read the pixel as it was before the draw: macOS's icons came out as
     the triangle fans their paths are filled with, and translucent layers flickered. `run.sh` points `xnudrmd` at it
-    (`VK_DRIVER_FILES`) when it is there; the desktop's other Vulkan programs keep the system's.
+    (`VK_DRIVER_FILES`) when it is there; the desktop's other Vulkan programs keep the system's. With it, remove
+    `/Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` on the disk: the file makes the Metal layer leave the
+    rasterization-order flags off every pipeline (patch 0009), and the patched driver reads the tile only for pipelines
+    that ask for the order.
   - `run.sh` starts `xnudrmd` before `xnu.ko`, on the cores the hosted system does not have, and says
     `xnudrmd: serving virglrenderer (Venus)`; its log is `run/xnudrmd.log`. In the hosted system
     `Virtio-GPU Venus (Apple M1 Pro (G13S C0))` is the device.
