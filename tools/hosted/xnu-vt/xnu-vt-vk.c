@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
 
@@ -319,8 +320,13 @@ void vkp_acquire(void)
             f = i;
     if (f == UINT32_MAX)
         vdie("the display's surface has no B8G8R8A8_UNORM format");
+    /* three: with two, a frame whose copy and present outlast a refresh waited for the flip of the one before (4 of
+     * 13 ms a frame on an M2 Pro, at 65 to 88 frames a second) */
+    uint32_t want = caps.minImageCount > 3 ? caps.minImageCount : 3;
+    if (caps.maxImageCount && want > caps.maxImageCount)
+        want = caps.maxImageCount;
     VkSwapchainCreateInfoKHR ci = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = surface,
-        .minImageCount = caps.minImageCount < 2 ? 2 : caps.minImageCount, .imageFormat = formats[f].format,
+        .minImageCount = want, .imageFormat = formats[f].format,
         .imageColorSpace = formats[f].colorSpace, .imageExtent = {out_w, out_h}, .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
@@ -347,6 +353,7 @@ static void fill(VkImage image, int colour, int32_t x0, int32_t y0, int32_t x1, 
 }
 
 static uint32_t current;
+uint64_t vkp_present_us, vkp_fence_us;
 static int copies;
 
 void vkp_frame_begin(void)
@@ -428,9 +435,15 @@ void vkp_frame_end(const struct vkp_view *v)
     CHECK(vkQueueSubmit(queue, 1, &si, fence));
     VkPresentInfoKHR pi = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &sem_drawn,
         .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &current};
+    struct timespec t0, t1, t2;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     VkResult r = vkQueuePresentKHR(queue, &pi);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)
         vdie("vkQueuePresentKHR: %d", (int)r);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
     CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
+    clock_gettime(CLOCK_MONOTONIC, &t2);
+    vkp_present_us += (t1.tv_sec - t0.tv_sec) * 1000000 + (t1.tv_nsec - t0.tv_nsec) / 1000;
+    vkp_fence_us += (t2.tv_sec - t1.tv_sec) * 1000000 + (t2.tv_nsec - t1.tv_nsec) / 1000;
     CHECK(vkResetFences(dev, 1, &fence));
 }

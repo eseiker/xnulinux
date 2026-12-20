@@ -551,6 +551,7 @@ static void *present_main(void *arg)
             stats_reset = 0;
             since = t0;
             last = longest = t_image = t_wait = t_copy = t_present = shown = 0;
+            vkp_present_us = vkp_fence_us = 0;
             first_seq = ctl->frame_seq & ~1u;
         }
         vkp_frame_begin();
@@ -593,9 +594,10 @@ static void *present_main(void *arg)
                 double secs = (t3 - since) / 1e6, n = shown;
                 uint32_t swaps = ((ctl->frame_seq & ~1u) - first_seq) / 2;
                 fprintf(stderr, "xnu-vt: %.1f s: %lu frames shown (%.1f/s), %u swapped by macOS (%.1f/s), %.1f ms the longest between two; "
-                        "a frame's ms: %.2f for an image, %.2f waiting for a whole frame, %.2f copying, %.2f presenting\n",
+                        "a frame's ms: %.2f for an image, %.2f waiting for a whole frame, %.2f copying, %.2f presenting "
+                        "(%.2f in vkQueuePresentKHR, %.2f for the arrow and the layout after it)\n",
                         secs, shown, n / secs, swaps, swaps / secs, longest / 1e3, t_image / n / 1e3, t_wait / n / 1e3,
-                        t_copy / n / 1e3, t_present / n / 1e3);
+                        t_copy / n / 1e3, t_present / n / 1e3, vkp_present_us / n / 1e3, vkp_fence_us / n / 1e3);
                 stats_reset = 1;
             }
         }

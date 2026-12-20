@@ -33,5 +33,7 @@ void vkp_release(void);
 void vkp_frame_begin(void);
 void vkp_frame_copy(const struct vkp_view *v);
 void vkp_frame_end(const struct vkp_view *v);
+/* microseconds end spent in vkQueuePresentKHR and then waiting for its own submission (for --stats) */
+extern uint64_t vkp_present_us, vkp_fence_us;
 
 #endif
