@@ -3246,6 +3246,24 @@ static XcmTexture *xcmNewTextureOverIOSurface(id self, MTLTextureDescriptor *des
         return 2;
     }();
     if (sInPlace == 0 || (sInPlace == 1 && (desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)))) return nil;
+    // Core Animation asks for a new texture of the same surface again and again. Each would be an image of its own over
+    // the same pages, which metal2vulkan tracks apart: a read through one after a write through another, in one command
+    // buffer, waited for nothing, and the GPU read the pages before the write had reached them (black, half-drawn
+    // areas in windows). Every request of one surface's plane in one form gets the same texture while it lives, so
+    // its uses are one image's.
+    static NSMapTable<NSString *, XcmTexture *> *sOverSurface;
+    static std::mutex sOverSurfaceLock;
+    MTLTextureSwizzleChannels sw = desc.swizzle;
+    NSString *key = [NSString stringWithFormat:@"%u/%lu/%lu/%lu/%lux%lux%lu/%lu/%lu/%lu/%lu/%u%u%u%u",
+        IOSurfaceGetID(surface), (unsigned long)plane, (unsigned long)desc.pixelFormat, (unsigned long)desc.textureType,
+        (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.depth, (unsigned long)desc.mipmapLevelCount,
+        (unsigned long)desc.arrayLength, (unsigned long)desc.sampleCount, (unsigned long)desc.usage,
+        sw.red, sw.green, sw.blue, sw.alpha];
+    {
+        std::lock_guard<std::mutex> lk(sOverSurfaceLock);
+        if (!sOverSurface) sOverSurface = [NSMapTable strongToWeakObjectsMapTable];
+        if (XcmTexture *same = [sOverSurface objectForKey:key]) return same;
+    }
     if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return nil;
     uint8_t *root = (uint8_t *)IOSurfaceGetBaseAddress(surface);
     size_t alloc = IOSurfaceGetAllocSize(surface), page = (size_t)getpagesize();
@@ -3279,6 +3297,10 @@ static XcmTexture *xcmNewTextureOverIOSurface(id self, MTLTextureDescriptor *des
     tex->_iosurface = surface;
     tex->_iosurfacePlane = plane;
     tex->_iosurfaceInPlace = YES;
+    std::lock_guard<std::mutex> lk(sOverSurfaceLock);
+    // another thread may have made one meanwhile: keep the first, so every user shares it
+    if (XcmTexture *same = [sOverSurface objectForKey:key]) return same;
+    [sOverSurface setObject:tex forKey:key];
     return tex;
 }
 
