@@ -12,7 +12,7 @@ use crate::{
 use metal2vulkan_runtime::{
     ClearColor, CullMode, DepthClipMode, DepthStencilState, Fence, IndexBuffer, IndexType, LoadAction,
     MultisampleDepthResolveFilter, MultisampleStencilResolveFilter, PrimitiveType, RenderCommandEncoder,
-    RenderPassDescriptor, Resource, ResourceUsage, ScissorRect, StoreAction, TriangleFillMode, Viewport,
+    RenderPassDescriptor, Resource, ScissorRect, StoreAction, TriangleFillMode, Viewport,
     VisibilityResultMode, Winding, MAX_COLOR_ATTACHMENTS,
 };
 use std::ffi::c_void;
@@ -83,15 +83,6 @@ fn raw_visibility(v: u64) -> Result<VisibilityResultMode, String> {
         2 => Ok(VisibilityResultMode::Counting),
         _ => Err(format!("invalid MTLVisibilityResultMode: {v}")),
     }
-}
-
-/// `MTLResourceUsage`: `Read` 1, `Write` 2, `Sample` 4. None for no usage, which the runtime's type cannot hold.
-fn raw_usage(v: u64) -> Result<Option<ResourceUsage>, String> {
-    if v & !7 != 0 {
-        return Err(format!("invalid MTLResourceUsage: {v:#x}"));
-    }
-    let bits = [(1, ResourceUsage::READ), (2, ResourceUsage::WRITE), (4, ResourceUsage::SAMPLE)];
-    Ok(bits.into_iter().filter(|&(bit, _)| v & bit != 0).map(|(_, u)| u).reduce(|a, b| a | b))
 }
 
 /// `MTLRenderStages` (`Vertex` 1, `Fragment` 2, `Tile` 4, `Object` 8, `Mesh` 16), checked and then unused: the
@@ -570,7 +561,7 @@ pub extern "C" fn xm2v_render_encoder_use_buffer(
         check_stages(stages)?;
         let buf = get(buf)?;
         let enc = get_mut(enc)?;
-        if let Some(usage) = raw_usage(usage)? {
+        if let Some(usage) = crate::compute::resource_usage(usage)? {
             enc.0.use_resource(Resource::Buffer(buf.buf()), usage).map_err(rt("render use_resource(buffer)"))?;
         }
         Ok(true)
@@ -589,7 +580,7 @@ pub extern "C" fn xm2v_render_encoder_use_texture(
         check_stages(stages)?;
         let tex = get(tex)?;
         let enc = get_mut(enc)?;
-        if let Some(usage) = raw_usage(usage)? {
+        if let Some(usage) = crate::compute::resource_usage(usage)? {
             enc.0.use_resource(Resource::Texture(tex.tex()), usage).map_err(rt("render use_resource(texture)"))?;
         }
         Ok(true)

@@ -89,16 +89,13 @@ pub extern "C" fn xm2v_device_max_buffer_length(dev: *const XDevice) -> u64 {
     })
 }
 
-/// Whether a no-copy buffer can use its pages in place: the device enabled `VK_EXT_external_memory_host`, which
-/// `Device::import_host_memory` takes.
+/// Whether a no-copy buffer can use its pages in place: the device enabled `VK_EXT_external_memory_host`, the first
+/// thing `Device::import_host_memory` checks. Where it is not, `xm2v_buffer_new_no_copy` answers nil.
 #[no_mangle]
 pub extern "C" fn xm2v_device_imports_host_pointers(dev: *const XDevice) -> bool {
     guard(false, || {
-        let core = &get(dev)?.0;
         let wanted = ash::ext::external_memory_host::NAME;
-        let listed = unsafe { core.instance.raw().1.enumerate_device_extension_properties(core.physical.raw()) }
-            .map_err(|e| format!("vkEnumerateDeviceExtensionProperties: {e}"))?;
-        Ok(listed.iter().any(|p| p.extension_name_as_c_str() == Ok(wanted)))
+        Ok(get(dev)?.0.dev.extensions().iter().any(|e| e.as_c_str() == wanted))
     })
 }
 
