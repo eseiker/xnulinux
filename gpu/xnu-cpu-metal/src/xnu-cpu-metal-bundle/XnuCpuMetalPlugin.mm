@@ -3206,6 +3206,21 @@ static XcmTexture *xcmNewTextureOverIOSurface(id self, MTLTextureDescriptor *des
     // surface, which the import check then discards: WindowServer did that for each IOSurface texture it made, about
     // half its main thread on an M2 Pro. Such a device's texture copies the surface's pixels (the caller's path).
     if (!xm2v_device_imports_host_pointers(gXm2vDevice)) return nil;
+    // To bisect what reads a surface's pages early (black areas in windows): the file XnuCpuMetal.in-place beside the
+    // bundle holding "off" makes no texture over a surface's pages, "read" only ones the GPU does not write.
+    static const int sInPlace = [] {
+        char word[16] = {};
+        if (FILE *f = fopen("/Library/GPUBundles/XnuCpuMetal.in-place", "r")) {
+            if (!fgets(word, sizeof(word), f)) word[0] = 0;
+            fclose(f);
+            word[strcspn(word, "\r\n")] = 0;
+            if (!strcmp(word, "off")) return 0;
+            if (!strcmp(word, "read")) return 1;
+            os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: XnuCpuMetal.in-place holds %{public}s, neither off nor read: ignored", word);
+        }
+        return 2;
+    }();
+    if (sInPlace == 0 || (sInPlace == 1 && (desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)))) return nil;
     if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return nil;
     uint8_t *root = (uint8_t *)IOSurfaceGetBaseAddress(surface);
     size_t alloc = IOSurfaceGetAllocSize(surface), page = (size_t)getpagesize();
