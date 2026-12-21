@@ -1642,6 +1642,9 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     NSMutableArray<MTLCommandBufferHandler> *_completedHandlers;
     NSMutableArray<XcmTexture *> *_dirtyIOSurfaceTextures;
     NSMutableArray *_retainedResources;
+    // Surfaces whose own pages this command buffer's GPU work reads or writes, each counted once in the surface's use count
+    // until the work completes (-_releaseRetainedResourcesOnce).
+    NSMutableSet *_inUseSurfaces;
     dispatch_group_t _handlersGroup;
     pthread_t _handlersThread;
     BOOL _committed;
@@ -2380,15 +2383,32 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         _completedHandlers = [NSMutableArray array];
         _dirtyIOSurfaceTextures = [NSMutableArray array];
         _retainedResources = [NSMutableArray array];
+        _inUseSurfaces = [NSMutableSet set];
         _handlersGroup = dispatch_group_create();
     }
     return self;
 }
-- (void)dealloc { if (_handle) { xm2v_command_buffer_release(_handle); _handle = nullptr; } }
+- (void)dealloc {
+    // One never committed: its surfaces were never in the GPU's hands.
+    for (id surface in _inUseSurfaces) IOSurfaceDecrementUseCount((__bridge IOSurfaceRef)surface);
+    if (_handle) { xm2v_command_buffer_release(_handle); _handle = nullptr; }
+}
+// A texture over a surface's own pages marks the surface in use (IOSurfaceIncrementUseCount) until the GPU is done with it,
+// as Apple's drivers do for every surface a command buffer uses. Core Animation reuses a layer's surface only once it is not
+// in use: without the count, an app drew its next frame into the pages WindowServer's GPU was still reading (black and
+// half-drawn areas in windows).
 - (void)retainResource:(id)obj {
     if (!obj) return;
     @synchronized(self) {
-        if (!_retainedReleased) [_retainedResources addObject:obj];
+        if (_retainedReleased) return;
+        [_retainedResources addObject:obj];
+        if ([obj isKindOfClass:[XcmTexture class]]) {
+            XcmTexture *xt = (XcmTexture *)obj;
+            if (xt->_iosurfaceInPlace && xt->_iosurface && ![_inUseSurfaces containsObject:(__bridge id)xt->_iosurface]) {
+                [_inUseSurfaces addObject:(__bridge id)xt->_iosurface];
+                IOSurfaceIncrementUseCount(xt->_iosurface);
+            }
+        }
     }
 }
 - (void)markDirtyIOSurfaceTexture:(XcmTexture *)tex {
@@ -2491,11 +2511,14 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
 }
 - (void)_releaseRetainedResourcesOnce {
     NSArray *toRelease = nil;
+    NSSet *inUse = nil;
     @synchronized(self) {
         if (_retainedReleased) return;
         _retainedReleased = YES;
         toRelease = [_retainedResources copy];
         [_retainedResources removeAllObjects];
+        inUse = [_inUseSurfaces copy];
+        [_inUseSurfaces removeAllObjects];
     }
     if (toRelease.count && _handle &&
         (MTLCommandBufferStatus)xm2v_command_buffer_status(_handle) == MTLCommandBufferStatusError) {
@@ -2507,10 +2530,12 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
             static NSMutableArray *gParkedResources;
             static dispatch_once_t once;
             dispatch_once(&once, ^{ gParkedResources = [NSMutableArray array]; });
+            // Its surfaces stay in use, for the same reason.
             @synchronized(gParkedResources) { [gParkedResources addObjectsFromArray:toRelease]; }
             return;
         }
     }
+    for (id surface in inUse) IOSurfaceDecrementUseCount((__bridge IOSurfaceRef)surface);
     (void)toRelease;
 }
 - (void)commit {
