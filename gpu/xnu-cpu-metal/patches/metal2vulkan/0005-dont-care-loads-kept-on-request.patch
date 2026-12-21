@@ -1,0 +1,89 @@
+From: xnulinux
+Subject: [PATCH] DontCare loads of stored attachments kept, on request
+
+A pass loads an attachment DontCare as Vulkan's DONT_CARE over its render area, Metal's area rounded up
+to 32 pixels. A tile-based device that stores every tile of that area (Mesa's driver for Apple's GPUs)
+then stores undefined texels over every part of the target no primitive touched, where Metal on an
+Apple GPU keeps the texels of each tile no primitive touches. A pass that draws into part of a larger
+target over a viewport of the whole (an atlas of icons, say) loses every other part.
+
+With METAL2VULKAN_DONT_CARE_LOADS_KEPT=1 such an attachment, where it is stored, loads instead: every
+texel no primitive touches keeps its value, Metal's answer, and a touched one holds its earlier value
+under the draws where Metal's may hold any value. Without the variable nothing changes.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 31ffe85ba..75062c039 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1545,7 +1545,8 @@ pub(crate) fn mixes_linear(
+ }
+ 
+ /// The Vulkan load and store operations of Metal's `load` and `store` actions: the load one to
+-/// one, and `STORE` for `Store`, `DontCare` ([`StoreAction::DontCare`]), `Unknown`
++/// one, but `DontCare` of a stored attachment under `METAL2VULKAN_DONT_CARE_LOADS_KEPT`, which
++/// loads, and `STORE` for `Store`, `DontCare` ([`StoreAction::DontCare`]), `Unknown`
+ /// ([`StoreAction::Unknown`]) and the two that resolve, whose resolve is the attachment's
+ /// ([`Target::info`]).
+ ///
+@@ -1554,7 +1555,9 @@ pub(crate) fn ops(
+     load: LoadAction,
+     store: StoreAction,
+ ) -> Result<(vk::AttachmentLoadOp, vk::AttachmentStoreOp), Error> {
++    let kept = store != StoreAction::DontCare && metal2vulkan::env_vars::dont_care_loads_kept();
+     let load = match load {
++        LoadAction::DontCare if kept => vk::AttachmentLoadOp::LOAD,
+         LoadAction::DontCare => vk::AttachmentLoadOp::DONT_CARE,
+         LoadAction::Load => vk::AttachmentLoadOp::LOAD,
+         LoadAction::Clear => vk::AttachmentLoadOp::CLEAR,
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index 650adbd23..1dc21dfb7 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -171,6 +171,11 @@ const ALLOWED: &[(&str, &str)] = &[
+         "std::env::var_os(\"METAL2VULKAN_REPRO_DIR\")",
+     ),
+     ("metal2vulkan/src/env_vars.rs", "std::env::var_os(format!("),
++    // xnulinux's switch of `DontCare` loads of stored attachments, the same on every device.
++    (
++        "metal2vulkan/src/env_vars.rs",
++        "std::env::var_os(\"METAL2VULKAN_DONT_CARE_LOADS_KEPT\").is_some_and(|v| v == \"1\")",
++    ),
+     // The command line's device file: its name in a repro bundle, not the device's.
+     (
+         "metal2vulkan/src/main.rs",
+diff --git a/crates/metal2vulkan/src/env_vars.rs b/crates/metal2vulkan/src/env_vars.rs
+index bca57c876..98fbba339 100644
+--- a/crates/metal2vulkan/src/env_vars.rs
++++ b/crates/metal2vulkan/src/env_vars.rs
+@@ -12,6 +12,17 @@
+ 
+ use std::ffi::OsString;
+ 
++/// `METAL2VULKAN_DONT_CARE_LOADS_KEPT=1`: an attachment loaded `DontCare` and stored loads its
++/// texels (`metal2vulkan-runtime`'s `pass::ops`) rather than leaving them undefined over the pass's
++/// render area: every texel no primitive touches keeps its value, where Metal on an Apple GPU keeps
++/// those of each tile no primitive touches, and a touched texel holds its earlier value under the
++/// draws where Metal's may hold any value. A tile-based device that stores every tile of the area
++/// otherwise stores undefined texels over the parts of a target a pass does not draw (an atlas of
++/// icons drawn one part at a time over a viewport of the whole).
++pub fn dont_care_loads_kept() -> bool {
++    std::env::var_os("METAL2VULKAN_DONT_CARE_LOADS_KEPT").is_some_and(|v| v == "1")
++}
++
+ /// One row in the documented registry. `default`/`effect` are for `--help` only.
+ pub struct EnvVar {
+     pub name: &'static str,
+@@ -29,6 +40,12 @@ pub const REGISTRY: &[EnvVar] = &[
+                  named by its content, which replays the failure with this binary; the binary \
+                  writes one for each failure after it read its inputs",
+     },
++    EnvVar {
++        name: "METAL2VULKAN_DONT_CARE_LOADS_KEPT",
++        default: "unset",
++        effect: "1: an attachment loaded DontCare and stored loads its texels \
++                 (metal2vulkan-runtime), so the parts of a target a pass does not draw keep theirs",
++    },
+     EnvVar {
+         name: "METAL2VULKAN_<TOOL>",
+         default: "PATH search",
