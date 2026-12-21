@@ -290,6 +290,7 @@ pub struct XBuffer(pub(crate) Arc<BufferInner>);
 pub(crate) struct BufferInner {
     pub(crate) buf: Buffer,
     /// The memory the buffer is placed in, given back after the buffer.
+    #[allow(dead_code)] // held, not read: dropped after the object above it
     pub(crate) placement: Option<Placement>,
     /// An imported block (a no-copy buffer's pages), held while the buffer is.
     pub(crate) import: Option<Block>,
@@ -305,10 +306,13 @@ pub struct XTexture(pub(crate) Arc<TextureInner>);
 /// Fields drop in order: the texture before its index, the buffer and the texture it is over.
 pub(crate) struct TextureInner {
     pub(crate) tex: Texture,
+    #[allow(dead_code)] // held, not read: dropped after the object above it
     pub(crate) index: Option<Index>,
     /// The buffer a texture over a buffer (a linear texture, an IOSurface plane's) is made over, kept as long.
+    #[allow(dead_code)] // held, not read: dropped after the object above it
     pub(crate) buffer: Option<XBuffer>,
     /// The texture a view is of, kept as long.
+    #[allow(dead_code)] // held, not read: dropped after the object above it
     pub(crate) parent: Option<XTexture>,
     pub(crate) dev: Arc<DevCore>,
     /// `MTLResourceOptions` as made.
