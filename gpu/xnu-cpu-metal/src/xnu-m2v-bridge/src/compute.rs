@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! `Xm2vComputeEncoder`: the runtime's compute command encoder, boxed.
+//! `Xm2vComputeEncoder`: the runtime's compute command encoder, with its device.
 //!
 //! The command buffer keeps every object an encoder binds or uses until it retires. What gives a bridge object's
 //! index or memory back is the plugin's release, which comes after completion: the plugin retains every resource it
 //! encodes on its command buffer until then.
 
-use crate::core::{rt, XBuffer, XCommandBuffer, XComputePipeline, XSampler, XTexture};
+use crate::core::{rt, DevCore, XBuffer, XCommandBuffer, XComputePipeline, XSampler, XTexture};
+use crate::pipelines::filling;
+use std::sync::Arc;
 use crate::{boxed, get, get_mut, guard, take_box};
 use metal2vulkan_runtime::{ComputeCommandEncoder, DispatchType, Fence, Resource, ResourceUsage};
 use std::ffi::c_void;
@@ -26,23 +28,31 @@ pub(crate) fn size3(what: &str, x: u64, y: u64, z: u64) -> Result<[u32; 3], Stri
     Ok([axis(x)?, axis(y)?, axis(z)?])
 }
 
+/// `Xm2vComputeEncoder`: the runtime's encoder and its device, whose dispatches may need a kernel past the stage
+/// bound compiled first (`pipelines::filling`).
+pub struct XComputeEncoder {
+    enc: ComputeCommandEncoder,
+    core: Arc<DevCore>,
+}
+
 /// `computeCommandEncoder`: serial, as Metal's is; the plugin's `computeCommandEncoderWithDispatchType:` comes here
 /// too, a serial encoder being a correct concurrent one.
 #[no_mangle]
-pub extern "C" fn xm2v_compute_encoder_new(cb: *mut XCommandBuffer) -> *mut ComputeCommandEncoder {
+pub extern "C" fn xm2v_compute_encoder_new(cb: *mut XCommandBuffer) -> *mut XComputeEncoder {
     guard(std::ptr::null_mut(), || {
-        let enc = get(cb)?.cb.compute_command_encoder(DispatchType::Serial).map_err(rt("compute_command_encoder"))?;
-        Ok(boxed(enc))
+        let cb = get(cb)?;
+        let enc = cb.cb.compute_command_encoder(DispatchType::Serial).map_err(rt("compute_command_encoder"))?;
+        Ok(boxed(XComputeEncoder { enc, core: Arc::clone(&cb.dev) }))
     })
 }
 
 #[no_mangle]
 pub extern "C" fn xm2v_compute_encoder_set_pipeline(
-    enc: *mut ComputeCommandEncoder,
+    enc: *mut XComputeEncoder,
     pso: *mut XComputePipeline,
 ) -> bool {
     guard(false, || {
-        get_mut(enc)?.set_compute_pipeline_state(&get(pso)?.state).map_err(rt("set_compute_pipeline_state"))?;
+        get_mut(enc)?.enc.set_compute_pipeline_state(&get(pso)?.state).map_err(rt("set_compute_pipeline_state"))?;
         Ok(true)
     })
 }
@@ -50,21 +60,21 @@ pub extern "C" fn xm2v_compute_encoder_set_pipeline(
 /// A null buffer unbinds the slot.
 #[no_mangle]
 pub extern "C" fn xm2v_compute_encoder_set_buffer(
-    enc: *mut ComputeCommandEncoder,
+    enc: *mut XComputeEncoder,
     buf: *mut XBuffer,
     offset: u64,
     index: u32,
 ) -> bool {
     guard(false, || {
         let b = if buf.is_null() { None } else { Some(get(buf)?.buf()) };
-        get_mut(enc)?.set_buffer(b, offset, index).map_err(rt("set_buffer"))?;
+        get_mut(enc)?.enc.set_buffer(b, offset, index).map_err(rt("set_buffer"))?;
         Ok(true)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn xm2v_compute_encoder_set_bytes(
-    enc: *mut ComputeCommandEncoder,
+    enc: *mut XComputeEncoder,
     bytes: *const c_void,
     len: usize,
     index: u32,
@@ -75,7 +85,7 @@ pub extern "C" fn xm2v_compute_encoder_set_bytes(
         } else {
             unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), len) }
         };
-        get_mut(enc)?.set_bytes(slice, index).map_err(rt("set_bytes"))?;
+        get_mut(enc)?.enc.set_bytes(slice, index).map_err(rt("set_bytes"))?;
         Ok(true)
     })
 }
@@ -83,13 +93,13 @@ pub extern "C" fn xm2v_compute_encoder_set_bytes(
 /// A null texture unbinds the slot.
 #[no_mangle]
 pub extern "C" fn xm2v_compute_encoder_set_texture(
-    enc: *mut ComputeCommandEncoder,
+    enc: *mut XComputeEncoder,
     tex: *mut XTexture,
     index: u32,
 ) -> bool {
     guard(false, || {
         let t = if tex.is_null() { None } else { Some(get(tex)?.tex()) };
-        get_mut(enc)?.set_texture(t, index).map_err(rt("set_texture"))?;
+        get_mut(enc)?.enc.set_texture(t, index).map_err(rt("set_texture"))?;
         Ok(true)
     })
 }
@@ -97,38 +107,38 @@ pub extern "C" fn xm2v_compute_encoder_set_texture(
 /// A null sampler unbinds the slot.
 #[no_mangle]
 pub extern "C" fn xm2v_compute_encoder_set_sampler(
-    enc: *mut ComputeCommandEncoder,
+    enc: *mut XComputeEncoder,
     samp: *mut XSampler,
     index: u32,
 ) -> bool {
     guard(false, || {
         let s = if samp.is_null() { None } else { Some(&get(samp)?.sampler) };
-        get_mut(enc)?.set_sampler_state(s, index).map_err(rt("set_sampler_state"))?;
+        get_mut(enc)?.enc.set_sampler_state(s, index).map_err(rt("set_sampler_state"))?;
         Ok(true)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn xm2v_compute_encoder_set_threadgroup_memory_length(
-    enc: *mut ComputeCommandEncoder,
+    enc: *mut XComputeEncoder,
     length: u32,
     index: u32,
 ) -> bool {
     guard(false, || {
-        get_mut(enc)?.set_threadgroup_memory_length(length, index).map_err(rt("set_threadgroup_memory_length"))?;
+        get_mut(enc)?.enc.set_threadgroup_memory_length(length, index).map_err(rt("set_threadgroup_memory_length"))?;
         Ok(true)
     })
 }
 
 #[no_mangle]
 pub extern "C" fn xm2v_compute_encoder_use_buffer(
-    enc: *mut ComputeCommandEncoder,
+    enc: *mut XComputeEncoder,
     buf: *mut XBuffer,
     usage: u64,
 ) -> bool {
     guard(false, || {
         if let Some(usage) = resource_usage(usage)? {
-            get_mut(enc)?.use_resource(Resource::Buffer(get(buf)?.buf()), usage).map_err(rt("compute use_buffer"))?;
+            get_mut(enc)?.enc.use_resource(Resource::Buffer(get(buf)?.buf()), usage).map_err(rt("compute use_buffer"))?;
         }
         Ok(true)
     })
@@ -136,13 +146,13 @@ pub extern "C" fn xm2v_compute_encoder_use_buffer(
 
 #[no_mangle]
 pub extern "C" fn xm2v_compute_encoder_use_texture(
-    enc: *mut ComputeCommandEncoder,
+    enc: *mut XComputeEncoder,
     tex: *mut XTexture,
     usage: u64,
 ) -> bool {
     guard(false, || {
         if let Some(usage) = resource_usage(usage)? {
-            get_mut(enc)?.use_resource(Resource::Texture(get(tex)?.tex()), usage).map_err(rt("compute use_texture"))?;
+            get_mut(enc)?.enc.use_resource(Resource::Texture(get(tex)?.tex()), usage).map_err(rt("compute use_texture"))?;
         }
         Ok(true)
     })
@@ -150,7 +160,7 @@ pub extern "C" fn xm2v_compute_encoder_use_texture(
 
 #[no_mangle]
 pub extern "C" fn xm2v_compute_encoder_dispatch_threadgroups(
-    enc: *mut ComputeCommandEncoder,
+    enc: *mut XComputeEncoder,
     gx: u64,
     gy: u64,
     gz: u64,
@@ -161,7 +171,8 @@ pub extern "C" fn xm2v_compute_encoder_dispatch_threadgroups(
     guard(false, || {
         let groups = size3("threadgroups per grid", gx, gy, gz)?;
         let threads = size3("threads per threadgroup", tx, ty, tz)?;
-        get_mut(enc)?.dispatch_threadgroups(groups, threads).map_err(rt("dispatch_threadgroups"))?;
+        let e = get_mut(enc)?;
+        filling(&e.core, || e.enc.dispatch_threadgroups(groups, threads))?.map_err(rt("dispatch_threadgroups"))?;
         Ok(true)
     })
 }
@@ -169,7 +180,7 @@ pub extern "C" fn xm2v_compute_encoder_dispatch_threadgroups(
 /// `dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:`
 #[no_mangle]
 pub extern "C" fn xm2v_compute_encoder_dispatch_threadgroups_indirect(
-    enc: *mut ComputeCommandEncoder,
+    enc: *mut XComputeEncoder,
     indirect: *mut XBuffer,
     indirect_offset: u64,
     tx: u64,
@@ -178,8 +189,9 @@ pub extern "C" fn xm2v_compute_encoder_dispatch_threadgroups_indirect(
 ) -> bool {
     guard(false, || {
         let threads = size3("threads per threadgroup", tx, ty, tz)?;
-        get_mut(enc)?
-            .dispatch_threadgroups_with_indirect_buffer(get(indirect)?.buf(), indirect_offset, threads)
+        let e = get_mut(enc)?;
+        let indirect = get(indirect)?.buf();
+        filling(&e.core, || e.enc.dispatch_threadgroups_with_indirect_buffer(indirect, indirect_offset, threads))?
             .map_err(rt("dispatch_threadgroups_with_indirect_buffer"))?;
         Ok(true)
     })
@@ -187,7 +199,7 @@ pub extern "C" fn xm2v_compute_encoder_dispatch_threadgroups_indirect(
 
 #[no_mangle]
 pub extern "C" fn xm2v_compute_encoder_dispatch_threads(
-    enc: *mut ComputeCommandEncoder,
+    enc: *mut XComputeEncoder,
     gx: u64,
     gy: u64,
     gz: u64,
@@ -198,32 +210,33 @@ pub extern "C" fn xm2v_compute_encoder_dispatch_threads(
     guard(false, || {
         let grid = size3("threads per grid", gx, gy, gz)?;
         let threads = size3("threads per threadgroup", tx, ty, tz)?;
-        get_mut(enc)?.dispatch_threads(grid, threads).map_err(rt("dispatch_threads"))?;
+        let e = get_mut(enc)?;
+        filling(&e.core, || e.enc.dispatch_threads(grid, threads))?.map_err(rt("dispatch_threads"))?;
         Ok(true)
     })
 }
 
 #[no_mangle]
-pub extern "C" fn xm2v_compute_encoder_update_fence(enc: *mut ComputeCommandEncoder, fence: *mut Fence) -> bool {
+pub extern "C" fn xm2v_compute_encoder_update_fence(enc: *mut XComputeEncoder, fence: *mut Fence) -> bool {
     guard(false, || {
-        get_mut(enc)?.update_fence(get(fence)?).map_err(rt("compute update_fence"))?;
+        get_mut(enc)?.enc.update_fence(get(fence)?).map_err(rt("compute update_fence"))?;
         Ok(true)
     })
 }
 
 #[no_mangle]
-pub extern "C" fn xm2v_compute_encoder_wait_fence(enc: *mut ComputeCommandEncoder, fence: *mut Fence) -> bool {
+pub extern "C" fn xm2v_compute_encoder_wait_fence(enc: *mut XComputeEncoder, fence: *mut Fence) -> bool {
     guard(false, || {
-        get_mut(enc)?.wait_for_fence(get(fence)?).map_err(rt("compute wait_for_fence"))?;
+        get_mut(enc)?.enc.wait_for_fence(get(fence)?).map_err(rt("compute wait_for_fence"))?;
         Ok(true)
     })
 }
 
 /// `endEncoding`, and the handle's release.
 #[no_mangle]
-pub extern "C" fn xm2v_compute_encoder_end(enc: *mut ComputeCommandEncoder) -> bool {
+pub extern "C" fn xm2v_compute_encoder_end(enc: *mut XComputeEncoder) -> bool {
     guard(false, || {
-        take_box(enc)?.end_encoding();
+        take_box(enc)?.enc.end_encoding();
         Ok(true)
     })
 }
