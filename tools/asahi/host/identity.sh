@@ -1,14 +1,14 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # This Mac as macOS names it, from the device tree Asahi's boot loader gives Linux: three lines for run.sh, the model
-# identifier (Mac14,9), the chip (Apple M2 Pro) and the marketing name (MacBook Pro (14-inch, M2 Pro, 2023)).
+# identifier (Mac14,9), the chip (Apple M2 Pro) and the marketing name (MacBook Pro (14-inch, 2023)).
 # The device tree has the board (apple,j414s) and not the identifier: the table is Asahi's list of devices
 # (https://asahilinux.org/docs/hw/devices/device-list/), the M1 and M2 Macs. Another board stops with a message
 # (run.sh's MODEL=, SOC_NAME= and PRODUCT_NAME= do not need this).
 set -euo pipefail
 DT=${DT:-/proc/device-tree}
 BOARD=$(tr '\0' '\n' < "$DT/compatible" | head -1); BOARD=${BOARD#apple,}
-NAME=$(tr -d '\0' < "$DT/model"); NAME=${NAME#Apple }
+FULL=$(tr -d '\0' < "$DT/model"); FULL=${FULL#Apple }
 case $BOARD in
   j274) MODEL=Macmini9,1 ;;       j293) MODEL=MacBookPro17,1 ;;   j313) MODEL=MacBookAir10,1 ;;
   j456) MODEL=iMac21,1 ;;         j457) MODEL=iMac21,2 ;;
@@ -19,5 +19,11 @@ case $BOARD in
   j474s) MODEL=Mac14,12 ;;        j475c) MODEL=Mac14,13 ;;        j475d) MODEL=Mac14,14 ;;  j180d) MODEL=Mac14,8 ;;
   *) echo "$DT/compatible: no Mac model known for the board '$BOARD'" >&2; exit 1 ;;
 esac
-SOC=$(grep -oE 'M[0-9]+( Pro| Max| Ultra)?' <<< "$NAME" | head -1) || { echo "$DT/model: no chip in '$NAME'" >&2; exit 1; }
+# Apple's own device trees name the chip only where it tells two Macs of a year apart (/product/product-name)
+case $BOARD in
+  j314?|j316?|j414?|j416?|j473|j474s|j475?|j180d) NAME=$(sed -E 's/M[0-9]+( Pro| Max| Ultra)?, //' <<< "$FULL") ;;
+  j375?) NAME="Mac Studio" ;;
+  *) NAME=$FULL ;;
+esac
+SOC=$(grep -oE 'M[0-9]+( Pro| Max| Ultra)?' <<< "$FULL" | head -1) || { echo "$DT/model: no chip in '$FULL'" >&2; exit 1; }
 printf '%s\n' "$MODEL" "Apple $SOC" "$NAME"

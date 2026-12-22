@@ -169,7 +169,7 @@ minute after `started`. The screen is 1280x800 until another mode is asked for.
 
 - **The machine.** `run.sh` gives the hosted system this Mac's model identifier, chip and marketing name
   (`xnu.ko model= soc_name= product_name=`), which `identity.sh` takes from the device tree: `Mac14,9`, `Apple M2 Pro`
-  and `MacBook Pro (14-inch, M2 Pro, 2023)` for the board `j414s`. `MODEL=`, `SOC_NAME=` and `PRODUCT_NAME=` say
+  and `MacBook Pro (14-inch, 2023)` for the board `j414s`. `MODEL=`, `SOC_NAME=` and `PRODUCT_NAME=` say
   otherwise; `MODEL=VirtualMac2,1 SOC_NAME="Apple Virtual" PRODUCT_NAME=xnulinux` is what it was before. Only the
   names are the Mac's: the chip and board numbers Image4 reads stay those of Apple's virtual platform. Not yet run on
   a Mac with these names.

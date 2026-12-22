@@ -10,11 +10,14 @@ identity() { /bin/bash "$T/repo/tools/asahi/host/identity.sh" > "$T/out" 2> "$T/
 says() { [ "$(cat "$T/out")" = "$(printf '%s\n' "$@")" ]; }
 
 tree j414s t6020 'Apple MacBook Pro (14-inch, M2 Pro, 2023)'; identity
-check 'an M2 Pro MacBook Pro' says Mac14,9 'Apple M2 Pro' 'MacBook Pro (14-inch, M2 Pro, 2023)'
+check 'an M2 Pro MacBook Pro' says Mac14,9 'Apple M2 Pro' 'MacBook Pro (14-inch, 2023)'
 tree j314s t6000 'Apple MacBook Pro (14-inch, M1 Pro, 2021)'; identity
-check 'an M1 Pro one' says MacBookPro18,3 'Apple M1 Pro' 'MacBook Pro (14-inch, M1 Pro, 2021)'
+check 'an M1 Pro one' says MacBookPro18,3 'Apple M1 Pro' 'MacBook Pro (14-inch, 2021)'
 tree j313 t8103 'Apple MacBook Air (M1, 2020)'; identity
 check 'a chip with no suffix' says MacBookAir10,1 'Apple M1' 'MacBook Air (M1, 2020)'
+
+tree j375c t6001 'Apple Mac Studio (M1 Max, 2022)'; identity
+check 'a Mac Studio, whose name has no year' says Mac13,1 'Apple M1 Max' 'Mac Studio'
 
 tree j999 t9999 'Apple MacBook Pro (M2, 2099)'; identity; s=$?
 check 'an unknown board stops it' test $s != 0

@@ -325,7 +325,7 @@ module_param(model, charp, 0444);
 /* XNU reads /product/product-soc-name for machdep.cpu.brand_string. Playwright looks for "Apple" there via Node.js. */
 static char *soc_name = "Apple Virtual";
 module_param(soc_name, charp, 0444);
-/* /product/product-name: a Mac's marketing name there, e.g. "MacBook Pro (14-inch, M2 Pro, 2023)". */
+/* /product/product-name: a Mac's marketing name there, e.g. "MacBook Pro (14-inch, 2023)". */
 static char *product_name = "xnulinux";
 module_param(product_name, charp, 0444);
 /* XNU's CPUs (bit c: XNU CPU c) of cluster-type 'E' in the device tree: the host's efficiency cores (e.g. the N1X's

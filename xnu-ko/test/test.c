@@ -1062,7 +1062,7 @@ static int c_el0_mpidr_non_roundtrip_boot(void)
 static int c_names(void)
 {
 	small(); model = (char *)(want.model = "Mac16,10"); soc_name = (char *)(want.soc = "Cortex-X925"); gpu_model = (char *)(want.gpu = "NVIDIA GB10");
-	product_name = (char *)(want.product = "MacBook Pro (14-inch, M2 Pro, 2023)");
+	product_name = (char *)(want.product = "MacBook Pro (14-inch, 2023)");
 	return insmod(0, handed);
 }
 static int c_names_empty(void) { small(); soc_name = ""; want.soc = 0; gpu_model = ""; return insmod(0, handed); }
