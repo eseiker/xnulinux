@@ -315,6 +315,7 @@ void xm2v_command_buffer_release(Xm2vCommandBuffer *cb);
 bool xm2v_command_buffer_commit(Xm2vCommandBuffer *cb);
 bool xm2v_command_buffer_wait_until_completed(Xm2vCommandBuffer *cb, uint64_t timeout_ms);
 uint32_t xm2v_command_buffer_status(const Xm2vCommandBuffer *cb);
+uint64_t xm2v_command_buffer_gpu_ns(const Xm2vCommandBuffer *cb);   // how long the GPU ran it; 0 until it completes
 size_t xm2v_command_buffer_error(const Xm2vCommandBuffer *cb, char *out, size_t size);
 bool xm2v_command_buffer_encode_signal_event(Xm2vCommandBuffer *cb, Xm2vEvent *ev, uint64_t value);
 bool xm2v_command_buffer_encode_signal_event_scheduled(Xm2vCommandBuffer *cb, Xm2vEvent *ev, uint64_t value);

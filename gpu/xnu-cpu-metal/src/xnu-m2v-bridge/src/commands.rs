@@ -108,6 +108,15 @@ pub extern "C" fn xm2v_command_buffer_status(cb: *const XCommandBuffer) -> u32 {
     })
 }
 
+/// How long the GPU ran the command buffer, in nanoseconds: 0 until it completes.
+#[no_mangle]
+pub extern "C" fn xm2v_command_buffer_gpu_ns(cb: *const XCommandBuffer) -> u64 {
+    guard(0, || {
+        let cb = &get(cb)?.cb;
+        Ok(cb.gpu_end_time().saturating_sub(cb.gpu_start_time()))
+    })
+}
+
 /// The command buffer's error as text, its length (0 for none). A lost device's starts with `DeviceLost`, which the
 /// plugin looks for to keep the resources of work the driver may still be running, and names the Vulkan call that
 /// lost it.

@@ -1,0 +1,41 @@
+From: xnulinux
+Subject: [PATCH] the submit and completion threads run at the user-interactive class on macOS
+
+A thread started with no quality-of-service class runs below the ones that draw the screen. On a busy hosted system a
+commit then waited to be submitted, and its completion to be seen, until those left a processor free, and the next frame
+waited with it. Elsewhere nothing changes.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 79e32216a..54d75b0a8 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1725,6 +1725,18 @@ pub(crate) fn start(
+     Ok(handle)
+ }
+ 
++/// Has this thread run at the class of the threads that draw the user's screen, on macOS: a thread
++/// started with no class runs below them, and on a busy system a commit then waits to be submitted,
++/// and its completion to be seen, until they leave it a processor. Elsewhere nothing.
++fn interactive() {
++    #[cfg(target_os = "macos")]
++    // SAFETY: it changes this thread's own class, to one every thread may take. It fails only for a
++    // thread given a scheduling policy of its own, which this one is not.
++    unsafe {
++        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
++    }
++}
++
+ /// Starts a runtime thread that serves `core` in `role`.
+ fn spawn(name: &str, core: &Arc<Core>, role: Role, body: fn(Arc<Core>)) -> Result<Runner, Error> {
+     let ended = Arc::new(Ended::default());
+@@ -1733,6 +1745,9 @@ fn spawn(name: &str, core: &Arc<Core>, role: Role, body: fn(Arc<Core>)) -> Resul
+     let counters = core.counters.clone();
+     let handle = start(name, &counters, move || {
+         let _ending = ending;
++        if matches!(role, Role::Submit | Role::Complete) {
++            interactive();
++        }
+         SERVES.set((Arc::as_ptr(&core) as usize, role));
+         body(core);
+     })
