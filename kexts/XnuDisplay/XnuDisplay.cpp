@@ -342,6 +342,7 @@ private:
     uint32_t fMaxWidth, fMaxHeight, fDensity, fSeen[3], fNext[3];
     static constexpr uint32_t kReplugMs = 1000;
     uint64_t fReplugDue;
+    bool fBuiltIn;
     void pollMode();
     void setMode(uint32_t width, uint32_t height);
     uint8_t *fHalfToByte;     // 'RGhA' surfaces: the 8-bit value of each half float >> 2 (a channel), clamped to [0, 1]
@@ -422,6 +423,17 @@ static IOPMPowerState gPowerStates[2] = {   // AppleParavirtDisplay's gPowerStat
     {1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
 };
 
+// Whether xnu.ko was told that the panel is a MacBook's with its notch (notched_panel=, /product as on such a Mac). The
+// shape is the built-in display's on a Mac, so this display is not external then, and WindowServer does not take it for a
+// paravirtualized one (see the class registration).
+static bool notchedPanel()
+{
+    IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane);
+    bool notched = product && product->propertyExists("partially-occluded-display");
+    OSSafeReleaseNULL(product);
+    return notched;
+}
+
 bool XnuDisplay::start(IOService *provider)
 {
     fRefreshHz = 120;
@@ -437,6 +449,7 @@ bool XnuDisplay::start(IOService *provider)
     fMaxWidth = static_cast<uint32_t>(fVideo.v_width);
     fMaxHeight = static_cast<uint32_t>(fVideo.v_height);
     fDensity = 1;
+    fBuiltIn = notchedPanel();
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress((fVideo.v_baseAddr & ~3UL) - kControlBytes, kControlBytes,
                                                                          kIODirectionInOut);
     if (memory) {
@@ -446,6 +459,7 @@ bool XnuDisplay::start(IOService *provider)
     if (fControlMap)
         fControl = reinterpret_cast<volatile FramebufferControl *>(fControlMap->getVirtualAddress());
     if (fControl && fControl->magic == kControlMagic && fControl->maxWidth >= fMaxWidth && fControl->maxHeight >= fMaxHeight) {
+        fDensity = fControl->wantDensity;
         fMaxWidth = fControl->maxWidth;
         fMaxHeight = fControl->maxHeight;
     } else {
@@ -616,7 +630,8 @@ void XnuDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
 }
 
 // A new mode is a new display to WindowServer: unplugged, then plugged in with the new timing. The host's words are not
-// written at once, so a request counts when seen twice running.
+// written at once, so a request counts when seen twice running. WindowServer does not follow a built-in display that is
+// plugged in again (it went on drawing the old size, and nothing was shown): that one keeps the mode of the boot.
 void XnuDisplay::pollMode()
 {
     if (!fControl)
@@ -639,6 +654,13 @@ void XnuDisplay::pollMode()
     if (!settled || (asked[0] == fVideo.v_width && asked[1] == fVideo.v_height && asked[2] == fDensity) || !asked[0] || !asked[1] ||
         asked[0] > fMaxWidth || asked[1] > fMaxHeight || asked[2] < 1 || asked[2] > 2)
         return;
+    if (fBuiltIn) {
+        if (memcmp(fNext, asked, sizeof(fNext)) != 0)
+            IOLog("XnuDisplay: mode %ux%u density %u asked: the built-in display keeps %lux%lu density %u\n", asked[0], asked[1],
+                  asked[2], fVideo.v_width, fVideo.v_height, fDensity);
+        memcpy(fNext, asked, sizeof(fNext));
+        return;
+    }
     memcpy(fNext, asked, sizeof(fNext));
     IOReturn status = hotPlug_notify(0);
     IOLog("XnuDisplay: mode %ux%u density %u asked, unplugged (%#x)\n", asked[0], asked[1], asked[2], status);
@@ -1873,17 +1895,6 @@ static OSDictionary *point(uint32_t x, uint32_t y)
     return dictionary;
 }
 
-// Whether xnu.ko was told that the panel is a MacBook's with its notch (notched_panel=, /product as on such a Mac). The
-// shape is the built-in display's on a Mac, so this display is not external then, and WindowServer does not take it for a
-// paravirtualized one (see the class registration).
-static bool notchedPanel()
-{
-    IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane);
-    bool notched = product && product->propertyExists("partially-occluded-display");
-    OSSafeReleaseNULL(product);
-    return notched;
-}
-
 // AppleParavirtDisplay::createDisplayAttributes, with the display of the boot framebuffer: one timing (the GOP mode) with one
 // 8-bit SDR color element. Chromaticities are sRGB's (16.16 fixed point, as the panel's EDID would give them).
 bool XnuDisplay::createDisplayAttributes()
@@ -1962,18 +1973,11 @@ bool XnuDisplay::createDisplayAttributes()
             break;
         failed = "the properties";
         setProperty("IOMFBUUID", "44726F69-6456-4D00-0000-000000000001");
-        // trial of the notch, xnudisplay-notch=: 0 (as without a notch) external; 1 the built-in display; 2 the built-in display and
-        // not a paravirtualized one
-        unsigned trial = 0;
-        PE_parse_boot_argn("xnudisplay-notch", &trial, sizeof(trial));
-        if (!notchedPanel())
-            trial = 0;
-        IOLog("XnuDisplay: notch %u, trial %u\n", notchedPanel(), trial);
-        if (OSDictionary *prefs = trial == 2 ? nullptr : OSDictionary::withCapacity(0)) {   // paravirtualized for WindowServer (see the class registration)
+        if (OSDictionary *prefs = OSDictionary::withCapacity(0)) {   // paravirtualized for WindowServer (see the class registration)
             setProperty("ParavirtDisplayPrefs", prefs);
             prefs->release();
         }
-        setProperty("external", trial == 0);
+        setProperty("external", !fBuiltIn);
         setProperty("primary", 0ULL, 32);   // AppleParavirtDisplay's display index
         done = setProperty("DisplayAttributes", attributes) && setProperty("Transport", transport) &&
             setProperty("ColorElements", colors) && setProperty("TimingElements", timings) &&

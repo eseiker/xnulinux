@@ -170,6 +170,8 @@ static const void *tc_data; static unsigned long tc_size; static void *tc_blob;
 static int fb_width = 1280, fb_height = 800;
 module_param(fb_width, int, 0444);
 module_param(fb_height, int, 0444);
+static int fb_density = 1;	/* 2: twice the pixel density, as fb_mode's @2 */
+module_param(fb_density, int, 0444);
 static int fb_max_width, fb_max_height;
 module_param(fb_max_width, int, 0444);
 module_param(fb_max_height, int, 0444);
@@ -1609,7 +1611,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		ctl->max_height = (unsigned int)FB_MAX_HEIGHT;
 		ctl->want_width = ctl->width = (unsigned int)fb_width;
 		ctl->want_height = ctl->height = (unsigned int)fb_height;
-		ctl->want_density = 1;
+		ctl->want_density = (unsigned int)fb_density;
 		ba->Video.v_baseAddr = phys + off_fb + FB_CTL_SIZE;
 		fb_pa = phys + off_fb;
 		ba->Video.v_display = 0;	/* no boot console drawn into it (the console is the serial line) */
@@ -2757,6 +2759,7 @@ static int __init xnu_init(void)
 	pg_shift = fki_page_shift();
 	if (pg_shift != 12 && pg_shift != 14) { logkv("xnu: no kernel for this host's page size (its shift)", pg_shift); return -22; }
 	if (pg_shift == 14 && !vm16k) { logs("xnu: vm16k=0 (4 KB VM pages) on a host with 16 KB pages: its kernel has none"); return -22; }
+	if (fb_density != 1 && fb_density != 2) { logkv("xnu: fb_density must be 1 or 2, not", (u64_t)fb_density); return -22; }
 	/* (up to 65536 was taken, and the hosted kernel panicked on the memory once the host had found it) */
 	if (ram_mb <= 0 || (u64_t)ram_mb << 20 >= XNU_MEM_MAX) {
 		logkv("xnu: ram_mb must be 1 or more, and less than (MiB)", XNU_MEM_MAX >> 20);
