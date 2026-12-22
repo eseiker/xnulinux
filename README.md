@@ -151,12 +151,13 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
 
 ## Release downloads
 
-Version tags publish `apple-kc-kit.tar.gz`, `XnuCpuMetal.bundle.tar.gz` and `SHA256SUMS` on
-[GitHub Releases](https://github.com/AFK-surf/xnulinux/releases). Verify the two archives with
+Version tags publish `apple-kc-kit.tar.gz` (for a Linux with 4K pages), `apple-kc-kit-16k.tar.gz` (16K pages: Asahi),
+`XnuCpuMetal.bundle.tar.gz` and `SHA256SUMS` on
+[GitHub Releases](https://github.com/AFK-surf/xnulinux/releases). Verify the archives with
 `sha256sum -c SHA256SUMS` (or `shasum -a 256 -c SHA256SUMS` on macOS). See
 [the hosted service guide](docs/hosted-service.md#22-the-kernel-kit) for setup and the kit layout.
 
-The `release` workflow also supports manual builds. Download the three files from its `release-assets`
+The `release` workflow also supports manual builds. Download the files from its `release-assets`
 workflow artifact. To publish from a manual run, select an existing `v*` tag and enable `publish`.
 
 ## Repository layout and licenses

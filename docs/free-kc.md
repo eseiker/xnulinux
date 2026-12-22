@@ -62,7 +62,7 @@ What can be distributed is the kernel, xnulinux's own kexts and `kc-free.bin`. A
 Apple's kexts from their own copy of macOS into a collection of their own, and chooses which collection to boot with
 `IMAGE=` (`image=` of `xnu.ko`):
 
-1. Unpack `apple-kc-kit.tar.gz` from a version release. It contains the kernel, source-built kext objects and
+1. Unpack `apple-kc-kit.tar.gz` from a version release (`apple-kc-kit-16k.tar.gz` for a Linux with 16K pages). It contains the kernel, source-built kext objects and
    descriptions, `kc-free.bin`, `kit.json` and the user-side linker. To make the kit in the VM, run
    `scripts/apple-kc/package.sh KIT` after `scripts/vm-xnu-rebuild.sh`. The manifest records the kernelcache's
    SHA-256, the kexts to keep, the pointers to rebind and AMFI's platform version.
