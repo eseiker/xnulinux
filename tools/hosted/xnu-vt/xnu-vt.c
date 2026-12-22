@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
@@ -281,7 +282,7 @@ static int path_fd = -1, path_on, moved, smooth = 1;
 #define GLIDE_SPEED 1000   /* output pixels a second */
 #define GLIDE_REACH 500    /* to each side */
 #define PAD_TICK_US 8000
-static uint64_t glide_end, glide_last, glide_turn;   /* glide_turn: when it last turned round */
+static uint64_t glide_end, glide_last, glide_turn, glide_late;   /* when it last turned round; the longest time between two positions */
 
 /* The frames shown while the pointer goes by itself: of each the pixels in some rows below the pointer, to either side */
 #define TRACK_ROWS 16
@@ -455,6 +456,8 @@ static void path_tick(void)
     uint64_t now = now_us();
     if (glide_end) {
         rx += glide_speed * (now - glide_last) / 1e6;
+        if (now - glide_last > glide_late)
+            glide_late = now - glide_last;
         glide_last = now;
         if (rx >= glide_high || rx <= glide_low) {
             rx = rx >= glide_high ? glide_high : glide_low;
@@ -474,7 +477,7 @@ static void path_tick(void)
                 pthread_mutex_unlock(&gpu_lock);
                 track_say();
             }
-            fprintf(stderr, "xnu-vt: the pointer is the devices' again\n");
+            fprintf(stderr, "xnu-vt: the pointer is the devices' again; %.1f ms at most between two of its positions\n", glide_late / 1e3);
         }
         pthread_mutex_lock(&pace_lock);
         last_report = now;
@@ -505,6 +508,7 @@ static void glide(void)
     glide_last = now_us();
     glide_end = glide_last + GLIDE_US;
     glide_turn = glide_last;
+    glide_late = 0;
     if (gpu) {
         if (!track && !(track = malloc(TRACK_FRAMES * sizeof *track)))
             die("out of memory");
@@ -1309,6 +1313,11 @@ int main(int argc, char **argv)
     struct vt_stat state;
     if (ioctl(tty, VT_GETSTATE, &state))
         die("VT_GETSTATE: %s", strerror(errno));
+    /* A device plugged in is a new file there. Not looked for by opening every device again and again: an open and close of one
+     * that is not taken (a MacBook has several) can last, and the pointer stands still meanwhile. */
+    int plugged = inotify_init1(IN_CLOEXEC);
+    if (plugged < 0 || inotify_add_watch(plugged, "/dev/input", IN_CREATE) < 0)
+        die("inotify, /dev/input: %s", strerror(errno));
     open_devices();   /* while the desktop still has them open (grab_devices) */
     if (state.v_active == vt_num)
         acquire();
@@ -1320,11 +1329,11 @@ int main(int argc, char **argv)
     timerfd_settime(tfd, 0, &tick, NULL);
     fprintf(stderr, "xnu-vt: VT %d, %s, %s\n", vt_num, card, fbpath);
     for (;;) {
-        struct pollfd p[3 + MAX_DEV] = {{sfd, POLLIN, 0}, {tfd, POLLIN, 0}, {path_fd, POLLIN, 0}};
+        struct pollfd p[4 + MAX_DEV] = {{sfd, POLLIN, 0}, {tfd, POLLIN, 0}, {path_fd, POLLIN, 0}, {plugged, POLLIN, 0}};
         int n = active ? ndev : 0;   /* the devices stay open between the VT's turns, unread */
         for (int i = 0; i < n; i++)
-            p[3 + i] = (struct pollfd){devs[i].fd, POLLIN, 0};
-        if (poll(p, 3 + n, -1) < 0) {
+            p[4 + i] = (struct pollfd){devs[i].fd, POLLIN, 0};
+        if (poll(p, 4 + n, -1) < 0) {
             if (errno == EINTR)
                 continue;
             die("poll: %s", strerror(errno));
@@ -1353,7 +1362,7 @@ int main(int argc, char **argv)
         }
         int gone = 0;
         for (int i = 0; i < n && active; i++)
-            if (p[3 + i].revents && !read_device(&devs[i])) {
+            if (p[4 + i].revents && !read_device(&devs[i])) {
                 close(devs[i].fd);
                 devs[i].fd = -1;
                 gone = 1;
@@ -1367,6 +1376,13 @@ int main(int argc, char **argv)
             nout = 0;
             release_keys();
         }
+        if (p[3].revents) {   /* plugged in; while the VT is not the active one, acquire opens it */
+            char events[4096];
+            if (read(plugged, events, sizeof events) < 0)
+                die("inotify: %s", strerror(errno));
+            if (active)
+                open_devices();
+        }
         if (p[2].revents) {   /* after the devices: with their last report */
             uint64_t ticks;
             if (read(path_fd, &ticks, sizeof ticks) == sizeof ticks && active) {   /* (not read: stopped meanwhile) */
@@ -1378,11 +1394,6 @@ int main(int argc, char **argv)
             uint64_t ticks;
             if (read(tfd, &ticks, sizeof ticks) != sizeof ticks)
                 die("timerfd: %s", strerror(errno));
-            static unsigned since_scan;
-            if (active && (since_scan += ticks) >= (unsigned)fps) {
-                since_scan = 0;
-                open_devices();
-            }
             if (gpu)
                 clocks(active && now_us() - __atomic_load_n(&last_change, __ATOMIC_RELAXED) < CLOCKS_US);
             if (active && gpu) {
