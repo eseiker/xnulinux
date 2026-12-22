@@ -22,6 +22,12 @@ static int mode = 2;
 module_param(mode, int, 0444);
 static int ram_mb = 256;
 module_param(ram_mb, int, 0444);
+/*
+ * mode 3 on fki's reservation: where Linux has pages in it that it cannot move, XNU starts with less than ram_mb, down to
+ * this many MiB. 0: with ram_mb or not at all.
+ */
+static int ram_min_mb;
+module_param(ram_min_mb, int, 0444);
 static int kmax;	/* end the run after this many XNU kprintf lines (0: no limit) */
 module_param(kmax, int, 0444);
 static int kcount;
@@ -2634,11 +2640,13 @@ static int run_m2b(void)
 		return -22;
 	}
 	u64_t image_off = img.vmlow - XNU_WINDOW_BASE;
-	u64_t want = image_off + image_size + 0x60000 + BOOT_EXTRA + ((u64_t)ram_mb << 20);
-	int err = fki_contig_alloc(want, &img.region);
+	u64_t overhead = image_off + image_size + 0x60000 + BOOT_EXTRA;
+	u64_t want = overhead + ((u64_t)ram_mb << 20);
+	int err = fki_contig_alloc_min(ram_min_mb ? overhead + ((u64_t)ram_min_mb << 20) : want, want, &img.region);
 	if (err) { logkv("xnu: contiguous allocation failed, err", (u64_t)err); return err; }
 	logkv("xnu: contiguous DRAM at phys", img.region.pa);
 	logkv("xnu: contiguous DRAM size", img.region.size);
+	if (img.region.size < want) logkv("xnu: less than ram_mb asks for, Linux has pages in the way: by (bytes)", want - img.region.size);
 	if (img.region.pa & (L2_SIZE - 1)) { logkv("xnu: region not on a block's boundary, of (bytes)", L2_SIZE); return -22; }
 
 	err = fki_contig_alloc(1UL << pg_shift, &l2page);
@@ -2796,6 +2804,7 @@ static int __init xnu_init(void)
 		logkv("xnu: ram_mb must be 1 or more, and less than (MiB)", XNU_MEM_MAX >> 20);
 		return -22;
 	}
+	if (ram_min_mb < 0 || ram_min_mb > ram_mb) { logs("xnu: ram_min_mb must be 0, or no more than ram_mb"); return -22; }
 	/* (one that is not: root_uuid was left out without a word, the two others went to XNU, which does not take them) */
 	if (!uuid_ok(root_uuid) || !uuid_ok(boot_uuid) || !uuid_ok(preboot_uuid)) {
 		logs("xnu: root_uuid, boot_uuid and preboot_uuid are UUIDs: 8-4-4-4-12 hexadecimal digits");

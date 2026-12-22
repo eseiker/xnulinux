@@ -260,6 +260,7 @@ unsigned int fki_chan_state(unsigned int n, unsigned long *in, unsigned long *ou
 unsigned int fki_events(void) { unsigned int e = host_events; host_events = 0; return e; }
 static unsigned int host_page_shift = 12;	/* the host's translation granule: 4 KiB pages */
 static int contig_ok, contig_frees;
+static u64_t asked_min;
 static unsigned long long *win_l1_ret;
 static int win_l1_err = -95;
 static int win_set_calls;
@@ -277,6 +278,13 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 	r->size = size == tbl ? tbl : (size + block - 1) & ~(block - 1);
 	r->handle = p;
 	return 0;
+}
+int fki_contig_alloc_min(unsigned long min, unsigned long size, struct fki_region *r)
+{
+	int err = fki_contig_alloc(size, r);
+
+	asked_min = min;
+	return err;
 }
 void fki_contig_free(struct fki_region *r) { contig_frees++; free(r->handle); }
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
@@ -1678,6 +1686,24 @@ static int mode3(int el0, int mb, int err, u64_t ask)
 }
 #define M3_HEAD ((KV & 0x1fffff) + 4 * PG + 0x60000)	/* the collection in its window, the boot data's room */
 static int c_mode3_ask(void) { return mode3(0, 4096, -12, M3_HEAD + (4096ULL << 20)); }
+static int c_mode3_ask_min(void)
+{
+	ram_min_mb = 1024;
+	if (mode3(0, 4096, -12, M3_HEAD + (4096ULL << 20))) return 1;
+	if (asked_min != M3_HEAD + (1024ULL << 20)) { printf("test: at least %#llx bytes, not %#llx\n", X(asked_min), X(M3_HEAD + (1024ULL << 20))); return 1; }
+	return 0;
+}
+static int c_mode3_ask_whole(void)	/* without ram_min_mb: no less than ram_mb */
+{
+	return mode3(0, 4096, -12, M3_HEAD + (4096ULL << 20)) || asked_min != asked;
+}
+static int c_ram_min_bad(void)
+{
+	small(); ram_min_mb = 9;
+	if (insmod(-22, 0)) return 1;
+	if (!strstr(last_log, "ram_min_mb")) { printf("test: the last log line does not name ram_min_mb: \"%s\"\n", last_log); return 1; }
+	return 0;
+}
 static int c_mode3_ask_el0(void) { return mode3(1, 4096, -12, M3_HEAD + (4096ULL << 20)); }
 static int c_mode3_56g(void) { return mode3(0, 56 << 10, -22, 0) || said_ram(); }
 static int c_mode3_56g_el0(void) { return mode3(1, 56 << 10, -22, 0) || said_ram(); }
@@ -2068,6 +2094,9 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "mode 3's boot data: the image in its window, memory at its own physical address", c_mode3_data },
 	{ "mode 3 asks the host for the image, the boot data's room and ram_mb", c_mode3_ask },
 	{ "mode 3 on an EL0 host asks for the same", c_mode3_ask_el0 },
+	{ "mode 3 with ram_min_mb: ram_mb asked for, and that much taken", c_mode3_ask_min },
+	{ "mode 3 without it: ram_mb or nothing", c_mode3_ask_whole },
+	{ "ram_min_mb above ram_mb is refused, and said", c_ram_min_bad },
 	{ "mode 3, ram_mb of 55 GiB: asked of the host", c_mode3_55g },
 	{ "mode 3, ram_mb of 56 GiB: refused before the host is asked, and said", c_mode3_56g },
 	{ "mode 3 on an EL0 host, ram_mb of 56 GiB: the same", c_mode3_56g_el0 },
