@@ -14,7 +14,7 @@ use metal2vulkan::metal::{
     TextureSwizzle, TextureSwizzleChannels, TextureType, TextureUsage,
 };
 use metal2vulkan_runtime::{
-    BlitOption, BufferLayout, CommandBufferStatus, DepthStencilDescriptor, DepthStencilState, HostBytes, MemoryClass,
+    BlitOption, BufferLayout, DepthStencilDescriptor, DepthStencilState, HostBytes, MemoryClass,
     Region, SamplerDescriptor, StencilDescriptor, StorageMode, Texture, TextureDescriptor, TextureLevelQuery,
     TexturePlace, YCbCrMatrix, YCbCrRange,
 };
@@ -60,6 +60,11 @@ fn build_texture_descriptor(d: &Xm2vTextureDesc) -> Result<TextureDescriptor, St
     td.array_length = u32_of(d.array_length.max(1), "array length")?;
     td.usage = raw_enum::<TextureUsage>(d.usage, "TextureUsage")?;
     td.storage_mode = storage_mode(d.resource_options)?;
+    // `getBytes` reads the samples of a texture of any usage (`get_samples`), which the runtime's kernel reads as a
+    // shader does.
+    if td.sample_count > 1 && !td.usage.is_empty() && !matches!(td.storage_mode, StorageMode::Memoryless) {
+        td.usage = td.usage | TextureUsage::SHADER_READ;
+    }
     td.swizzle = swizzle_channels(d.swizzle)?;
     Ok(td)
 }
@@ -239,7 +244,8 @@ pub extern "C" fn xm2v_texture_replace_region(
 /// `getBytes` of a multisampled texture: each pixel's samples one after another, a row every `bytes_per_row` (with 0,
 /// each row over the one before), a combined depth/stencil format its depth alone, whatever the storage mode
 /// (measured on an M4 Max, macOS 27.2). The runtime moves samples out of an image by a blit alone, and only of the
-/// formats its own kernel copies (it refuses the others, saying which).
+/// formats its own kernel copies: a stencil, a 16-bit or 32-bit float depth, `RGBA8Unorm` and `BGRA8Unorm` (it refuses
+/// the others, saying which).
 fn get_samples(
     t: &XTexture,
     out: *mut u8,
@@ -265,10 +271,6 @@ fn get_samples(
     // Declared before the buffer, so it is given back after the buffer goes.
     let placement = core.place(MemoryClass::Shared, len, PLACE_ALIGN)?;
     let buf = core.dev.new_buffer(placement.block_id(), placement.offset, len, None).map_err(rt("get_bytes: new_buffer"))?;
-    // A queue makes no Vulkan object: one for this copy alone.
-    let queue = core.dev.new_command_queue(1).map_err(rt("get_bytes: new_command_queue"))?;
-    let cb = queue.command_buffer().map_err(rt("get_bytes: command_buffer"))?;
-    let mut enc = cb.blit_command_encoder().map_err(rt("get_bytes: blit_command_encoder"))?;
     let from = TexturePlace {
         slice: u32_of(slice, "slice")?,
         level: u32_of(level, "level")?,
@@ -276,14 +278,11 @@ fn get_samples(
     };
     let size = [u32_of(w, "region width")?, u32_of(h, "region height")?, 1];
     let layout = BufferLayout { offset: 0, bytes_per_row: row, bytes_per_image: len };
-    enc.copy_from_texture_to_buffer_with_options(t.tex(), from, size, &buf, layout, option)
-        .map_err(rt("get_bytes: copy_from_texture_to_buffer"))?;
-    enc.end_encoding();
-    crate::commands::commit(core, &cb).map_err(|e| format!("get_bytes: {e}"))?;
-    cb.wait_until_completed().map_err(rt("get_bytes: wait_until_completed"))?;
-    if cb.status() != CommandBufferStatus::Completed {
-        return Err(format!("get_bytes: the copy of the samples ended {:?}", cb.status()));
-    }
+    crate::commands::blit_now(core, |enc| {
+        enc.copy_from_texture_to_buffer_with_options(t.tex(), from, size, &buf, layout, option)
+            .map_err(rt("copy_from_texture_to_buffer"))
+    })
+    .map_err(|e| format!("get_bytes: {e}"))?;
     let src = buf.contents().ok_or("get_bytes: the samples' buffer has no contents")?.as_ptr().cast_const();
     for r in 0..h {
         // SAFETY: the buffer holds `h` rows of `row` bytes; the caller's bytes hold each row at `bytes_per_row`.
@@ -380,8 +379,8 @@ pub extern "C" fn xm2v_pixel_format_is_ycbcr(pixel_format: u64) -> bool {
 const FULL_RANGE: [&[u8; 4]; 9] = [b"420f", b"422f", b"444f", b"xf20", b"xf22", b"xf44", b"pf20", b"pf22", b"pf44"];
 
 /// `newTextureWithDescriptor:iosurface:plane:` of plane 0 of a two-plane surface whose bytes `buf` holds: a texture held
-/// as its planes (`Buffer::new_ycbcr_texture`), which the runtime builds for `YCBCR10_420_2P`, `RGB8_420_2P`,
-/// `RGB8_444_2P`, `YCBCR8_444_2P` and `RGB10A8_2P_XR10`, each plane in place where the device's linear image lies there
+/// as its planes (`Buffer::new_ycbcr_texture`), which the runtime builds for `YCBCR8_420_2P`, `YCBCR10_420_2P`,
+/// `RGB8_420_2P`, `RGB8_444_2P`, `YCBCR8_444_2P` and `RGB10A8_2P_XR10`, each plane in place where the device's linear image lies there
 /// and copied elsewhere. The surface's size is not read: the planes' sizes are the descriptor's.
 #[no_mangle]
 pub extern "C" fn xm2v_buffer_new_texture_with_iosurface_ycbcr(

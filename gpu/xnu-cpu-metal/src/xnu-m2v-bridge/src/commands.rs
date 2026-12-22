@@ -5,7 +5,7 @@
 use crate::core::{lock, rt, DevCore, XCommandBuffer, XDevice, XQueue};
 use crate::events::same_device;
 use crate::{boxed, copy_str, get, guard, release};
-use metal2vulkan_runtime::{CommandBuffer, CommandBufferError, CommandBufferStatus, Event, SharedEvent};
+use metal2vulkan_runtime::{BlitCommandEncoder, CommandBuffer, CommandBufferError, CommandBufferStatus, Event, SharedEvent};
 use std::ffi::c_char;
 use std::sync::{Arc, Mutex};
 
@@ -28,6 +28,26 @@ pub(crate) fn commit(dev: &Arc<DevCore>, cb: &CommandBuffer) -> Result<u64, Stri
         return Err(rt("commit")(e));
     }
     Ok(n)
+}
+
+/// What `encode` encodes, done when this returns: a call of the host's that Metal answers at once and the runtime has
+/// only as a blit. A queue makes no Vulkan object, so each call has its own.
+pub(crate) fn blit_now(
+    dev: &Arc<DevCore>,
+    encode: impl FnOnce(&mut BlitCommandEncoder) -> Result<(), String>,
+) -> Result<(), String> {
+    let queue = dev.dev.new_command_queue(1).map_err(rt("new_command_queue"))?;
+    let cb = queue.command_buffer().map_err(rt("command_buffer"))?;
+    let mut enc = cb.blit_command_encoder().map_err(rt("blit_command_encoder"))?;
+    let encoded = encode(&mut enc);
+    enc.end_encoding();
+    encoded?;
+    commit(dev, &cb)?;
+    cb.wait_until_completed().map_err(rt("wait_until_completed"))?;
+    match cb.status() {
+        CommandBufferStatus::Completed => Ok(()),
+        status => Err(format!("the blit ended {status:?}")),
+    }
 }
 
 #[no_mangle]

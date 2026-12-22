@@ -2,7 +2,7 @@
 //! Buffers: made with a length or bytes in memory the bridge places ([`DevCore::place`]), or over the caller's pages
 //! (no-copy buffers, imported by their address), and what `MTLBuffer` answers of them.
 
-use crate::core::{lock, rt, BufferInner, DevCore, XBuffer, XDevice};
+use crate::core::{lock, rt, BufferInner, DevCore, XBuffer, XDevice, PLACE_ALIGN};
 use crate::{boxed, get, guard, release, stderr_line};
 use metal2vulkan_runtime::{Block, BlockId, Buffer, MemoryClass, MAX_BUFFER_LENGTH};
 use std::ffi::c_void;
@@ -21,6 +21,9 @@ enum Storage {
     Managed,
     Private,
 }
+
+/// `MTLResourceStorageModeShared`.
+const SHARED: u64 = 0;
 
 fn storage(options: u64) -> Result<Storage, String> {
     match (options >> 4) & 0xf {
@@ -79,13 +82,17 @@ fn new_buffer(core: &Arc<DevCore>, length: u64, options: u64, bytes: *const c_vo
             (buf, p)
         }
         Storage::Private => {
-            if bytes.is_some() {
-                return Err("bytes for a Private buffer: the runtime maps no Private memory and has no upload of host \
-                            bytes into it outside a command buffer"
-                    .into());
-            }
             let p = core.place(MemoryClass::Private, length, align)?;
-            let buf = core.dev.new_buffer(p.block_id(), p.offset, length, Some(0)).map_err(rt("new_buffer(Private)"))?;
+            let zero_from = bytes.is_none().then_some(0);
+            let buf = core.dev.new_buffer(p.block_id(), p.offset, length, zero_from).map_err(rt("new_buffer(Private)"))?;
+            if let Some(src) = bytes {
+                // The host maps no Private memory: through a Shared buffer, copied before the caller has this one.
+                let staging = new_buffer(core, length, SHARED, src.as_ptr().cast(), PLACE_ALIGN)?;
+                crate::commands::blit_now(core, |enc| {
+                    enc.copy_from_buffer_to_buffer(&staging.0.buf, 0, &buf, 0, length).map_err(rt("copy_from_buffer_to_buffer"))
+                })
+                .map_err(|e| format!("new_buffer(Private) with bytes: {e}"))?;
+            }
             (buf, p)
         }
         Storage::Managed => {
