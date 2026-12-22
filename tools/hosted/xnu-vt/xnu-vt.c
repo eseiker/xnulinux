@@ -288,8 +288,10 @@ static uint64_t glide_end, glide_last, glide_turn;   /* glide_turn: when it last
 #define TRACK_SIDE 300
 #define TRACK_MOST 60      /* pixels a frame looked for */
 #define TRACK_FRAMES 1400
+#define TRACK_PLAIN 1000   /* track_shift: the rows are too plain to tell */
+#define TURN_MS 150        /* the window follows a turn some frames later: these are left out of the count */
 static struct track {
-    int fresh, slow, turning, x;   /* another surface than the one before; the second half; a turn is not long past; the first pixel's column */
+    int fresh, slow, turned, x;   /* another surface than the one before; the second half; ms since a turn; the first pixel's column */
     uint8_t green[TRACK_ROWS][2 * TRACK_SIDE];
 } *track;
 static int tracked, tracking;      /* tracking: the presenting thread fills track (set and cleared under gpu_lock) */
@@ -377,8 +379,7 @@ static void path_report(uint64_t t)
     clicked = moved = 0;
 }
 
-/* How far the picture around the pointer went from one frame to the next: the shift with the least difference. -1: the rows
- * are too plain to tell. */
+/* How far the picture around the pointer went from one frame to the next: the shift with the least difference. */
 static int track_shift(const struct track *a, const struct track *b)
 {
     long least = -1, most = 0;
@@ -399,30 +400,39 @@ static int track_shift(const struct track *a, const struct track *b)
         }
         most = sum > most ? sum : most;
     }
-    return most < 100 * TRACK_ROWS / 4 || least * 2 > most ? -1 : abs(shift);
+    return most < 100 * TRACK_ROWS / 4 || least * 2 > most ? TRACK_PLAIN : shift;
+}
+
+static int track_line(char *line, int size, const struct track *t, int d)
+{
+    return d == TRACK_PLAIN ? snprintf(line, size, " ?") : snprintf(line, size, t->fresh ? " %d" : d ? " %d*" : " -", d);
 }
 
 static void track_say(void)
 {
     for (int slow = 0; slow < 2; slow++) {
-        int shown = 0, fresh = 0, still = 0, jumps = 0, plain = 0, last = -1, moves = 0;
+        int shown = 0, fresh = 0, still = 0, jumps = 0, plain = 0, moves = 0, turns = 0;
         double sum = 0, squares = 0;
-        char line[1200] = "";
-        for (int i = 0, n = 0; i < tracked; i++) {
+        char line[1200] = "", turn[600] = "";
+        for (int i = 1, n = 0, m = 0; i < tracked; i++) {
             const struct track *t = &track[i];
-            int before = last;
-            last = i;
-            if (t->slow != slow || t->turning || before < 0)
+            if (t->slow != slow)
                 continue;
-            int d = track_shift(&track[before], t);
+            int d = track_shift(&track[i - 1], t);
+            turns += t->turned < track[i - 1].turned;
+            if (turns == 3 && t->turned < 600 && m < (int)sizeof turn - 16)
+                m += track_line(turn + m, sizeof turn - m, t, d);
+            if (t->turned < TURN_MS)
+                continue;
             shown++;
             fresh += t->fresh;
             if (n < (int)sizeof line - 16 && shown > 60 && shown <= 300)
-                n += snprintf(line + n, sizeof line - n, d < 0 ? " ?" : t->fresh ? " %d" : d ? " %d*" : " -", d);
-            if (d < 0) {
+                n += track_line(line + n, sizeof line - n, t, abs(d));
+            if (d == TRACK_PLAIN) {
                 plain++;
                 continue;
             }
+            d = abs(d);
             moves++;
             sum += d;
             squares += d * d;
@@ -436,6 +446,7 @@ static void track_say(void)
                 sqrt(moves ? squares / moves - mean * mean : 0), still, jumps, plain);
         /* (*: the surface named was the last one's: XnuDisplay gave up the frame between, and macOS drew in the one shown) */
         fprintf(stderr, "xnu-vt: pixels in each frame shown (-: no new frame, *: in the same surface):%s\n", line);
+        fprintf(stderr, "xnu-vt: and in the %d ms after a turn, to the right and (-) to the left:%s\n", 600, turn);
     }
 }
 
@@ -508,6 +519,63 @@ static void glide(void)
 
 static void acquire(void);
 static void release(void);
+
+/* While macOS's screen moves, the host's CPUs run at their highest clock. At the clocks schedutil chose, WindowServer's one
+ * busy thread did not make a frame in every vertical sync. Each of the hosted CPUs is a thread of Linux's bound to a CPU,
+ * and macOS moves its own threads from one to another: Linux sees a load on each, not the one thread that is late. */
+#ifndef CPUFREQ
+#define CPUFREQ "/sys/devices/system/cpu/cpufreq"
+#endif
+#define CLOCKS_US 1000000   /* a screen still for so long gives them back */
+static uint64_t last_change;   /* when the presenting thread last had a new frame */
+
+static void clock_write(const char *policy, const char *file, const char *value)
+{
+    char path[320];
+    snprintf(path, sizeof path, CPUFREQ "/%s/%s", policy, file);
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0 || write(fd, value, strlen(value)) < 0)
+        die("%s: %s", path, strerror(errno));
+    close(fd);
+}
+
+static void clock_read(const char *policy, const char *file, char *value, int size)
+{
+    char path[320];
+    snprintf(path, sizeof path, CPUFREQ "/%s/%s", policy, file);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd < 0 ? -1 : read(fd, value, size - 1);
+    if (n < 0)
+        die("%s: %s", path, strerror(errno));
+    value[n] = 0;
+    close(fd);
+}
+
+static void clocks(int up)
+{
+    static int raised;
+    char value[32];
+    if (up == raised)
+        return;
+    raised = up;
+    DIR *d = opendir(CPUFREQ);
+    if (!d) {
+        if (errno != ENOENT)   /* a host whose clocks are not Linux's to set */
+            die(CPUFREQ ": %s", strerror(errno));
+        return;
+    }
+    for (struct dirent *e; (e = readdir(d));)
+        if (!strncmp(e->d_name, "policy", 6)) {
+            clock_read(e->d_name, up ? "scaling_max_freq" : "cpuinfo_min_freq", value, sizeof value);
+            clock_write(e->d_name, "scaling_min_freq", value);
+        }
+    closedir(d);
+}
+
+static void clocks_down(void)
+{
+    clocks(0);
+}
 
 /* Output pixels a millimetre of a finger's travel, slow, and how much faster it goes when the finger is quick (a
  * millimetre or more an event); scrolling's pixels a millimetre, as XnuInput's scroll service takes them (wheel units of
@@ -854,7 +922,7 @@ static void track_shown(const struct vkp_view *v, int fresh, uint64_t now)
     int x = (int)px - TRACK_SIDE, right = v->width - 2 * TRACK_SIDE;
     t->fresh = fresh;
     t->slow = now > glide_end - GLIDE_US / 2;
-    t->turning = now - glide_turn < 150000;
+    t->turned = (int)((now - glide_turn) / 1000);
     t->x = x < 0 ? 0 : x > right ? right : x;
     for (int r = 0; r < TRACK_ROWS; r++) {
         int y = (int)py + 8 + r * 37, bottom = (int)v->height - 1;
@@ -931,8 +999,10 @@ static void *present_main(void *arg)
             recopies++;
         }
         int fresh = is_new(n, last_named);
-        if (fresh)
+        if (fresh) {
             last_new = t1;
+            __atomic_store_n(&last_change, t1, __ATOMIC_RELAXED);
+        }
         last_named = n;
         uint64_t t2 = now_us();
         vkp_frame_end(&v);
@@ -1235,6 +1305,7 @@ int main(int argc, char **argv)
         ioctl(tty, VT_SETMODE, &process))
         die("%s: taking the VT: %s", ttypath, strerror(errno));
     atexit(leave_tty);
+    atexit(clocks_down);
     struct vt_stat state;
     if (ioctl(tty, VT_GETSTATE, &state))
         die("VT_GETSTATE: %s", strerror(errno));
@@ -1312,6 +1383,8 @@ int main(int argc, char **argv)
                 since_scan = 0;
                 open_devices();
             }
+            if (gpu)
+                clocks(active && now_us() - __atomic_load_n(&last_change, __ATOMIC_RELAXED) < CLOCKS_US);
             if (active && gpu) {
                 int w = ctl->width, h = ctl->height;
                 if (w > 0 && h > 0 && (size_t)w * h * 4 <= room && (w != width || h != height)) {

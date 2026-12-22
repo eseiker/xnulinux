@@ -68,6 +68,11 @@ After Ctrl-Alt-G with `--output gpu`, `xnu-vt` says how many pixels the window w
 themselves: a window with text or pictures in it can be followed, a plain one cannot.
 With `--stats SECONDS`, `xnu-vt` says how often the devices reported and how many of macOS's frames had no new position.
 
+While macOS's screen moves, `xnu-vt --output gpu` keeps the host's CPUs at their highest clock (`scaling_min_freq`), and
+gives them back a second after it stopped: at the clocks Linux's governor chose, a large window dragged on a 120 Hz
+MacBook missed one vertical sync in four. macOS moves WindowServer's one busy thread between the hosted CPUs, and the
+governor sees a load on each of them, not that thread.
+
 With NVIDIA's driver both outputs need `nvidia-drm` loaded with `modeset=1`. The hosted pointer's image is a layer of
 its own that is in neither the dump nor the surfaces: `xnu-vt` draws an arrow where it sent the pointer.
 A wheel scrolls by pixels through XnuInput's scroll service (40 pixels a notch, in the direction macOS's natural scrolling
