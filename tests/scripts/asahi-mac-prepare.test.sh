@@ -14,7 +14,7 @@ stub sw_vers <<< 'echo 27.3'
 stub sysctl <<< 'echo Apple M2 Pro'
 stub xcode-select <<< 'echo /CLT'
 stub df <<'EOF'
-printf 'Filesystem 1024-blocks Used Available\n/dev/%s 0 0 %s\n' "$(case ${!#} in *drive*) echo diskD ;; *) echo diskW ;; esac)" "$(cat "$T/free")"
+printf 'Filesystem 1024-blocks Used Available\n/dev/%s 0 0 %s\n' "$(case ${!#} in (*drive*) echo diskD ;; (*) echo diskW ;; esac)" "$(cat "$T/free")"
 EOF
 stub diskutil <<< 'echo "$3"'
 stub plutil <<'EOF'
@@ -65,6 +65,7 @@ says() { grep -q -- "$1" "$T/out"; }
 
 ANSWER=y
 prepare --check --out "$O"; s=$?
+[ $s = 0 ] || cat "$T/out"
 check '--check: a Mac with all it takes' [ $s = 0 ]
 check '... and nothing made, asked or downloaded' eval '[ ! -e "$W" ] && [ ! -e "$O" ] && not called "^(sudo|curl|tart) "'
 echo $((50 << 20)) > "$T/free"; prepare --out "$O"; s=$?
