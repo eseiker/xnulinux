@@ -611,7 +611,8 @@ static int run_browser_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
         };
         const uint8_t v709[2][3] = { { 63, 102, 240 }, { 90, 178, 151 } }, f601[2][3] = { { 29, 255, 107 }, { 97, 181, 150 } };
         const uint8_t v709Read[2][3] = { { 255, 0, 0 }, { 128, 63, 192 } }, f601Read[2][3] = { { 0, 0, 254 }, { 128, 63, 191 } };
-        for (MTLTextureUsage usage : { MTLTextureUsage(MTLTextureUsageShaderRead), MTLTextureUsage(MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget) }) {
+        const MTLTextureUsage usages[] = { MTLTextureUsageShaderRead, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget };
+        for (MTLTextureUsage usage : usages) {
             video('420v', CFSTR("ITU_R_709_2"), usage, v709, v709Read);
             video('420f', CFSTR("ITU_R_601_4"), usage, f601, f601Read);
         }
