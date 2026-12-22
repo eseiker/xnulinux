@@ -8,8 +8,10 @@
  * kms copies xnu.ko's fb_dump into a dumb buffer; gpu shows each frame from the hosted system's own memory (xnu-vt-vk.c).
  * --mode asks xnu.ko for a display mode when the VT is entered. The hosted pointer image is not in the frame: an arrow is
  * drawn where the pointer was sent. --stats (gpu) says every SECONDS on the VT how many frames were shown and how many
- * macOS swapped, the longest time between two shown, and where a frame's time went. While the VT is the active one an
- * Apple keyboard's modifiers are where it has them printed, whatever hid_apple was told to swap for the desktop.
+ * macOS swapped, the longest time between two shown, where a frame's time went, and how the pointer's reports came.
+ * Ctrl-Alt-G moves the pointer evenly by itself for ten seconds, Ctrl-Alt-R turns its smoothing off and on (path_report).
+ * While the VT is the active one an Apple keyboard's modifiers are where it has them printed, whatever hid_apple was
+ * told to swap for the desktop.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -18,6 +20,7 @@
 #include <linux/input.h>
 #include <linux/kd.h>
 #include <linux/vt.h>
+#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -106,11 +109,34 @@ static struct rec out[256];
 static int nout;
 static unsigned long frames, records;
 
+static uint64_t now_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
+}
+
+/* --stats: the swaps macOS makes (frame_submits), and the frames XnuDisplay names, each a surface other than the last, seen
+ * every 100 us; late: named more than GAP_US after the one before */
+static struct {
+    unsigned long swaps, frames, late; uint64_t longest;
+    /* the pointer: the devices' reports of its moves and the time between two of one motion, the positions sent on, and
+     * macOS's frames made while it moved, with those that no position had been sent for since the last */
+    unsigned long reports, gaps, sent, moving, without; uint64_t apart, most_apart;
+} pace;
+static unsigned long positions;   /* sent since the start (under pace_lock, as the next one) */
+static uint64_t last_report;
+static pthread_mutex_t pace_lock = PTHREAD_MUTEX_INITIALIZER;
+#define GAP_US 12500   /* a frame and a half at 120 Hz */
+
+static int clicked;   /* the records not yet sent press or release a button */
+
 static void put(uint16_t type, uint16_t code, int32_t value)
 {
     if (nout == (int)(sizeof out / sizeof out[0]))
         die("more than %d input records without a report end", nout);
     out[nout++] = (struct rec){type, code, value};
+    clicked |= type == EV_KEY && code >= BTN_LEFT && code <= BTN_MIDDLE;
 }
 
 static void flush_input(void)
@@ -198,6 +224,9 @@ static void open_devices(void)
             if (v->res[a] < 1)
                 v->res[a] = 1;
         }
+        int clock = CLOCK_MONOTONIC;   /* the reports' times, as now_us */
+        if (ioctl(fd, EVIOCSCLOCKID, &clock))
+            die("%s: its clock: %s", path, strerror(errno));
         if (active && ioctl(fd, EVIOCGRAB, 1))
             die("%s: grab: %s", path, strerror(errno));
         ndev++;
@@ -280,10 +309,151 @@ static void follow_swaps(void)
     set_swaps(active);
 }
 
+/* The pointer's way from the devices to macOS. A device reports at a rate of its own, XnuInput looks for reports every
+ * 4 ms and more, and WindowServer moves a dragged window to the last position it has as it makes a frame: of 120 frames a
+ * second, one in five has no new position where a pad reports 95 times, and the window stands still in it however well
+ * it is drawn. So the positions sent on are the devices' path as it was PATH_BEHIND_US ago, every
+ * PATH_TICK_US: between two reports on the line between them, and a little past the last one, by at most half the time
+ * between it and the one before, where the next is late. A button's press and release go at the reported position itself. */
+#define PATH_TICK_US 2000
+#define PATH_BEHIND_US 5000
+#define PATH_REST_US 25000   /* no report for so long: the pointer rests where the last one had it */
+static double rx, ry;   /* where the devices have the pointer; px, py: where it was sent */
+static struct { uint64_t t; double x, y; } path[3];   /* the last reports, the newest last */
+static int path_fd = -1, path_on, moved, smooth = 1;
+/* Ctrl-Alt-G: the pointer goes to and fro by itself for GLIDE_US, evenly, whatever the devices report: a window held
+ * meanwhile that does not move evenly is not drawn or shown evenly. Ctrl-Alt-R: the path above, or each report as it comes. */
+#define GLIDE_US 10000000
+#define GLIDE_SPEED 1000   /* output pixels a second */
+#define GLIDE_REACH 500    /* to each side */
+static uint64_t glide_end, glide_last;
+static double glide_low, glide_high, glide_speed;
+
 static void pointer(void)
 {
-    put(EV_ABS, 0, (int)(px * 32767 / (width - 1)));
-    put(EV_ABS, 1, (int)(py * 32767 / (height - 1)));
+    static int x = -1, y = -1;
+    if (!scale)
+        return;
+    int nx = (int)(px * 32767 / (width - 1)), ny = (int)(py * 32767 / (height - 1));
+    if (nx == x && ny == y)
+        return;
+    put(EV_ABS, 0, x = nx);
+    put(EV_ABS, 1, y = ny);
+    pthread_mutex_lock(&pace_lock);
+    pace.sent++;
+    positions++;
+    pthread_mutex_unlock(&pace_lock);
+}
+
+static void path_timer(int on)
+{
+    struct itimerspec t = {{0, on ? PATH_TICK_US * 1000 : 0}, {0, on ? PATH_TICK_US * 1000 : 0}};
+    if (timerfd_settime(path_fd, 0, &t, NULL))
+        die("the pointer's timer: %s", strerror(errno));
+}
+
+/* The pointer where the devices have it, at once. */
+static void path_rest(void)
+{
+    px = rx;
+    py = ry;
+    path_on = 0;
+    path_timer(glide_end != 0);
+    pointer();
+}
+
+static void move_to(int axis, double to)
+{
+    double max = (axis ? height : width) - 1;
+    if (glide_end)
+        return;
+    *(axis ? &ry : &rx) = to < 0 ? 0 : to > max ? max : to;
+    moved = 1;
+}
+
+/* A device's report ends, made at `t`. */
+static void path_report(uint64_t t)
+{
+    if (moved) {
+        pthread_mutex_lock(&pace_lock);
+        uint64_t gap = t - last_report;
+        pace.reports++;
+        if (gap < 50000) {   /* longer: another motion */
+            pace.gaps++;
+            pace.apart += gap;
+            if (gap > pace.most_apart)
+                pace.most_apart = gap;
+        }
+        last_report = t;
+        pthread_mutex_unlock(&pace_lock);
+    }
+    if (clicked || (moved && !smooth)) {
+        path_rest();
+    } else if (moved) {
+        if (!path_on)   /* from rest: the way to the first report takes as long as one between two */
+            for (int i = 0; i < 3; i++) {
+                path[i].t = t - 10000 * (3 - i);
+                path[i].x = px;
+                path[i].y = py;
+            }
+        if (t > path[2].t) {
+            path[0] = path[1];
+            path[1] = path[2];
+        }
+        path[2].t = t;
+        path[2].x = rx;
+        path[2].y = ry;
+        if (!path_on)
+            path_timer(1);
+        path_on = 1;
+    }
+    clicked = moved = 0;
+}
+
+static void path_tick(void)
+{
+    uint64_t now = now_us();
+    if (glide_end) {
+        rx += glide_speed * (now - glide_last) / 1e6;
+        glide_last = now;
+        if (rx >= glide_high || rx <= glide_low) {
+            rx = rx >= glide_high ? glide_high : glide_low;
+            glide_speed = rx == glide_high ? -fabs(glide_speed) : fabs(glide_speed);
+        }
+        if (now >= glide_end) {
+            glide_end = 0;
+            fprintf(stderr, "xnu-vt: the pointer is the devices' again\n");
+        }
+        pthread_mutex_lock(&pace_lock);
+        last_report = now;
+        pthread_mutex_unlock(&pace_lock);
+        path_rest();
+    } else if (path_on && now - path[2].t > PATH_REST_US) {
+        path_rest();
+    } else if (path_on) {
+        uint64_t then = now - PATH_BEHIND_US;
+        int i = then < path[1].t ? 0 : 1;
+        double span = path[i + 1].t - path[i].t, most = 1 + (span / 2 < 8000 ? span / 2 : 8000) / span;
+        double f = ((double)then - (double)path[i].t) / span;
+        f = f < 0 ? 0 : f > most ? most : f;
+        double x = path[i].x + (path[i + 1].x - path[i].x) * f, y = path[i].y + (path[i + 1].y - path[i].y) * f;
+        px = x < 0 ? 0 : x > width - 1 ? width - 1 : x;
+        py = y < 0 ? 0 : y > height - 1 ? height - 1 : y;
+        pointer();
+    }
+}
+
+static void glide(void)
+{
+    double reach = (double)GLIDE_REACH / scale;
+    path_rest();
+    glide_low = rx > reach ? rx - reach : 0;
+    glide_high = rx + reach < width - 1 ? rx + reach : width - 1;
+    glide_speed = (double)GLIDE_SPEED / scale;
+    glide_last = now_us();
+    glide_end = glide_last + GLIDE_US;
+    path_timer(1);
+    fprintf(stderr, "xnu-vt: the pointer goes to and fro by itself for %d s\n", GLIDE_US / 1000000);
 }
 
 static void acquire(void);
@@ -318,6 +488,7 @@ static void touchpad_event(struct dev *v, const struct input_event *e)
         } else if (e->code == BTN_TOUCH && !e->value) {
             double now = e->input_event_sec + e->input_event_usec / 1e6;
             if (v->most == 2 && !v->pressed && now - v->touch < TAP_SECONDS && v->travel < TAP_MM && scale) {
+                path_rest();
                 put(EV_KEY, BTN_RIGHT, 1);   /* a two-finger tap: the right button, down and up */
                 flush_input();
                 put(EV_KEY, BTN_RIGHT, 0);
@@ -354,10 +525,7 @@ static void touchpad_event(struct dev *v, const struct input_event *e)
     v->travel += mm < 0 ? -mm : mm;
     if (v->fingers == 1) {
         double fast = mm < 0 ? -mm : mm, pixels = mm * PAD_GAIN * (1 + PAD_ACCEL * (fast > 1 ? 1 : fast));
-        double *p = a ? &py : &px, max = (a ? height : width) - 1;
-        *p += pixels * (double)cell / scale;
-        *p = *p < 0 ? 0 : *p > max ? max : *p;
-        pointer();
+        move_to(a, (a ? ry : rx) + pixels * (double)cell / scale);
     } else if (v->fingers == 2) {
         /* fingers moving down show what is above, as a MacBook's pad does with natural scrolling */
         v->scroll[a] += mm * PAD_SCROLL * 3;
@@ -377,6 +545,7 @@ static int read_device(struct dev *v)
         for (int i = 0; i < (int)(n / sizeof ev[0]) && active; i++) {
             const struct input_event *e = &ev[i];
             if (e->type == EV_SYN && e->code == SYN_REPORT) {
+                path_report((uint64_t)e->input_event_sec * 1000000 + (uint64_t)e->input_event_usec);
                 flush_input();
             } else if (v->touchpad) {
                 touchpad_event(v, e);
@@ -388,6 +557,15 @@ static int read_device(struct dev *v)
                         die("VT_ACTIVATE %d: %s", fn, strerror(errno));
                     continue;
                 }
+                if ((e->code == KEY_G || e->code == KEY_R) && (e->value ? ctrl && alt : !BIT(held, e->code))) {
+                    if (e->value && e->code == KEY_G && scale) {
+                        glide();
+                    } else if (e->value && e->code == KEY_R) {
+                        smooth = !smooth;
+                        fprintf(stderr, "xnu-vt: %s\n", smooth ? "the pointer's path between its reports" : "the pointer's reports as they come");
+                    }
+                    continue;
+                }
                 if (e->value)
                     held[e->code / 8] |= 1 << (e->code % 8);
                 else
@@ -395,10 +573,8 @@ static int read_device(struct dev *v)
                 put(EV_KEY, e->code, e->value);
             } else if (!scale) {
             } else if (e->type == EV_REL && (e->code == REL_X || e->code == REL_Y)) {
-                double *p = e->code == REL_X ? &px : &py, max = (e->code == REL_X ? width : height) - 1;
-                *p += e->value * (double)cell / scale;   /* the pointer's speed on the output is the same in every mode */
-                *p = *p < 0 ? 0 : *p > max ? max : *p;
-                pointer();
+                int a = e->code == REL_Y;   /* the pointer's speed on the output is the same in every mode */
+                move_to(a, (a ? ry : rx) + e->value * (double)cell / scale);
             } else if (e->type == EV_REL && (e->code == REL_WHEEL_HI_RES || e->code == REL_HWHEEL_HI_RES)) {
                 put(EV_REL, e->code, e->value);
             } else if (e->type == EV_REL && (e->code == REL_WHEEL || e->code == REL_HWHEEL)) {
@@ -409,8 +585,7 @@ static int read_device(struct dev *v)
             } else if (e->type == EV_ABS && (e->code == ABS_X || e->code == ABS_Y)) {
                 int a = e->code == ABS_Y;
                 double f = (double)(e->value - v->abs_min[a]) / (v->abs_max[a] - v->abs_min[a]);
-                *(a ? &py : &px) = f * ((a ? height : width) - 1);
-                pointer();
+                move_to(a, f * ((a ? height : width) - 1));
             }
         }
     }
@@ -454,6 +629,11 @@ static void resize(int w, int h)
         px = w / 2;
         py = h / 2;
     }
+    rx = px;
+    ry = py;
+    path_on = 0;
+    glide_end = 0;
+    path_timer(0);
     width = w;
     height = h;
     scale = mode_w / width < mode_h / height ? mode_w / width : mode_h / height;
@@ -572,23 +752,11 @@ static int frame_view(struct vkp_view *v, uint32_t seq, const char *const *rows)
     return 1;
 }
 
-static uint64_t now_us(void)
-{
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
-}
-
-/* --stats: the swaps macOS makes (frame_submits), and the frames XnuDisplay names, each a surface other than the last, seen
- * every 100 us; late: named more than GAP_US after the one before */
-static struct { unsigned long swaps, frames, late; uint64_t longest; } pace;
-static pthread_mutex_t pace_lock = PTHREAD_MUTEX_INITIALIZER;
-#define GAP_US 12500   /* a frame and a half at 120 Hz */
-
 static void *pace_main(void *arg)
 {
     uint32_t submits = ctl->frame_submits, id = ctl->frame_id;
     uint64_t named = 0;
+    unsigned long had = 0;
     (void)arg;
     for (;; usleep(100)) {
         uint32_t s = ctl->frame_submits, seq = __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE), i = ctl->frame_id;
@@ -599,6 +767,11 @@ static void *pace_main(void *arg)
         if (!(seq & 1) && i != id) {
             uint64_t gap = now - named;
             pace.frames++;
+            if (now - last_report < 50000 || last_report > now) {
+                pace.moving++;
+                pace.without += positions == had;
+            }
+            had = positions;
             if (named && gap < 500000) {   /* longer: nothing moved on the screen */
                 pace.late += gap > GAP_US;
                 if (gap > pace.longest)
@@ -719,10 +892,12 @@ static void *present_main(void *arg)
                 pthread_mutex_lock(&pace_lock);
                 fprintf(stderr, "xnu-vt: %.1f s: %lu frames shown (%.1f/s), %lu of them again, %.1f ms the longest between two; macOS: %lu frames "
                         "(%.1f/s), %lu more than %.1f ms after the last, %.1f ms the longest, %lu swaps with the pointer's; a frame's ms: %.2f for an image, %.2f held for a new one, %.2f waiting for its name, "
-                        "%.2f copying, %.2f presenting (%.2f in vkQueuePresentKHR, %.2f waiting for the arrow's pass)\n",
+                        "%.2f copying, %.2f presenting (%.2f in vkQueuePresentKHR, %.2f waiting for the arrow's pass); the pointer: %lu reports, %.1f ms apart (%.1f at most), %lu positions sent; "
+                        "%lu frames of macOS's while it moved, %lu of them with no new position\n",
                         secs, shown, count / secs, again, longest / 1e3, pace.frames, pace.frames / secs, pace.late,
                         GAP_US / 1e3, pace.longest / 1e3, pace.swaps, t_image / count / 1e3, t_hold / count / 1e3,
-                        t_wait / count / 1e3, t_copy / count / 1e3, t_present / count / 1e3, vkp_present_us / count / 1e3, vkp_fence_us / count / 1e3);
+                        t_wait / count / 1e3, t_copy / count / 1e3, t_present / count / 1e3, vkp_present_us / count / 1e3, vkp_fence_us / count / 1e3,
+                        pace.reports, pace.gaps ? pace.apart / 1e3 / pace.gaps : 0, pace.most_apart / 1e3, pace.sent, pace.moving, pace.without);
                 pthread_mutex_unlock(&pace_lock);
                 stats_reset = 1;
             }
@@ -818,6 +993,9 @@ static void acquire(void)
 
 static void release(void)
 {
+    glide_end = 0;
+    path_on = 0;
+    path_timer(0);
     release_keys();
     grab_devices(0);
     if (gpu) {
@@ -963,6 +1141,9 @@ int main(int argc, char **argv)
     input = open(inpath, O_WRONLY | O_APPEND | O_CLOEXEC);
     if (input < 0)
         die("%s: %s", inpath, strerror(errno));
+    path_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    if (path_fd < 0)
+        die("timerfd: %s", strerror(errno));
     setup_drm(card);
     if (gpu) {
         pthread_t thread;
@@ -1000,11 +1181,11 @@ int main(int argc, char **argv)
     timerfd_settime(tfd, 0, &tick, NULL);
     fprintf(stderr, "xnu-vt: VT %d, %s, %s\n", vt_num, card, fbpath);
     for (;;) {
-        struct pollfd p[2 + MAX_DEV] = {{sfd, POLLIN, 0}, {tfd, POLLIN, 0}};
+        struct pollfd p[3 + MAX_DEV] = {{sfd, POLLIN, 0}, {tfd, POLLIN, 0}, {path_fd, POLLIN, 0}};
         int n = active ? ndev : 0;   /* the devices stay open between the VT's turns, unread */
         for (int i = 0; i < n; i++)
-            p[2 + i] = (struct pollfd){devs[i].fd, POLLIN, 0};
-        if (poll(p, 2 + n, -1) < 0) {
+            p[3 + i] = (struct pollfd){devs[i].fd, POLLIN, 0};
+        if (poll(p, 3 + n, -1) < 0) {
             if (errno == EINTR)
                 continue;
             die("poll: %s", strerror(errno));
@@ -1033,7 +1214,7 @@ int main(int argc, char **argv)
         }
         int gone = 0;
         for (int i = 0; i < n && active; i++)
-            if (p[2 + i].revents && !read_device(&devs[i])) {
+            if (p[3 + i].revents && !read_device(&devs[i])) {
                 close(devs[i].fd);
                 devs[i].fd = -1;
                 gone = 1;
@@ -1046,6 +1227,13 @@ int main(int argc, char **argv)
             ndev = kept;
             nout = 0;
             release_keys();
+        }
+        if (p[2].revents) {   /* after the devices: with their last report */
+            uint64_t ticks;
+            if (read(path_fd, &ticks, sizeof ticks) == sizeof ticks && active) {   /* (not read: stopped meanwhile) */
+                path_tick();
+                flush_input();
+            }
         }
         if (p[1].revents) {
             uint64_t ticks;
