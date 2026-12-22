@@ -40,6 +40,8 @@ jobs:
           gpgcheck=0
           REPO
           dnf install -y -q dkms
+          # (no initramfs for a kernel nothing boots here: minutes each)
+          mkdir -p /etc/kernel/install.d; for i in 50-dracut 51-dracut-rescue; do ln -s /dev/null /etc/kernel/install.d/$i.install; done
           dnf --showduplicates list kernel-16k-core
       - name: Install, a kernel after it, a changed source, remove
         run: bash tools/dkms/test.sh dnf

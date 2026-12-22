@@ -28,6 +28,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: A 16K kernel, as the running one
         run: |
+          # (no initramfs for a kernel nothing boots here: minutes each)
+          mkdir -p /etc/kernel/install.d; for i in 50-dracut 51-dracut-rescue; do ln -s /dev/null /etc/kernel/install.d/$i.install; done
           if [ -e /etc/centos-release ]; then
             dnf install -y -q epel-release dnf-plugins-core
             dnf config-manager --set-enabled crb
