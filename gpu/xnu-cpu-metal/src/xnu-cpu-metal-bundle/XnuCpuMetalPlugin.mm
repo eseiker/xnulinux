@@ -69,8 +69,8 @@ struct XcmPace {
         double mean() const { return count ? sum / 1e6 / count : 0; }
         double max() const { return most / 1e6; }
     };
-    Span apart, done, gpu, held, over, backing, texture, asked;   // see xcmPaceFrame
-    uint64_t newSurface = 0, newSize = 0, newAddress = 0, buffers = 0;
+    Span apart, done, gpu, held, whole, over, backing, texture, asked;   // see xcmPaceFrame
+    uint64_t newSurface = 0, newSize = 0, newAddress = 0, buffers = 0, notDisplays = 0;
     char last[96] = {};
 };
 static XcmPace gPace;
@@ -84,22 +84,26 @@ static void xcmPaceAdd(XcmPace::Span XcmPace::*span, uint64_t since) {
     (gPace.*span).add(took);
 }
 static uint64_t xcmPaceStart() { return xcmPaceOn() ? xcmNow() : 0; }
-// At the commit of a frame of the display's: the time since the last one, and the line when it is due.
-static void xcmPaceFrame() {
+// At the commit of a command buffer that draws surfaces: the time since the last one of the display's, where it is one too,
+// and the line when it is due.
+static void xcmPaceFrame(bool displays) {
     static uint64_t last, since;
     uint64_t now = xcmNow();
     std::lock_guard<std::mutex> lk(gPaceLock);
-    if (last && now - last < 500000000ull) gPace.apart.add(now - last);   // longer: nothing moved
-    last = now;
+    if (!displays) gPace.notDisplays++;
+    if (displays && last && now - last < 500000000ull) gPace.apart.add(now - last);   // longer: nothing moved
+    if (displays) last = now;
     if (!since) since = now;
     if (now - since < 5000000000ull) return;
     const XcmPace &p = gPace;
     fprintf(stderr, "XCM pace %.1f s: %llu frames, %.2f ms apart (%.2f at most); a frame done %.2f ms after its commit (%.2f), on the GPU "
-            "%.2f (%.2f); held %llu times for the one before, %.2f (%.2f); %llu command buffers; surfaces imported: %llu new, %llu of another "
+            "%.2f (%.2f); held %llu times for the one before, %.2f (%.2f); %llu command buffers, %llu that draw other surfaces, waited for whole %llu times, "
+            "%.2f (%.2f); surfaces imported: %llu new, %llu of another "
             "size, %.2f ms each (%.2f), the last %s; %llu kept at another address; textures over surfaces %llu, %.2f ms; other textures %llu, "
             "%.2f ms; writers asked for %llu times, %.3f ms\n",
             (now - since) / 1e9, p.apart.count, p.apart.mean(), p.apart.max(), p.done.mean(), p.done.max(), p.gpu.mean(), p.gpu.max(),
-            p.held.count, p.held.mean(), p.held.max(), p.buffers, p.newSurface, p.newSize, p.backing.mean(), p.backing.max(),
+            p.held.count, p.held.mean(), p.held.max(), p.buffers, p.notDisplays,
+            p.whole.count, p.whole.mean(), p.whole.max(), p.newSurface, p.newSize, p.backing.mean(), p.backing.max(),
             p.last[0] ? p.last : "none", p.newAddress, p.over.count, p.over.mean(), p.texture.count, p.texture.mean(), p.asked.count, p.asked.mean());
     gPace = XcmPace();
     since = now;
@@ -2683,9 +2687,9 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         std::lock_guard<std::mutex> lk(gPaceLock);
         gPace.buffers++;
     }
-    if (_displayOnly && xcmPaceOn()) {
-        _paceCommitted = xcmNow();
-        xcmPaceFrame();
+    if (nDirty && xcmPaceOn()) {
+        if (_displayOnly) _paceCommitted = xcmNow();
+        xcmPaceFrame(_displayOnly);
     }
     if (_displayOnly) {
         std::lock_guard<std::mutex> lk(gDisplayFrameLock);
@@ -2695,8 +2699,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     if (needsWait) {
         static dispatch_queue_t waitQ;
         static dispatch_once_t once;
-        dispatch_once(&once, ^{ waitQ = dispatch_queue_create("xcm.cb.wait",
-            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INTERACTIVE, 0)); });
+        dispatch_once(&once, ^{ waitQ = dispatch_queue_create("xcm.cb.wait", DISPATCH_QUEUE_CONCURRENT); });
         dispatch_async(waitQ, ^{
             if (_handle) {
                 bool wok = xm2v_command_buffer_wait_until_completed(_handle, 0);
@@ -2725,7 +2728,9 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     BOOL displayOnly = NO;
     @synchronized(self) { displayOnly = _committed && _displayOnly; }
     if (!displayOnly) {
+        uint64_t whole = xcmPaceStart();
         [self waitUntilCompleted];
+        xcmPaceAdd(&XcmPace::whole, whole);
         return;
     }
     XcmCommandBuffer *previous = nil;
@@ -4792,12 +4797,18 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
     };
 
     // Diagnostics (XNU_CPU_METAL_TRACE, metal2vulkan's METAL2VULKAN_* logs, Mesa's) go to stderr, which launchd gives a
-    // daemon as /dev/null: XNU_CPU_METAL_STDERR=<path> appends them to <path>.<pid> instead.
+    // daemon as /dev/null: XNU_CPU_METAL_STDERR=<path> appends them to <path>.<pid> instead, or to stderr.<pid> in the
+    // shader cache's directory where the process may not make that one (WindowServer's sandbox and /tmp).
     if (const char *path = xcmEnv("XNU_CPU_METAL_STDERR"); path && path[0]) {
         char file[600];
         int n = snprintf(file, sizeof(file), "%s.%d", path, (int)getpid());
         if (n > 0 && (size_t)n < sizeof(file)) {
             int fd = open(file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+            if (fd < 0 && cacheDir[0]) {
+                snprintf(file, sizeof(file), "%s/stderr.%d", cacheDir, (int)getpid());
+                fd = open(file, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+            }
+            if (fd < 0) os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: %{public}s: %{public}s: no file for stderr", file, strerror(errno));
             if (fd >= 0) {
                 fflush(stderr);
                 if (dup2(fd, STDERR_FILENO) >= 0) setvbuf(stderr, nullptr, _IOLBF, 0);
