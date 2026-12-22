@@ -3,6 +3,8 @@
  * PID 1 of run-xnu.sh's guest. Puts /launchd on the HFS+ partition of /disk.img as sbin/launchd (a loop device at the
  * partition's offset, Linux's hfsplus mounted with force: the volume is journaled), then loads fki.ko and xnu.ko, which
  * boots XNU from that disk and returns when the hosted system ends; then whose the memory is, xnu.ko unloaded.
+ * With BALLOON (MiB, the balloon_mb XNU_ARGS has), a second process waits until XNU has lent that much, asks for none and
+ * waits until XNU has it all back, while the hosted system runs.
  * Built with PART_OFF and PART_LEN (bytes), FKI_ARGS and XNU_ARGS (module parameters).
  */
 #include "sys.h"
@@ -47,9 +49,48 @@ static long put_launchd(void)
 	return total > 0 ? 0 : -1;
 }
 
+#ifdef BALLOON
+#define XNU_PARAM "/sys/module/xnu/parameters/"
+static long lent_mb(void)	/* < 0: xnu.ko is not there yet */
+{
+	char b[24];
+	long fd = sc(SYS_openat, AT_FDCWD, (long)XNU_PARAM "balloon_lent_mb", 0, 0, 0), n, v = 0;
+
+	if (fd < 0) return fd;
+	n = sc(SYS_read, fd, (long)b, sizeof(b), 0, 0);
+	sc(SYS_close, fd, 0, 0, 0, 0);
+	for (long i = 0; i < n && b[i] >= '0' && b[i] <= '9'; i++) v = v * 10 + b[i] - '0';
+	return v;
+}
+
+static long wait_lent(long mb, int seconds)
+{
+	const long tenth[2] = { 0, 100000000 };
+
+	for (int i = 0; i < seconds * 10 && lent_mb() != mb; i++)
+		sc(SYS_nanosleep, (long)tenth, 0, 0, 0, 0);
+	return lent_mb();
+}
+
+static long balloon(void)	/* (no line of its own: the console is XNU's now) 1: not lent, 2: not back */
+{
+	long fd;
+
+	if (wait_lent(BALLOON, 600) != BALLOON) return 1;
+	fd = sc(SYS_openat, AT_FDCWD, (long)XNU_PARAM "balloon_mb", 1, 0, 0);
+	sc(SYS_write, fd, (long)"0", 1, 0, 0);
+	sc(SYS_close, fd, 0, 0, 0, 0);
+	return wait_lent(0, 60) ? 2 : 0;
+}
+#endif
+
 void _start(void)
 {
 	long r;
+#ifdef BALLOON
+	long pid;
+	int status = -1;
+#endif
 
 	init_console();
 	sc(SYS_mkdirat, AT_FDCWD, (long)"/sys", 0755, 0, 0);
@@ -59,8 +100,18 @@ void _start(void)
 		report("fki.ko", r);
 		if (r == 0) {
 			show("/sys/module/fki/parameters/lent_mb");
+#ifdef BALLOON
+			pid = sc(SYS_clone, 17 /* SIGCHLD */, 0, 0, 0, 0);
+			if (pid == 0)
+				sc(93 /* exit */, balloon(), 0, 0, 0, 0);
+#endif
 			report("xnu.ko", load("/xnu.ko", XNU_ARGS));
-			show("/sys/module/xnu/parameters/balloon_lent_mb");
+#ifdef BALLOON
+			sc(129 /* kill */, pid, 9, 0, 0, 0);	/* (where the system ended before the balloon had moved) */
+			sc(SYS_wait4, pid, (long)&status, 0, 0, 0);
+			report("balloon lent and back", status & 0x7f ? -(status & 0x7f) : status >> 8);
+			show(XNU_PARAM "balloon_lent_mb");
+#endif
 			report("xnu.ko unloaded", unload("xnu"));
 			show("/sys/module/fki/parameters/lent_mb");
 		}

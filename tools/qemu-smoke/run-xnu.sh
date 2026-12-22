@@ -7,7 +7,7 @@
 # page size (XNU_PAGE), and xnu.ko must refuse it when it was not.
 #   run-xnu.sh KDIR KC 4k|16k WORK [CPUS (1) [cma]]  (4k|16k: the XNU_PAGE KC was built with, 4096 or 16384)
 # XNU's memory is a carve-out, which Linux does not have; with cma it is fki.ko's reservation, which Linux has before and
-# after the run, and XnuBalloon is asked to lend 256 MiB of it in between.
+# after the run; XnuBalloon lends 256 MiB of it while XNU runs, and takes them back.
 # Needs clang, ld64.lld (LD64 to name it), mkfs.hfsplus, sgdisk and cpio. The init program is built with $CC (default cc).
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd); P=$(cd "$D/../.." && pwd)
@@ -20,8 +20,18 @@ cp -r "$P/fki-ko" "$P/xnu-ko" "$P/xnu-patches" "$W/"
 make -s -C "$K" M="$W/fki-ko" KBUILD_MODPOST_WARN=1 modules
 make -s -C "$K" M="$W/xnu-ko" KBUILD_EXTRA_SYMBOLS="$W/fki-ko/Module.symvers" KBUILD_MODPOST_WARN=1 modules
 
+# QEMU's RAM starts at 0x40000000: Linux keeps 3 GiB (mem=3G), the 4 GiB above are fki's carve-out; or it has all 8, and
+# 4.5 GiB from the same address are the area fki's reservation is from (the top is Linux's early page tables')
+RESERVE_MB=4352 BALLOON_MB=256
+case $MEMORY in
+  carve) linux_mem=mem=3G; fki_args="carve_base=0x100000000 carve_mb=4096"; more=; launchd=(); init=() ;;
+  cma) linux_mem=cma=4608M@0x100000000; fki_args="reserve_mb=$RESERVE_MB"; more=" ram_min_mb=2048 balloon_mb=$BALLOON_MB"
+       launchd=(-DLINGER=30); init=(-DBALLOON=$BALLOON_MB) ;;
+  *) echo "XNU's memory: cma or nothing, not $MEMORY" >&2; exit 1 ;;
+esac
+
 # launchd: a static image (mkstatic.py) of ld64.lld's ad-hoc signed output
-clang --target=arm64-apple-macos13 -O1 -ffreestanding -fno-stack-protector -fno-builtin -fPIC -c "$D/launchd.c" -o "$W/launchd.o"
+clang --target=arm64-apple-macos13 -O1 -ffreestanding -fno-stack-protector -fno-builtin -fPIC "${launchd[@]}" -c "$D/launchd.c" -o "$W/launchd.o"
 "$LD64" -arch arm64 -platform_version macos 13.0 13.0 -pie -e _start -headerpad 0x400 -o "$W/launchd.dyn" "$W/launchd.o"
 python3 "$D/mkstatic.py" "$W/launchd.dyn" "$W/root/launchd"
 
@@ -35,18 +45,10 @@ truncate -s $((sectors * 512)) "$W/part.img"
 mkfs.hfsplus -J -v smoke "$W/part.img" > /dev/null
 dd if="$W/part.img" of="$W/root/disk.img" bs=512 seek=2048 conv=notrunc status=none
 
-# QEMU's RAM starts at 0x40000000: Linux keeps 3 GiB (mem=3G), the 4 GiB above are fki's carve-out; or it has all 8, and
-# 5 GiB from the same address are the area fki's reservation is from
-RESERVE_MB=4864
-case $MEMORY in
-  carve) linux_mem=mem=3G; fki_args="carve_base=0x100000000 carve_mb=4096"; more= ;;
-  cma) linux_mem=cma=5G@0x100000000; fki_args="reserve_mb=$RESERVE_MB"; more=" ram_min_mb=2048 balloon_mb=256" ;;
-  *) echo "XNU's memory: cma or nothing, not $MEMORY" >&2; exit 1 ;;
-esac
 xnu_args="mode=3 cpus=$CPUS ram_mb=3072$more image=xnu/kc-free.bin disk=/disk.img root_uuid=$uuid boot_uuid=$uuid preboot_uuid=$uuid bootargs=\\\"amfi_get_out_of_my_way=1 -v\\\""
 ${CC:-cc} -O1 -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -I"$D" \
   -DPART_OFF="(2048UL * 512)" -DPART_LEN="(${sectors}UL * 512)" -DFKI_ARGS="\"$fki_args\"" \
-  -DXNU_ARGS="\"$xnu_args\"" -o "$W/root/init" "$D/init-xnu.c"
+  -DXNU_ARGS="\"$xnu_args\"" "${init[@]}" -o "$W/root/init" "$D/init-xnu.c"
 cp "$W/fki-ko/fki.ko" "$W/root/fki.ko"; cp "$W/xnu-ko/xnu.ko" "$W/root/xnu.ko"; cp "$KC" "$W/root/lib/firmware/xnu/kc-free.bin"
 (cd "$W/root" && find . | cpio -o -H newc --quiet > "$W/initramfs.cpio")
 
@@ -76,9 +78,10 @@ for el in 1 2; do
     n=$(grep -c "^INIT: /sys/module/fki/parameters/lent_mb = $RESERVE_MB\$" "$log" || true)
     [ "$n" = 2 ] || { echo "EL$el: Linux did not have the whole reservation before and after the run"; bad=1; }
     grep -q "xnu: contiguous DRAM at phys" "$log" || { echo "EL$el: no DRAM for XNU from the reservation"; bad=1; }
-    grep -q "XnuBalloon: lends the host what it asks for (now 256 MiB)" "$log" || { echo "EL$el: no balloon"; bad=1; }
+    grep -q "XnuBalloon: lends the host what it asks for (now $BALLOON_MB MiB)" "$log" || { echo "EL$el: no balloon"; bad=1; }
+    grep -qx "INIT: balloon lent and back = 0" "$log" || { echo "EL$el: XNU did not lend $BALLOON_MB MiB and take them back"; grep XnuBalloon "$log" || true; bad=1; }
     ! grep -qE 'BUG:|WARNING:|Bad page' "$log" || { echo "EL$el: the kernel warned"; grep -m3 -A8 -E 'BUG:|WARNING:|Bad page' "$log"; bad=1; }
-    grep '^INIT: .*_mb = ' "$log" | sed "s/^INIT:/  EL$el/"
+    grep -E '^INIT: (.*_mb|balloon .*) = ' "$log" | sed "s/^INIT:/  EL$el/"
   fi
   grep -E "^fki: xnu: monitor" "$log" | tail -1 | grep -oE "el0exc=[0-9]+ kfaults=[0-9]+" | sed "s/^/  EL$el /" || true
   ! grep -q 'Internal error: Oops' "$log" || { echo "EL$el: kernel oops"; grep -A20 'Internal error: Oops' "$log" | head -30; bad=1; }

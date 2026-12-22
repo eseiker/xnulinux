@@ -29,6 +29,9 @@ void *memcpy(void *d, const void *s, unsigned long n) { unsigned char *p = d; co
 #define SYS_reboot 142
 #define SYS_ioctl 29
 #define SYS_finit_module 273
+#define SYS_nanosleep 101
+#define SYS_clone 220
+#define SYS_wait4 260
 
 static int len(const char *s) { int n = 0; while (s[n]) n++; return n; }
 static void say(const char *s) { sc(SYS_write, 1, (long)s, len(s), 0, 0); }

@@ -3,6 +3,7 @@
  * The hosted system's /sbin/launchd for run-xnu.sh: no dyld and no libSystem, Darwin system calls only. It writes to the
  * console, forks, waits for the child and halts, so every line it prints is a step of XNU's user space that worked: exec
  * of a static image, EL0 entry, system calls, a second address space, exit and wait4.
+ * With LINGER it stays that many seconds before it halts, for what the host does with a system that is up.
  * Pure PC-relative code (no fixups): mkstatic.py makes the linked image static.
  */
 static long sys(long n, long a, long b, long c)
@@ -21,6 +22,17 @@ static long xfork(long *child)	/* Darwin's fork trap: x0 is the other side's pid
 	*child = x1;
 	return x0;
 }
+
+#ifdef LINGER
+static void linger(void)		/* select(0, NULL, NULL, NULL, &tv) */
+{
+	struct { long sec; int usec, pad; } tv = { LINGER, 0, 0 };
+	register long x16 __asm__("x16") = 93, x0 __asm__("x0") = 0, x1 __asm__("x1") = 0, x2 __asm__("x2") = 0,
+		x3 __asm__("x3") = 0, x4 __asm__("x4") = (long)&tv;
+
+	__asm__ volatile("svc #0x80" : "+r"(x0), "+r"(x1) : "r"(x16), "r"(x2), "r"(x3), "r"(x4) : "memory", "cc");
+}
+#endif
 
 static unsigned long len(const char *s) { unsigned long n = 0; while (s[n]) n++; return n; }
 static void put(long fd, const char *s) { sys(4, fd, (long)s, len(s)); }
@@ -46,6 +58,9 @@ void launchd_main(void)
 		sys(1, 0, 0, 0);
 	}
 	sys(7, pid, (long)&status, 0);	/* wait4 */
+#ifdef LINGER
+	linger();
+#endif
 	put(fd, "EL0HELLO: parent reaped child; halting\n");
 	sys(55, 0x8, 0, 0);		/* reboot(RB_HALT): the hosted system ends */
 	for (;;) ;
