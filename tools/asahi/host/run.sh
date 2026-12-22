@@ -1,10 +1,10 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # On the Asahi host itself, as root, from the run's directory (README.md, "The run's directory": this script is linked
-# there beside fki.ko, xnu.ko, fw/ and drm/): load the two modules and start the hosted macOS on ../mac.img (its
-# volumes' UUIDs in ../mac.conf). Nothing is installed and nothing outlives a reboot: the modules are loaded from that
-# directory, the collection is read from its fw/ through the kernel's firmware path (given back by stop.sh), and the
-# run's files are in its run/.
+# there beside fw/ and drm/): load the two modules and start the hosted macOS on ../mac.img (its volumes' UUIDs in
+# ../mac.conf). The modules are DKMS's (tools/dkms/install.sh), or fki.ko and xnu.ko in that directory where they are built
+# for this kernel (modules.sh). Nothing is loaded at boot: the collection is read from that directory's fw/ through the
+# kernel's firmware path (given back by stop.sh), and the run's files are in its run/.
 #   CPU_LIST (every CPU, the fastest first: XNU boots on the first), CPUS (CPU_LIST's count), RAM_MB, BOOTARGS.
 #   XNU's CPU gives its Linux CPU back while it is idle, or preempted in user code, and at least every 2 ms in its
 #   kernel (docs/smp.md), so the host keeps what the hosted system does not use. CPU_LIST=6,7 CPUS=2: two cores only
@@ -31,9 +31,7 @@ R=$(cd "$(dirname "$(readlink -f "$0")")/../../.." && pwd)	# this checkout
 if [ -e "$V/qemu.pid" ] && kill -0 "$(cat "$V/qemu.pid")" 2>/dev/null; then
   echo "the guest is running and has mac.img: stop it first" >&2; exit 1
 fi
-for m in fki xnu; do
-  [ "$(modinfo -F vermagic "$H/$m.ko" | cut -d' ' -f1)" = "$(uname -r)" ] || { echo "$m.ko is not built for $(uname -r)" >&2; exit 1; }
-done
+. "$(dirname "$(readlink -f "$0")")/modules.sh"; find_modules "$H"
 . "$V/mac.conf"
 DISK=${DISK:-$V/mac.img}; [ -f "$DISK" ] || { echo "no disk at $DISK (DISK=)" >&2; exit 1; }
 if [ -z "${MODEL:-}" ] || [ -z "${SOC_NAME:-}" ] || [ -z "${PRODUCT_NAME:-}" ] || [ -z "${NOTCH:-}" ]; then
@@ -135,14 +133,14 @@ if [ -n "${RESERVE_MB:-}" ] && [ ! -d /sys/module/fki ]; then
   # could not be moved at that moment
   for try in 1 2 3 4 5; do
     sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory
-    T0=$(date +%s); insmod "$H/fki.ko" cpu_list="$CPU_LIST" $CARVE
+    T0=$(date +%s); insmod "$FKI_KO" cpu_list="$CPU_LIST" $CARVE
     journalctl -k -b -q --no-pager -o cat --since "@$T0" | grep -q "fki: $RESERVE_MB MiB for the foreign kernel's DRAM reserved" && break
     rmmod fki; echo "try $try: fki.ko did not get its $RESERVE_MB MiB from the area ($(grep CmaFree /proc/meminfo | tr -s ' '))"
     [ $try != 5 ] || { echo "pages in the area that cannot be moved: sooner after the boot, or a smaller RESERVE_MB" >&2; exit 1; }
     sleep 3
   done
 fi
-[ -d /sys/module/fki ] || insmod "$H/fki.ko" cpu_list="$CPU_LIST" $CARVE
+[ -d /sys/module/fki ] || insmod "$FKI_KO" cpu_list="$CPU_LIST" $CARVE
 journalctl -k -b -q --no-pager -o cat --since "-10s" | grep '^fki:' || true
 
 # GPU=auto: the bridge's Linux end (./drm/xnudrmd, with virglrenderer on the host's render node) before xnu.ko, off
@@ -176,7 +174,7 @@ for try in 1 2 3; do
     sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory
   fi
   T0=$(date +%s)
-  setsid nohup insmod "$H/xnu.ko" mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image=xnu/kc.bin trustcache=xnu/trustcache-mac.bin \
+  setsid nohup insmod "$XNU_KO" mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image=xnu/kc.bin trustcache=xnu/trustcache-mac.bin \
     disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
     input_in="$H/run/input" fb_dump="$FB" fb_dump_ms="$FB_MS" fb_max_width="${FB_MAX%x*}" fb_max_height="${FB_MAX#*x}" keystore="$H/run/keystore.bin" bootargs="\"$BOOTARGS\"" \
     serial="XN${ID:0:10}" ecid="0x${ID:10:12}" ecpus="$ECPUS" \
