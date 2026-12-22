@@ -36,9 +36,11 @@ jobs:
             printf '[asahi]\nname=CentOS Hyperscale Asahi\nbaseurl=https://mirror.stream.centos.org/SIGs/10-stream/hyperscale/aarch64/packages-asahi/\ngpgcheck=0\n' > /etc/yum.repos.d/asahi.repo
             dnf install -y -q --disablerepo='*' --enablerepo=asahi --enablerepo=baseos --enablerepo=appstream kernel-16k-core kernel-16k-modules-core
           else
+            # (Fedora Asahi Remix's own kernel: Fedora's has no 16K one)
+            dnf install -y -q dnf5-plugins; dnf copr enable -y @asahi/kernel
             dnf install -y -q kernel-16k-core kernel-16k-modules-core
           fi
-          dnf install -y -q sudo kmod findutils diffutils tar awk
+          dnf install -y -q sudo kmod findutils diffutils tar gawk
           mkdir -p /opt/stand-in /tmp/dt
           rpm -q --qf '%{version}-%{release}.%{arch}+16k\n' kernel-16k-core | tail -1 > /tmp/running
           printf '#!/bin/bash\n[ "$*" != -r ] || { cat /tmp/running; exit; }\nexec /usr/bin/uname "$@"\n' > /opt/stand-in/uname
