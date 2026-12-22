@@ -86,7 +86,8 @@ governor sees a load on each of them, not that thread.
 An Apple keyboard has its own modifiers on the VT: what `hid_apple` was told to swap for the desktop (`swap_fn_leftctrl`,
 `swap_opt_cmd`, `swap_ctrl_cmd`) is written 0 when the VT is entered and written back when it is left or `xnu-vt` ends,
 each time once every key is up. So the chord that leaves is Ctrl-Option-F<n> as the keys are printed, whatever it is on
-the desktop. An `xnu-vt` that crashed or was killed (`SIGKILL`) on the VT leaves the swaps off: write them
+the desktop, and fn may be held with it or not: `hid_apple`'s `fnmode`, which is left as it is, decides what the top row
+sends, and `xnu-vt` goes by the key. An `xnu-vt` that crashed or was killed (`SIGKILL`) on the VT leaves the swaps off: write them
 to `/sys/module/hid_apple/parameters` again. A swap made elsewhere (keyd, a udev hwdb) is not undone.
 
 ## In a window: `xnu-vt --serve` and `tools/hosted/xnu-view.py`

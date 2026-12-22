@@ -68,10 +68,10 @@ struct rec { uint16_t type, code; int32_t value; } __attribute__((packed));
  * fingers on the pad, the right button), and a tap of two fingers is the right button too. res: its units a millimetre;
  * last: where the finger was, have: whether last is of this touch; fingers: how many are on it; button: the one its
  * press sent; touch: when the touch began (seconds), most: the most fingers it had, travel: how far they went (mm),
- * pressed: whether it pressed the pad. */
+ * pressed: whether it pressed the pad. scan: the HID usage of the key whose report comes next. */
 struct dev {
     int fd; char name[24]; int abs_min[2], abs_max[2], hires[2];
-    int keyboard, touchpad, res[2], last[2], have[2], fingers, button, most, pressed;
+    int keyboard, touchpad, res[2], last[2], have[2], fingers, button, most, pressed, scan;
     double touch, travel;
 };
 
@@ -610,6 +610,16 @@ static void touchpad_event(struct dev *v, const struct input_event *e)
     }
 }
 
+/* The n of the F<n> pressed, 0 for another key: by the key itself where the keyboard tells it (HID usages 0x3a to 0x45).
+ * What an Apple keyboard's top row sends without fn or with it, F2 or a brighter screen, is hid_apple's fnmode's choice,
+ * and the chord that leaves the VT is to be the same in each. */
+static int function_key(const struct dev *v, int code)
+{
+    if (v->scan >= 0x7003a && v->scan <= 0x70045)
+        return v->scan - 0x7003a + 1;
+    return code >= KEY_F1 && code <= KEY_F10 ? code - KEY_F1 + 1 : code == KEY_F11 ? 11 : code == KEY_F12 ? 12 : 0;
+}
+
 static int read_device(struct dev *v)
 {
     struct input_event ev[64];
@@ -617,14 +627,18 @@ static int read_device(struct dev *v)
     while ((n = read(v->fd, ev, sizeof ev)) > 0) {
         for (int i = 0; i < (int)(n / sizeof ev[0]) && active; i++) {
             const struct input_event *e = &ev[i];
-            if (e->type == EV_SYN && e->code == SYN_REPORT) {
+            if (e->type == EV_MSC && e->code == MSC_SCAN) {
+                v->scan = e->value;
+            } else if (e->type == EV_SYN && e->code == SYN_REPORT) {
+                v->scan = 0;
                 path_report((uint64_t)e->input_event_sec * 1000000 + (uint64_t)e->input_event_usec);
                 flush_input();
             } else if (v->touchpad) {
                 touchpad_event(v, e);
             } else if (e->type == EV_KEY && e->value != 2) {   /* the hosted system repeats keys itself */
                 int ctrl = BIT(held, KEY_LEFTCTRL) || BIT(held, KEY_RIGHTCTRL), alt = BIT(held, KEY_LEFTALT) || BIT(held, KEY_RIGHTALT);
-                int fn = e->code >= KEY_F1 && e->code <= KEY_F10 ? e->code - KEY_F1 + 1 : e->code == KEY_F11 ? 11 : e->code == KEY_F12 ? 12 : 0;
+                int fn = function_key(v, e->code);
+                v->scan = 0;
                 if (e->value && ctrl && alt && fn) {
                     if (fn != vt_num && ioctl(tty, VT_ACTIVATE, fn))
                         die("VT_ACTIVATE %d: %s", fn, strerror(errno));
