@@ -89,7 +89,9 @@ check '... the disk in the tar whole, its holes left out' eval 'mkdir "$T/x" && 
 check '... and each file as its sum says' python3 -c 'import hashlib, os, sys
 os.chdir(sys.argv[1]); l = [x.split() for x in open("SHA256SUMS")]
 assert len(l) == 4 and all(hashlib.sha256(open(f, "rb").read()).hexdigest() == h for h, f in l)' "$O"
-check 'nothing in the home directory' [ -z "$(ls -A "$HOME")" ]
+# (Library/Caches: what macOS's own python3 leaves in any home directory)
+left=$(cd "$HOME" && find . -type f ! -path './Library/Caches/*'); [ -z "$left" ] || echo "in the home directory: $left"
+check 'nothing in the home directory' [ -z "$left" ]
 prepare --out "$O"; s=$?
 check 'an output directory that is whole is not written over' eval '[ $s != 0 ] && says "whole already"'
 
