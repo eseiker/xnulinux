@@ -1,12 +1,15 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# This Mac as macOS names it, from the device tree Asahi's boot loader gives Linux: three lines for run.sh, the model
+# This Mac as macOS names it, from the device tree Asahi's boot loader gives Linux: four lines for run.sh, the model
 # identifier (Mac14,9), the chip (Apple M2 Pro) and the marketing name (MacBook Pro (14-inch, 2023)).
+# The fourth is the panel's height where a MacBook Pro's is shown whole, with its notch (appledrm.show_notch=1 on
+# Linux's command line), and 0 where it is not: the number by which macOS knows that screen's shape. The MacBook Airs'
+# numbers are not known here.
 # The device tree has the board (apple,j414s) and not the identifier: the table is Asahi's list of devices
 # (https://asahilinux.org/docs/hw/devices/device-list/), the M1 and M2 Macs. Another board stops with a message
 # (run.sh's MODEL=, SOC_NAME= and PRODUCT_NAME= do not need this).
 set -euo pipefail
-DT=${DT:-/proc/device-tree}
+DT=${DT:-/proc/device-tree}; DRM=${DRM:-/sys/class/drm}
 BOARD=$(tr '\0' '\n' < "$DT/compatible" | head -1); BOARD=${BOARD#apple,}
 FULL=$(tr -d '\0' < "$DT/model"); FULL=${FULL#Apple }
 case $BOARD in
@@ -26,4 +29,9 @@ case $BOARD in
   *) NAME=$FULL ;;
 esac
 SOC=$(grep -oE 'M[0-9]+( Pro| Max| Ultra)?' <<< "$FULL" | head -1) || { echo "$DT/model: no chip in '$FULL'" >&2; exit 1; }
-printf '%s\n' "$MODEL" "Apple $SOC" "$NAME"
+NOTCH=0
+for m in "$DRM"/card*-eDP-*/modes; do
+  [ -e "$m" ] || continue	# a desktop Mac, or no display driver
+  case $(head -1 "$m") in 3024x1964) NOTCH=1964 ;; 3456x2234) NOTCH=2234 ;; esac
+done
+printf '%s\n' "$MODEL" "Apple $SOC" "$NAME" "$NOTCH"

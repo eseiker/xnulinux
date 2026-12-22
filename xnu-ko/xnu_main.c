@@ -328,6 +328,11 @@ module_param(soc_name, charp, 0444);
 /* /product/product-name: a Mac's marketing name there, e.g. "MacBook Pro (14-inch, 2023)". */
 static char *product_name = "xnulinux";
 module_param(product_name, charp, 0444);
+/* /product/artwork-device-subtype and partially-occluded-display, on a MacBook whose panel is shown with its notch: the
+ * panel's height, by which macOS knows the screen's shape (1964: a 14-inch MacBook Pro's; 2234: a 16-inch one's).
+ * XnuDisplay is the built-in display then. 0: neither, a plain rectangle. */
+static unsigned int notched_panel;
+module_param(notched_panel, uint, 0444);
 /* XNU's CPUs (bit c: XNU CPU c) of cluster-type 'E' in the device tree: the host's efficiency cores (e.g. the N1X's
  * Cortex-A725s), so the AMP scheduler keeps foreground threads on the 'P' ones. 0: every CPU 'P'. */
 static unsigned long ecpus;
@@ -1561,7 +1566,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	}
 	adt_node(&a, 1, 0);				/* /defaults: XNU looks these up without checking */
 	adt_prop_str(&a, "name", "defaults");
-	adt_node(&a, 5 + (soc_name && soc_name[0] ? 1 : 0), 0);	/* /product */
+	adt_node(&a, 5 + (soc_name && soc_name[0] ? 1 : 0) + (notched_panel ? 2 : 0), 0);	/* /product */
 	adt_prop_str(&a, "name", "product");
 	/*
 	 * MobileGestalt's product type in sandboxed processes: their profiles let them read only these two /product
@@ -1574,6 +1579,10 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	adt_prop_u32(&a, "udid-version", 2);
 	if (soc_name && soc_name[0])
 		adt_prop_str(&a, "product-soc-name", soc_name);
+	if (notched_panel) {
+		adt_prop_u32(&a, "artwork-device-subtype", notched_panel);
+		adt_prop_u32(&a, "partially-occluded-display", 1);
+	}
 	/* /sgx: System Information describes the GPU from the first child of the service of this name (kexts/XnuCpuMetal) */
 	adt_node(&a, 3 + (gpu_model && gpu_model[0] ? 1 : 0), 0);
 	adt_prop_str(&a, "name", "sgx");

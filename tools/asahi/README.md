@@ -173,6 +173,14 @@ minute after `started`. The screen is 1280x800 until another mode is asked for.
   otherwise; `MODEL=VirtualMac2,1 SOC_NAME="Apple Virtual" PRODUCT_NAME=xnulinux` is what it was before. Only the
   names are the Mac's: the chip and board numbers Image4 reads stay those of Apple's virtual platform. Not yet run on
   a Mac with these names.
+- **The notch.** Asahi's display driver leaves out the rows beside a MacBook's notch. With `appledrm.show_notch=1` on
+  Linux's command line (`sudo grubby --update-kernel=ALL --args=appledrm.show_notch=1`, `--remove-args` for it back)
+  the panel is shown whole, the first line of `/sys/class/drm/card*-eDP-*/modes` is 3024x1964 or 3456x2234 (the 14 and
+  16-inch MacBook Pros), and `run.sh` tells the hosted system so (`xnu.ko notched_panel=`): `/product` has the
+  number macOS knows that screen's shape by, as on such a Mac, and XnuDisplay is the built-in display and no longer an
+  external one. It fits the panel's own mode only, `xnu-vt --mode native@2`. Linux's desktop has the rows too then, and
+  what it draws in the middle of them is behind the notch. `NOTCH=0` keeps the hosted screen a plain rectangle. Not
+  yet run on a Mac: neither the menu bar's height nor the built-in display has been seen to work.
 - **On a VT of its own.** `tools/hosted/xnu-vt` (`docs/display.md`) with `--output gpu` shows the hosted frames
   through Honeykrisp with no copy on the CPU, at the panel's refresh (120 Hz on an M2 Pro MacBook Pro), the pages
   imported as fki's dma-buf; `--mode native@2` gives macOS the panel's resolution at twice the density. Start it from
