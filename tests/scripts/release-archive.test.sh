@@ -29,7 +29,7 @@ def macho(kind, names=()):
 
 
 def archive(path, files, link=None, trailing=b''):
-    root = path.name.removesuffix('.tar.gz')
+    root = path.name.removesuffix('.tar.gz').removesuffix('-16k')
     with tarfile.open(path, 'w:gz') as tar:
         for name, data in files.items():
             item = tarfile.TarInfo(f'{root}/{name}')
@@ -67,7 +67,7 @@ for name, bundle in native.items():
     files[spec] = json.dumps(dict(name=name, bundle=bundle, objects=objects)).encode()
     files[objects] = json.dumps([obj]).encode()
     files[obj] = macho(1)
-files['kit.json'] = json.dumps(dict(native=specs, kernelcache_sha256='1' * 64)).encode()
+files['kit.json'] = json.dumps(dict(native=specs, kernelcache_sha256='1' * 64, page_size=4096)).encode()
 
 with tempfile.TemporaryDirectory() as tmp:
     kit = Path(tmp, 'apple-kc-kit.tar.gz')
@@ -84,6 +84,12 @@ with tempfile.TemporaryDirectory() as tmp:
     check(kit, 'expected a directory or nonempty regular file')
     archive(kit, files, trailing=b'another archive')
     check(kit, 'trailing data')
+
+    kit16 = Path(tmp, 'apple-kc-kit-16k.tar.gz')
+    archive(kit16, files)
+    check(kit16, 'pages of 4096 bytes, not 16384')
+    archive(kit16, {**files, 'kit.json': json.dumps(dict(native=specs, kernelcache_sha256='1' * 64, page_size=16384)).encode()})
+    check(kit16)
 
     metal = Path(tmp, 'XnuCpuMetal.bundle.tar.gz')
     bundle = {name: b'built' for name in policy['METAL_FILES']}

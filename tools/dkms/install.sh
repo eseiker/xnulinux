@@ -49,7 +49,11 @@ others=$(for d in "$MODULES"/*/build; do k=$(basename "$(dirname "$d")"); [ "$k"
 for k in $K $others; do
   if dkms status "$NAME/$V" -k "$k" | grep -q ': installed'; then echo "$k: fki.ko and xnu.ko are there ($V)"; continue; fi
   echo "$k: building fki.ko and xnu.ko"
-  if dkms build "$NAME/$V" -k "$k" > "$S/log" 2>&1 && dkms install "$NAME/$V" -k "$k" --force >> "$S/log" 2>&1; then
+  # the one before it is taken out once this one is built: DKMS would leave its fki.ko beside a new fki.ko.zst (a kernel's
+  # headers can come before its modules, whose compression DKMS follows), and depmod may pick either
+  if dkms build "$NAME/$V" -k "$k" > "$S/log" 2>&1 && { for v in $OLD; do
+      ! dkms status "$NAME/$v" -k "$k" | grep -q ': installed' || dkms uninstall "$NAME/$v" -k "$k" >> "$S/log" 2>&1; done; } &&
+     dkms install "$NAME/$V" -k "$k" --force >> "$S/log" 2>&1; then
     echo "$k: installed ($V)"; continue
   fi
   tail -5 "$S/log" >&2
