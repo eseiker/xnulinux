@@ -14,6 +14,8 @@
 #              bridge: drm/xnudrmd on the host's render node
 #   MODEL, SOC_NAME, PRODUCT_NAME (this Mac's, identity.sh) what the hosted system takes itself for.
 #              MODEL=VirtualMac2,1 SOC_NAME="Apple Virtual" PRODUCT_NAME=xnulinux: a virtual Mac, as without them
+#   NOTCH (identity.sh: the panel's height where Linux shows it with its notch, else 0) the shape of
+#              the screen for the hosted system's menu bar; 0: a plain rectangle
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for fb2png.py and xnu-stream.py
 #   FB_MAX (3840x2400) the largest display mode xnu-vt --mode or fb_mode may ask for (a MacBook's panel: native@2)
 # The hosted system's memory, by what this boot's command line has (boot-once.sh):
@@ -34,12 +36,12 @@ for m in fki xnu; do
 done
 . "$V/mac.conf"
 DISK=${DISK:-$V/mac.img}; [ -f "$DISK" ] || { echo "no disk at $DISK (DISK=)" >&2; exit 1; }
-if [ -z "${MODEL:-}" ] || [ -z "${SOC_NAME:-}" ] || [ -z "${PRODUCT_NAME:-}" ]; then
+if [ -z "${MODEL:-}" ] || [ -z "${SOC_NAME:-}" ] || [ -z "${PRODUCT_NAME:-}" ] || [ -z "${NOTCH:-}" ]; then
   IDENTITY=$(bash "$(dirname "$(readlink -f "$0")")/identity.sh")	# beside this script itself, linked here or not
-  { read -r M; read -r S; read -r P; } <<< "$IDENTITY"
-  MODEL=${MODEL:-$M}; SOC_NAME=${SOC_NAME:-$S}; PRODUCT_NAME=${PRODUCT_NAME:-$P}
+  { read -r M; read -r S; read -r P; read -r N; } <<< "$IDENTITY"
+  MODEL=${MODEL:-$M}; SOC_NAME=${SOC_NAME:-$S}; PRODUCT_NAME=${PRODUCT_NAME:-$P}; NOTCH=${NOTCH:-$N}
 fi
-echo "the hosted system's machine: $MODEL, $SOC_NAME, $PRODUCT_NAME"
+echo "the hosted system's machine: $MODEL, $SOC_NAME, $PRODUCT_NAME, notch: $NOTCH"
 if [ -z "${CPU_LIST:-}" ]; then
   CPU_LIST=$(for d in /sys/devices/system/cpu/cpu[0-9]*; do
       [ "$(cat "$d/online" 2>/dev/null || echo 1)" = 1 ] && echo "$(cat "$d/cpu_capacity" 2>/dev/null || echo 0) ${d##*cpu}"
@@ -178,7 +180,7 @@ for try in 1 2 3; do
     disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
     input_in="$H/run/input" fb_dump="$FB" fb_dump_ms="$FB_MS" fb_max_width="${FB_MAX%x*}" fb_max_height="${FB_MAX#*x}" keystore="$H/run/keystore.bin" bootargs="\"$BOOTARGS\"" \
     serial="XN${ID:0:10}" ecid="0x${ID:10:12}" ecpus="$ECPUS" \
-    model="$MODEL" soc_name="\"$SOC_NAME\"" product_name="\"$PRODUCT_NAME\"" > "$H/run/insmod.log" 2>&1 < /dev/null &
+    model="$MODEL" soc_name="\"$SOC_NAME\"" product_name="\"$PRODUCT_NAME\"" notched_panel="$NOTCH" > "$H/run/insmod.log" 2>&1 < /dev/null &
   sleep 6
   LOG=$(journalctl -k -b -q --no-pager -o cat --since "@$T0")
   echo "$LOG" | grep -q "contiguous allocation failed" || break
