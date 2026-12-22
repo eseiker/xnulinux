@@ -71,6 +71,10 @@ setup; s=$?
 check 'setup again: the disk and the collection stay' eval '[ $s = 0 ] && not called "^link " && [ "$(cat "$H/fw/xnu/kc.bin")" = mine ] && [ "$(cksum < "$XNUVM/mac.img")" = "$before" ]'
 setup --from "$M"; s=$?
 check 'a disk that is there is never written over' eval '[ $s != 0 ] && says "move it away" && [ "$(cksum < "$XNUVM/mac.img")" = "$before" ]'
+status() { /bin/bash "$X" status > "$T/out" 2>&1; }
+status; check '... and nothing said against it by status' eval '! says "interface version"'
+echo 1 > "$H/fw/xnu/kc.abi"; status; check 'status: a collection for another xnu.ko' says "missing  a kc.bin .*version $ABI; it is 1"
+rm "$H/fw/xnu/kc.abi"; status; check '... one linked by hand: which version it has to be' says "linked by hand.*version $ABI only"
 echo 1 > "$H/fw/xnu/kc.abi"; setup --kit "$T/kit-16k"
 check 'a collection for another xnu.ko is linked again' eval 'called "^link " && [ "$(cat "$H/fw/xnu/kc.abi")" = "$ABI" ]'
 
