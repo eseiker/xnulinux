@@ -7,7 +7,7 @@
 #                        built from Apple's open sources, scripts/free-kc/lib.sh), the objects and the description
 #                        scripts/kclink links them from
 #   KIT/kc-free.bin      the collection without Apple's kexts (scripts/free-kc/build.sh), when it was built
-#   KIT/kit.json         what link.sh needs to make the same collection vm-xnu-rebuild.sh makes: the kernelcache it must
+#   KIT/kit.json         the page size and the version of linux64_abi.h the kernel is built for, and what link.sh needs to make the same collection vm-xnu-rebuild.sh makes: the kernelcache it must
 #                        be given (sha256) and where Apple has it, the Apple kexts to keep (scripts/apple-kc/keep.txt),
 #                        the pointers to rebind (scripts/apple-kc/rebind.txt), the kexts of ours, AMFI's platform version
 #   scripts/apple-kc/package.sh [KIT]          (default ~/w/apple-kc-kit)
@@ -32,12 +32,14 @@ rm -rf "$KIT"; mkdir -p "$KIT/kexts"
 cp "$DVM/out/k27/kernel-k27.macho" "$KIT/kernel.macho"
 [ -e /lib/firmware/xnu/kc-free.bin ] && cp /lib/firmware/xnu/kc-free.bin "$KIT/kc-free.bin"
 python3 - "$DVM" "$KIT" "$KC_SHA" "$POC" \
-	"$(git -C "$POC" rev-parse HEAD 2>/dev/null || echo unknown)" "${AMFI_PLATFORM:-27}" "${natives[@]}" -- \
+	"$(git -C "$POC" rev-parse HEAD 2>/dev/null || echo unknown)" "${AMFI_PLATFORM:-27}" \
+	"$(cat "$DVM/out/k27/.linux64-page" 2>/dev/null || echo 4096)" \
+	"$(awk '$2 == "LINUX64_ABI_VERSION" { print $3 }' "$POC/xnu-patches/include/linux64_abi.h")" "${natives[@]}" -- \
 	$(grep -v '^#' "$POC/scripts/apple-kc/keep.txt") -- $(grep -v '^#' "$POC/scripts/apple-kc/rebind.txt") <<'PY'
 import json, shutil, sys
 from pathlib import Path
-dvm, kit, kc_sha, poc, poc_rev, amfi = sys.argv[1:7]
-rest = sys.argv[7:]
+dvm, kit, kc_sha, poc, poc_rev, amfi, page, abi = sys.argv[1:9]
+rest = sys.argv[9:]
 natives, rest = rest[:rest.index('--')], rest[rest.index('--') + 1:]
 keep, rebind = rest[:rest.index('--')], rest[rest.index('--') + 1:]
 kit = Path(kit)
@@ -67,6 +69,8 @@ keep = [k for k in keep if k and not (k in seen or seen.add(k))]
     'kernelcache': f"macOS {macos['version']} ({macos['build']}) {macos['member']}, unpacked from its IM4P",
     'ipsw': macos['ipsw'],
     'xnulinux_rev': poc_rev,
+    'page_size': int(page),
+    'linux64_abi': int(abi),
     'amfi_platform': int(amfi),
     'keep': keep,
     'rebind': rebind,
