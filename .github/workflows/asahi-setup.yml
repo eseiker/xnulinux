@@ -62,8 +62,8 @@ jobs:
           grep "ok       fki.ko and xnu.ko for this kernel, $K" /tmp/status
           modinfo -k "$K" -F vermagic xnu | grep "^$K "
           ldd $XNUVM/host/drm/xnudrmd | grep "libvirglrenderer.* $XNUVM/host/virgl/prefix/"
-          test -x $XNUVM/host/xnu-vt; test -L $XNUVM/host/modules.sh
-          python3 -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk'
+          test -x tools/hosted/xnu-vt/xnu-vt; test -L $XNUVM/host/modules.sh
+          python3 -c 'import gi; [gi.require_version(n, v) for n, v in (("Gtk", "4.0"), ("Gsk", "4.0"), ("Graphene", "1.0"))]; from gi.repository import Graphene, Gsk, Gtk'
   mac:
     runs-on: macos-latest
     steps:
