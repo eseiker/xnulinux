@@ -60,8 +60,8 @@
 
 static bool xcmTraceOn() { static bool on = getenv("XNU_CPU_METAL_TRACE") != nullptr; return on; }
 
-// XNU_CPU_METAL_PACE=1: every five seconds a line on stderr of where the time of a process's frames goes. A profile cannot
-// say it: it stops the process while the GPU runs on.
+// XNU_CPU_METAL_PACE=1: every five seconds a line in pace.<pid>, in the shader cache's directory, of where the time of a
+// process's frames goes. A profile cannot say it: it stops the process while the GPU runs on.
 struct XcmPace {
     struct Span {
         uint64_t count = 0, sum = 0, most = 0;
@@ -75,6 +75,7 @@ struct XcmPace {
 };
 static XcmPace gPace;
 static std::mutex gPaceLock;
+static FILE *gPaceFile;   // its own: WindowServer turns its stderr elsewhere once it runs
 static bool xcmPaceOn() { static bool on = getenv("XNU_CPU_METAL_PACE") != nullptr; return on; }
 static uint64_t xcmNow() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static void xcmPaceAdd(XcmPace::Span XcmPace::*span, uint64_t since) {
@@ -94,9 +95,9 @@ static void xcmPaceFrame(bool displays) {
     if (displays && last && now - last < 500000000ull) gPace.apart.add(now - last);   // longer: nothing moved
     if (displays) last = now;
     if (!since) since = now;
-    if (now - since < 5000000000ull) return;
+    if (now - since < 5000000000ull || !gPaceFile) return;
     const XcmPace &p = gPace;
-    fprintf(stderr, "XCM pace %.1f s: %llu frames, %.2f ms apart (%.2f at most); a frame done %.2f ms after its commit (%.2f), on the GPU "
+    fprintf(gPaceFile, "XCM pace %.1f s: %llu frames, %.2f ms apart (%.2f at most); a frame done %.2f ms after its commit (%.2f), on the GPU "
             "%.2f (%.2f); held %llu times for the one before, %.2f (%.2f); %llu command buffers, %llu that draw other surfaces, waited for whole %llu times, "
             "%.2f (%.2f); surfaces imported: %llu new, %llu of another "
             "size, %.2f ms each (%.2f), the last %s; %llu kept at another address; textures over surfaces %llu, %.2f ms; other textures %llu, "
@@ -2446,9 +2447,11 @@ static BOOL xcmFirstReadOfSurface(XcmCommandBuffer *commandBuffer, IOSurfaceRef 
 
 /* ======================== CommandBuffer & Queue ======================== */
 
-// The last two frames committed that draw only display framebuffers (-waitUntilScheduled).
+// The last command buffer committed that draws only display framebuffers, the framebuffer's surface, and the last one of
+// the frame before: that drew another surface, where a frame can be several command buffers on one (-waitForFrameBefore).
 static std::mutex gDisplayFrameLock;
 static XcmCommandBuffer *gDisplayFrameLast, *gDisplayFramePrevious;
+static uint32_t gDisplayFrameSurface;
 
 static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     if (![cmdBuf isKindOfClass:[XcmCommandBuffer class]]) return YES;
@@ -2648,6 +2651,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
 - (void)commit {
     BOOL needsWait = NO;
     NSUInteger nSched = 0, nComp = 0, nDirty = 0, nRet = 0;
+    uint32_t framebuffer = 0;
     NSArray *retSnapshot = nil;
     @synchronized(self) {
         if (_committed) return;
@@ -2661,6 +2665,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
             if (![tex displayFenced]) { _displayOnly = NO; break; }
         }
         if (_displayOnly) {
+            framebuffer = IOSurfaceGetID(_dirtyIOSurfaceTextures.firstObject->_iosurface);
             for (XcmTexture *tex in _dirtyIOSurfaceTextures) [tex displayWritePending];
         }
         for (XcmTexture *tex in _dirtyIOSurfaceTextures) [tex surfaceWritePending];
@@ -2693,8 +2698,9 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     }
     if (_displayOnly) {
         std::lock_guard<std::mutex> lk(gDisplayFrameLock);
-        gDisplayFramePrevious = gDisplayFrameLast;
+        if (gDisplayFrameSurface != framebuffer) gDisplayFramePrevious = gDisplayFrameLast;
         gDisplayFrameLast = self;
+        gDisplayFrameSurface = framebuffer;
     }
     if (needsWait) {
         static dispatch_queue_t waitQ;
@@ -2716,14 +2722,29 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
             [self _releaseRetainedResourcesOnce];
         });
     }
+    if (_displayOnly) [self waitForFrameBefore];
+}
+// Until the pixels of the frame before this one's are in their framebuffer, so that this one is swapped only then:
+// XnuDisplay gives up the frame it waits for when a newer one is swapped. Where a frame takes longer than the display's
+// period to finish, each was given up for the next, and one in three was never shown. Two frames stay in flight.
+- (void)waitForFrameBefore {
+    XcmCommandBuffer *previous = nil;
+    {
+        std::lock_guard<std::mutex> lk(gDisplayFrameLock);
+        previous = gDisplayFramePrevious;
+    }
+    if (!previous) return;
+    uint64_t held = xcmPaceStart();
+    if (previous->_handle) xm2v_command_buffer_wait_until_completed(previous->_handle, 0);
+    [previous _flushIOSurfacesOnce];   // and not its handlers: they are not this thread's to run inside a commit
+    xcmPaceAdd(&XcmPace::held, held);
 }
 - (void)commitAndWaitUntilSubmitted {
     [self commit];
 }
 // WindowServer asks this of each frame before it swaps the framebuffer. A frame that draws nothing but framebuffers the
-// display waits for is scheduled once committed; it waits for the frame before it instead, so that the frames in flight
-// stay at two. Anything else that draws a surface is still waited for to the end: its reader may be another process,
-// which has only the surface's memory.
+// display waits for is scheduled once committed (its commit waited for the frame before it). Anything else that draws a
+// surface is still waited for to the end: its reader may be another process, which has only the surface's memory.
 - (void)waitUntilScheduled {
     BOOL displayOnly = NO;
     @synchronized(self) { displayOnly = _committed && _displayOnly; }
@@ -2732,16 +2753,6 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         [self waitUntilCompleted];
         xcmPaceAdd(&XcmPace::whole, whole);
         return;
-    }
-    XcmCommandBuffer *previous = nil;
-    {
-        std::lock_guard<std::mutex> lk(gDisplayFrameLock);
-        if (gDisplayFrameLast == self) previous = gDisplayFramePrevious;
-    }
-    if (previous) {
-        uint64_t held = xcmPaceStart();
-        [previous waitUntilCompleted];
-        xcmPaceAdd(&XcmPace::held, held);
     }
 }
 - (void)waitUntilCompleted {
@@ -4814,6 +4825,18 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
                 if (dup2(fd, STDERR_FILENO) >= 0) setvbuf(stderr, nullptr, _IOLBF, 0);
                 if (fd != STDERR_FILENO) close(fd);
             }
+        }
+    }
+
+    if (xcmPaceOn()) {
+        char file[600];
+        snprintf(file, sizeof(file), "%s/pace.%d", cacheDir, (int)getpid());
+        gPaceFile = cacheDir[0] ? fopen(file, "we") : nullptr;
+        if (gPaceFile) {
+            setvbuf(gPaceFile, nullptr, _IOLBF, 0);
+            fprintf(gPaceFile, "XCM pace of %s\n", getprogname());
+        } else {
+            os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: %{public}s: %{public}s: no file for XNU_CPU_METAL_PACE", file, strerror(errno));
         }
     }
 
