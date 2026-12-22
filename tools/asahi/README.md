@@ -4,11 +4,49 @@ What was set on one machine: a MacBook Pro (14-inch, M1 Pro, 16 GB) with Fedora 
 `7.2.12-402.asahi.fc44.aarch64+16k`, QEMU 10.2.2 and edk2 20260812. The addresses, sizes and CPU numbers are that
 machine's.
 
-## Running it on the host: Fedora Asahi Remix 44
+## Setting it up
+
+Two parts: one in macOS, which makes the hosted system's disk, and one in Linux, which does the rest. The Linux side is
+Fedora Asahi Remix or CentOS Stream 10 with the Hyperscale SIG's Asahi kernel, with a kernel of 16K pages. The scripts are
+tested with stand-ins and in containers of both distributions (`.github/workflows/asahi-setup.yml`, `dkms.yml`); the
+whole of it has not been run on a Mac yet.
+
+**In macOS**, with 100 GB free there and an exFAT drive with 60 GB (or any directory, to be copied to Linux later). `--check`
+says what is missing and changes nothing:
+
+    curl -fsSLO https://raw.githubusercontent.com/eseiker/xnulinux/asahi/easy-setup/tools/asahi/mac/get.sh
+    bash get.sh --check --out /Volumes/DRIVE/xnulinux
+    bash get.sh --out /Volumes/DRIVE/xnulinux
+
+It downloads macOS from Apple, installs it with Apple's installer in a virtual machine and makes from that the disk, its
+trust cache and the kernelcache Apple's kexts are taken from. It asks before it starts, a run that was stopped goes on where
+it was, and it writes nowhere but in `~/xnulinux-mac` and the directory named: the Mac's own macOS is neither changed nor
+read. What it makes is Apple's software, for the machines of whoever made it: it is not to be passed on.
+
+**In Linux**, from a clone of the repository that stays where it is:
+
+    tools/asahi/xnulinux setup --from /run/media/$USER/DRIVE/xnulinux
+    xnulinux boot            # memory for the hosted system in the next boot, once; `boot always`: in every one
+    sudo reboot
+    xnulinux start           # then `xnulinux view`, or `xnulinux vt`; `xnulinux stop`
+    xnulinux status          # what is there and what is missing
+
+`setup` can be run again, after `git pull` too: what is there stays. On a machine set up by hand (the section after this
+one) `setup` without `--from` keeps the disk and the collection and adds the rest. The kernel kit is the latest release's
+`apple-kc-kit-16k.tar.gz`; `--kit FILE` takes another, such as the artifact of `.github/workflows/apple-kc-kit.yml`.
+Not part of it: the patched Honeykrisp, which is for speed ("Video" below).
+
+**Kernel updates.** `setup` hands `fki.ko` and `xnu.ko` to DKMS (`tools/dkms/install.sh`, which can be used alone on any
+arm64 Linux with DKMS). A kernel that is installed later gets both built by the distribution's own hook, if its headers
+come with it, as `kernel-16k-devel` does once it is installed. `xnu.ko` is built on the machine that loads it and is not
+distributed. After a `git pull` that changes the modules, `setup` or `install.sh` again: a source that does not build leaves the old
+modules in place. `sudo bash tools/dkms/install.sh remove` takes them away.
+
+## Running it on the host by hand: Fedora Asahi Remix 44
 
 How the pieces are put in place and used on that machine, with the hosted system on Fedora itself (no guest at run
 time). The sections after this one are the record of how it got there. Three things need root (`sudo`): the boot
-entry, the start and the stop. Nothing is installed into the system: no module in `/lib/modules`, no service, and
+entry, the start and the stop. Nothing here is installed into the system: no module in `/lib/modules`, no service, and
 the default boot entry stays as it is.
 
 ### First: a hosted XNU with no Apple binary
@@ -52,7 +90,7 @@ The scripts of `host/` are linked into it, and find the rest by where they are:
 
 | in `~/xnuvm/host` | |
 |---|---|
-| `fki.ko`, `xnu.ko` | built for the running kernel (`run.sh` refuses another's) |
+| `fki.ko`, `xnu.ko` | built for the running kernel; where they are not there or are another kernel's, `run.sh` takes DKMS's |
 | `fw/xnu/kc.bin`, `fw/xnu/trustcache-mac.bin` | read through the kernel's firmware path, which `run.sh` sets and `stop.sh` gives back |
 | `drm/xnudrmd` | the GPU bridge: where it and a render node are there, `run.sh` starts it (`GPU=auto`; `GPU=off` without) ("The Mac's GPU" below) |
 | `run/` | the run's files: `input` (keys and pointer), `fb.raw` (a link to the screen in `/dev/shm`), the keystore, logs |
@@ -61,18 +99,19 @@ The scripts of `host/` are linked into it, and find the rest by where they are:
 
 The hosted system's memory is one piece of RAM that Linux gives up, and which piece decides whether the Mac's GPU is
 there. `sudo bash ~/xnuvm/host/boot-once.sh` adds a boot entry beside the default one and makes it the next boot,
-once; `boot-once.sh remove` takes it away. A reboot without it is the usual Fedora.
+once; `boot-once.sh always` puts the same arguments on every kernel, the ones installed later too; `boot-once.sh remove`
+takes both away. A reboot without it is the usual Fedora.
 
 | the boot's command line | the hosted system gets | the Mac's GPU in Fedora |
 |---|---|---|
-| `cma=6G@0x10180000000 nokaslr` (the entry `boot-once.sh` makes; any size, e.g. `cma=16G@0x10180000000` on a 32 GB M2 Pro) | `RESERVE_MB`, the area less 256 MiB (5888 of 6 GiB) | works: Fedora's desktop on it, and `GPU=auto` |
+| `cma=6G@0x10180000000 nokaslr` (the entry `boot-once.sh` makes on 16 GB; 16G on a Mac with 32 GB or more; `boot-once.sh args` prints it) | `RESERVE_MB`, the area less 256 MiB (5888 of 6 GiB) | works: Fedora's desktop on it, and `GPU=auto` |
 | `mem=6G nokaslr` (`sudo ARGS="mem=6G nokaslr" bash boot-once.sh`) | 6816 MiB, always there | no render node: Fedora's desktop on llvmpipe, no `GPU=auto` |
 | neither | 2 GiB if Linux has them in one piece | works, but a desktop that has run for a while has no such piece |
 
 With `cma=` the area holds Linux's movable pages until `fki.ko` takes it. `run.sh` empties the page cache, compacts
 and tries five times; a page that cannot be moved then leaves it short, and a smaller claim goes through
 (`RESERVE_MB=4096`, what a desktop session of some hours gave here). Right after the boot the whole 5888 are free.
-The addresses are this Mac's (16 GB): on another, `/proc/iomem` says where its RAM is.
+The address is 6 GiB into the RAM, which `boot-once.sh` reads from `/proc/iomem`.
 
 ### Video: which of the three
 
