@@ -160,8 +160,7 @@ panel's from the start.
   (`xnu.ko model= soc_name= product_name=`), which `identity.sh` takes from the device tree: `Mac14,9`, `Apple M2 Pro`
   and `MacBook Pro (14-inch, M2 Pro, 2023)` for the board `j414s`. `MODEL=`, `SOC_NAME=` and `PRODUCT_NAME=` say
   otherwise; `MODEL=VirtualMac2,1 SOC_NAME="Apple Virtual" PRODUCT_NAME=xnulinux NOTCH=0` is a virtual Mac. Only the
-  names are the Mac's: the chip and board numbers Image4 reads stay those of Apple's virtual platform. Not yet run on
-  a Mac with these names.
+  names are the Mac's: the chip and board numbers Image4 reads stay those of Apple's virtual platform.
 - **The notch.** Asahi's display driver leaves out the rows beside a MacBook's notch. With `appledrm.show_notch=1` on
   Linux's command line (`sudo grubby --update-kernel=ALL --args=appledrm.show_notch=1`, `--remove-args` for it back)
   the panel is shown whole (3024x1964 on a 14-inch MacBook Pro, the first line of
@@ -171,9 +170,9 @@ panel's from the start.
   Air's was not looked up), and XnuDisplay is the built-in display and no longer an external one. The hosted screen is
   then the panel's mode at twice the density from the boot on, and no other can be asked for (`docs/display.md`).
   Linux's desktop has the rows too then, and what it draws in the middle of them is behind the notch. `NOTCH=0` keeps
-  the hosted screen a plain rectangle of any mode. On an M2 Pro MacBook Pro macOS took the display for the built-in one
-  and kept its menu bar clear of the notch (`NSScreen.safeAreaInsets`), then still at 1280x800; it has not been seen in
-  the panel's mode yet.
+  the hosted screen a plain rectangle of any mode. On a 14-inch M2 Pro MacBook Pro macOS takes the display for the built-in one
+  and makes its menu bar as high as the notch: 1512x982 points at twice the density, 32 of them the notch's
+  (`NSScreen.safeAreaInsets`).
 - **On a VT of its own.** `tools/hosted/xnu-vt` (`docs/display.md`) with `--output gpu` shows the hosted frames
   through Honeykrisp with no copy on the CPU, at the panel's refresh (120 Hz on an M2 Pro MacBook Pro), the pages
   imported as fki's dma-buf; `--mode native@2` gives macOS the panel's resolution at twice the density. Start it from
