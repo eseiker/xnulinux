@@ -434,30 +434,37 @@ static CFStringRef xcmSurfaceWritingKey(void) {
     return key;
 }
 
-// Until no other process has a frame in flight that draws into the surface's pages (their XnuCpuMetalWriting.<pid> values),
-// at most 100 ms: a writer that died with its value true is skipped, and one that holds it longer is said, once.
-static void xcmWaitIOSurfaceOtherWriters(IOSurfaceRef surf) {
+// The processes other than this one that draw or drew into the surface's pages (their XnuCpuMetalWriting.<pid> values),
+// or only those that have a frame in flight that does.
+static std::vector<int> xcmSurfaceOtherWriters(IOSurfaceRef surf, bool inFlight) {
+    std::vector<int> pids;
     CFStringRef own = xcmSurfaceWritingKey();
+    CFDictionaryRef values = IOSurfaceCopyAllValues(surf);
+    if (!values) return pids;
+    CFIndex n = CFDictionaryGetCount(values);
+    std::vector<const void *> keys((size_t)n), vals((size_t)n);
+    CFDictionaryGetKeysAndValues(values, keys.data(), vals.data());
+    for (CFIndex i = 0; i < n; i++) {
+        CFStringRef k = (CFStringRef)keys[i];
+        if (CFGetTypeID(k) != CFStringGetTypeID() || (inFlight && vals[i] != kCFBooleanTrue) || CFEqual(k, own) ||
+            !CFStringHasPrefix(k, CFSTR("XnuCpuMetalWriting.")))
+            continue;
+        char name[64];
+        int pid = CFStringGetCString(k, name, sizeof(name), kCFStringEncodingUTF8) ? atoi(name + 19) : 0;
+        if (pid > 0) pids.push_back(pid);
+    }
+    CFRelease(values);
+    return pids;
+}
+
+// Until no other process has a frame in flight that draws into the surface's pages, at most 100 ms: a writer that died with
+// its value true is skipped, and one that holds it longer is said, once.
+static void xcmWaitIOSurfaceOtherWriters(IOSurfaceRef surf) {
     uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     useconds_t pause = 50;
     for (;;) {
         bool writing = false;
-        CFDictionaryRef values = IOSurfaceCopyAllValues(surf);
-        if (values) {
-            CFIndex n = CFDictionaryGetCount(values);
-            std::vector<const void *> keys((size_t)n), vals((size_t)n);
-            CFDictionaryGetKeysAndValues(values, keys.data(), vals.data());
-            for (CFIndex i = 0; i < n && !writing; i++) {
-                CFStringRef k = (CFStringRef)keys[i];
-                if (CFGetTypeID(k) != CFStringGetTypeID() || vals[i] != kCFBooleanTrue || CFEqual(k, own) ||
-                    !CFStringHasPrefix(k, CFSTR("XnuCpuMetalWriting.")))
-                    continue;
-                char name[64];
-                int pid = CFStringGetCString(k, name, sizeof(name), kCFStringEncodingUTF8) ? atoi(name + 19) : 0;
-                writing = pid > 0 && (kill(pid, 0) == 0 || errno == EPERM);
-            }
-            CFRelease(values);
-        }
+        for (int pid : xcmSurfaceOtherWriters(surf, true)) writing = writing || kill(pid, 0) == 0 || errno == EPERM;
         if (!writing) return;
         if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start > 100000000ull) {
             static std::atomic<bool> said{false};
@@ -3337,12 +3344,12 @@ static XcmTexture *xcmNewTextureOverIOSurface(id self, MTLTextureDescriptor *des
 }
 
 // Whether a texture over a surface's pages is drawn as an image of its own, which the command buffer's last pass copies to
-// the pages: WindowServer's render targets, the framebuffers. XnuDisplay completes a swap before the next frame is on
+// the pages: WindowServer's render targets that no other process draws, the framebuffers. XnuDisplay completes a swap before the next frame is on
 // screen, so WindowServer draws into a framebuffer the host may still be reading: drawn in place, the host showed it half
 // drawn (flicker). The copy is one pass of whole texels.
-static bool xcmDrawnApart(MTLTextureDescriptor *desc) {
+static bool xcmDrawnApart(MTLTextureDescriptor *desc, IOSurfaceRef surface) {
     static const bool sWindowServer = !strcmp(getprogname(), "WindowServer");
-    return sWindowServer && (desc.usage & MTLTextureUsageRenderTarget);
+    return sWindowServer && (desc.usage & MTLTextureUsageRenderTarget) && xcmSurfaceOtherWriters(surface, false).empty();
 }
 
 static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, IOSurfaceRef surface, NSUInteger plane) {
@@ -3422,7 +3429,7 @@ static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, I
         }
     }
     XcmTexture *over = surface ? xcmNewTextureOverIOSurface(self, desc, surface, plane) : nil;
-    if (over && !xcmDrawnApart(desc)) return over;
+    if (over && !xcmDrawnApart(desc, surface)) return over;
     // Force Shared storage internally so replaceRegion/getBytes sync with IOSurface directly.
     MTLTextureDescriptor *copy = [desc copy];
     copy.storageMode = MTLStorageModeShared;
