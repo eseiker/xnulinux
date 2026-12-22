@@ -133,6 +133,19 @@ Apple's installer (`tart` or another Virtualization.framework installer).
    OS cryptex into the system volume (`docs/production.md` §3), adds to the Data volume: the local user and automatic login, the Metal plugin (§2.4), the
    console shell, and a list of disabled hardware daemons. It also takes the static trust cache from the disk's own
    Preboot volume. It sends `mac.img`, `mac.conf` and `trustcache-mac.bin` to the Linux host.
+
+   `tools/mac/prepare.sh --out DIR` does all of that in one run, from a clone of this repository on the Mac: it downloads
+   the IPSW and `tart`, installs, makes the disk, and leaves it with its configuration, trust cache and the unpacked
+   kernelcache of step 1 in `DIR` (an exFAT drive, say). It needs Apple's command line tools, 100 GB of APFS and 60 GB in
+   `DIR` (`--check` looks, and changes nothing), asks before it starts, goes on where a run was stopped, and leaves the
+   Mac's own macOS alone. It has not made a disk on a Mac yet: its tests have stand-ins for `tart` and the downloads.
+   Then, on the Linux host:
+   ```
+   cd DIR && sha256sum -c SHA256SUMS
+   tar -C /var/tmp -xSf mac.tar && cp mac.conf /var/tmp/
+   sudo cp trustcache.bin /lib/firmware/xnu/trustcache-mac.bin
+   /opt/xnulinux/kit/scripts/apple-kc/link.sh /opt/xnulinux/kit kernelcache    # step 1, with no download
+   ```
 3. **Boot it.** Edit `/etc/xnulinux.conf`, then run `sudo systemctl restart xnulinux`:
    ```
    IMAGE=xnu/kc-apple.bin
@@ -154,7 +167,7 @@ Apple's installer (`tart` or another Virtualization.framework installer).
 | Gap | Effect on the service |
 |---|---|
 | PureDarwin's userland `libcorecrypto` is PureDarwin's unaudited interim fork (§2.3) | replace it on the PureDarwin disk before offering it for anything that keeps secrets |
-| Making the macOS disk needs a Mac with Xcode and `tart` (`mk-macvm-disk.sh`) | users need a Mac to make their macOS disk; a Linux disk maker (from the IPSW's APFS images) would remove that. Check `tart`'s own license for commercial use, or use another Virtualization.framework installer. The PureDarwin disk needs none: `mk-puredarwin-disk.sh` makes it on the Linux host (`mkfs.hfsplus`) as well |
+| Making the macOS disk needs a Mac and `tart` (`tools/mac/prepare.sh`, `mk-macvm-disk.sh`) | users need a Mac to make their macOS disk; a Linux disk maker (from the IPSW's APFS images) would remove that. Check `tart`'s own license for commercial use, or use another Virtualization.framework installer. The PureDarwin disk needs none: `mk-puredarwin-disk.sh` makes it on the Linux host (`mkfs.hfsplus`) as well |
 | One kit per macOS build, fixed segment slots | each macOS release needs a new kit before users can update |
 | AMFI relaxed (`amfi_get_out_of_my_way=1`) and SIP partly off (`lp-sip0`); the OS cryptex merged into the system volume | the hosted macOS is less locked down than a real Mac. With `amfi_get_out_of_my_way` the Sandbox kext turns off its app protection policy (`disabling app protection policy because amfi_get_out_of_my_way is set` at boot), so TCC's file protections are off: any process reads `~/Documents`, `~/Desktop`, `~/Downloads` and `~/Library/Mail` without a prompt, the kernel never asks `tccd` for them, and an app that asks for these folders sees them stay undecided. State this in the service's documentation (`docs/production.md` §3) |
 | The keystore is fresh at every boot | FileVault-style data protection does not persist across reboots |

@@ -129,7 +129,8 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    takes a kit of the built kernel and kexts and macOS 27.3's kernelcache, read from Apple's IPSW
    ([docs/free-kc.md](docs/free-kc.md)).
 3. `scripts/mk-macvm-disk.sh` (on the Mac): turns a macOS VM disk made by Apple's installer into the hosted system's disk
-   and copies it into the Linux VM.
+   and copies it into the Linux VM. `tools/mac/prepare.sh` installs that VM too, from Apple's IPSW, and leaves the disk in
+   a directory to carry to another Linux host ([docs/hosted-service.md](docs/hosted-service.md), section 4).
 4. `scripts/vm-install-fki-service.sh` (on the arm64 Linux host, once, then reboot): Linux's `mem=`, and `fki.ko` loaded
    at boot with the carve-out that is the hosted kernel's DRAM (without it the boot stops: `fki: carve-out ... overlaps
    IORESOURCE_SYSTEM_RAM`). Then

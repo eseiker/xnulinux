@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# tools/mac/prepare.sh under macOS's own bash and tar (scripts.yml runs its test on Linux too): with stand-ins for tart and
+# the downloads, and its --check with the system's own tools. Nothing of Apple's is downloaded.
+name: mac-prepare
+on:
+  push:
+    paths: [.github/workflows/mac-prepare.yml, tools/mac/**, tests/scripts/lib.sh, tests/scripts/mac-prepare.test.sh]
+  pull_request:
+    paths: [.github/workflows/mac-prepare.yml, tools/mac/**, tests/scripts/lib.sh, tests/scripts/mac-prepare.test.sh]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: With stand-ins for tart and the downloads
+        run: /bin/bash tests/scripts/mac-prepare.test.sh
+      - name: --check with the system's own tools
+        run: |
+          s=0; /bin/bash tools/mac/prepare.sh --check --out "$HOME/out" 2>&1 | tee out.txt || s=$?
+          grep 'the hosted system.s macOS: 27.3' out.txt; grep 'GB free' out.txt
+          grep 'which Linux does not read as it is' out.txt     # APFS, by diskutil's and plutil's answers
+          grep -E 'nothing was changed|not on this Mac as it is' out.txt; test ! -e "$HOME/xnulinux-mac"
