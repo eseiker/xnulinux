@@ -60,6 +60,12 @@ with two fingers on it the right button, as is a tap of two fingers (off the pad
 of travel, no press). The input devices stay open while the desktop has the screen (only not
 grabbed): the MacBook's pad refuses an open that comes after the compositor closed it.
 
+The pointer's positions go to XnuInput every 2 ms on the path between the devices' reports, 5 ms behind it: a pad that
+reports less often than the display is refreshed left a dragged window standing still in the frames without a report.
+Two keys tell uneven input from uneven drawing: Ctrl-Alt-G moves the pointer to and fro by itself, evenly, for ten
+seconds (hold a window by its title bar meanwhile), and Ctrl-Alt-R sends the reports as they come, and again smoothed.
+With `--stats SECONDS`, `xnu-vt` says how often the devices reported and how many of macOS's frames had no new position.
+
 With NVIDIA's driver both outputs need `nvidia-drm` loaded with `modeset=1`. The hosted pointer's image is a layer of
 its own that is in neither the dump nor the surfaces: `xnu-vt` draws an arrow where it sent the pointer.
 A wheel scrolls by pixels through XnuInput's scroll service (40 pixels a notch, in the direction macOS's natural scrolling
