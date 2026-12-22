@@ -90,8 +90,8 @@ def check_kit(read, page):
     with read('kc-free.bin') as file:
         collection = check_macho(file, MH_FILESET)
     entries = {name for name, _, _ in collection.entries}
-    # The source-only collection links six of the native kexts with the free-kc kexts.
-    free_native = {native[name] for name in ('XnuCPU', 'XnuDisk', 'XnuDrm', 'XnuChan', 'XnuShm', 'XnuEthernet')}
+    # The source-only collection links seven of the native kexts with the free-kc kexts.
+    free_native = {native[name] for name in ('XnuCPU', 'XnuDisk', 'XnuDrm', 'XnuChan', 'XnuShm', 'XnuBalloon', 'XnuEthernet')}
     if entries != FREE_KC_ENTRIES | free_native:
         differences = sorted(entries ^ (FREE_KC_ENTRIES | free_native))
         raise ValueError(f'kc-free.bin: unexpected fileset entries ({differences})')

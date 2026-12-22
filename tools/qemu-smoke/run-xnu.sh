@@ -5,11 +5,13 @@
 # partition whose /sbin/launchd is launchd.c. XNU boots from that disk and runs launchd at EL0, which prints EL0HELLO
 # lines; each of them must appear at both exception levels when KC's kernel was built for the guest kernel's translation
 # page size (XNU_PAGE), and xnu.ko must refuse it when it was not.
-#   run-xnu.sh KDIR KC 4k|16k WORK [CPUS (1)]        (4k|16k: the XNU_PAGE KC was built with, 4096 or 16384)
+#   run-xnu.sh KDIR KC 4k|16k WORK [CPUS (1) [cma]]  (4k|16k: the XNU_PAGE KC was built with, 4096 or 16384)
+# XNU's memory is a carve-out, which Linux does not have; with cma it is fki.ko's reservation, which Linux has before and
+# after the run, and XnuBalloon is asked to lend 256 MiB of it in between.
 # Needs clang, ld64.lld (LD64 to name it), mkfs.hfsplus, sgdisk and cpio. The init program is built with $CC (default cc).
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd); P=$(cd "$D/../.." && pwd)
-K=$(cd "$1" && pwd); KC=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); KC_GRANULE=$3; W=$4; CPUS=${5:-1}
+K=$(cd "$1" && pwd); KC=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); KC_GRANULE=$3; W=$4; CPUS=${5:-1}; MEMORY=${6:-carve}
 case $KC_GRANULE in 4k|16k) ;; *) echo "the collection's granule: 4k or 16k, not $KC_GRANULE" >&2; exit 1 ;; esac
 LD64=${LD64:-$(command -v ld64.lld || ls /usr/lib/llvm-*/bin/ld64.lld 2>/dev/null | sort -V | tail -1)}
 [ -x "$LD64" ] || { echo "no ld64.lld (LD64=)" >&2; exit 1; }
@@ -33,10 +35,17 @@ truncate -s $((sectors * 512)) "$W/part.img"
 mkfs.hfsplus -J -v smoke "$W/part.img" > /dev/null
 dd if="$W/part.img" of="$W/root/disk.img" bs=512 seek=2048 conv=notrunc status=none
 
-# QEMU's RAM starts at 0x40000000: Linux keeps 3 GiB (mem=3G), the 4 GiB above are fki's carve-out
-xnu_args="mode=3 cpus=$CPUS ram_mb=3072 image=xnu/kc-free.bin disk=/disk.img root_uuid=$uuid boot_uuid=$uuid preboot_uuid=$uuid bootargs=\\\"amfi_get_out_of_my_way=1 -v\\\""
+# QEMU's RAM starts at 0x40000000: Linux keeps 3 GiB (mem=3G), the 4 GiB above are fki's carve-out; or it has all 8, and
+# 5 GiB from the same address are the area fki's reservation is from
+RESERVE_MB=4864
+case $MEMORY in
+  carve) linux_mem=mem=3G; fki_args="carve_base=0x100000000 carve_mb=4096"; more= ;;
+  cma) linux_mem=cma=5G@0x100000000; fki_args="reserve_mb=$RESERVE_MB"; more=" ram_min_mb=2048 balloon_mb=256" ;;
+  *) echo "XNU's memory: cma or nothing, not $MEMORY" >&2; exit 1 ;;
+esac
+xnu_args="mode=3 cpus=$CPUS ram_mb=3072$more image=xnu/kc-free.bin disk=/disk.img root_uuid=$uuid boot_uuid=$uuid preboot_uuid=$uuid bootargs=\\\"amfi_get_out_of_my_way=1 -v\\\""
 ${CC:-cc} -O1 -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -I"$D" \
-  -DPART_OFF="(2048UL * 512)" -DPART_LEN="(${sectors}UL * 512)" -DFKI_ARGS="\"carve_base=0x100000000 carve_mb=4096\"" \
+  -DPART_OFF="(2048UL * 512)" -DPART_LEN="(${sectors}UL * 512)" -DFKI_ARGS="\"$fki_args\"" \
   -DXNU_ARGS="\"$xnu_args\"" -o "$W/root/init" "$D/init-xnu.c"
 cp "$W/fki-ko/fki.ko" "$W/root/fki.ko"; cp "$W/xnu-ko/xnu.ko" "$W/root/xnu.ko"; cp "$KC" "$W/root/lib/firmware/xnu/kc-free.bin"
 (cd "$W/root" && find . | cpio -o -H newc --quiet > "$W/initramfs.cpio")
@@ -48,7 +57,7 @@ for el in 1 2; do
   log="$W/el$el.log"
   timeout 1500 qemu-system-aarch64 -M virt,virtualization=$virt,gic-version=3 -cpu max,pauth-impdef=on -smp 4 -m 8G \
     -nographic -no-reboot -kernel "$K/arch/arm64/boot/Image" -initrd "$W/initramfs.cpio" \
-    -append "console=ttyAMA0 loglevel=7 rdinit=/init mem=3G panic=1 arm64.nolva arm64.nomops nokaslr" < /dev/null |
+    -append "console=ttyAMA0 loglevel=7 rdinit=/init $linux_mem panic=1 arm64.nolva arm64.nomops nokaslr" < /dev/null |
     tr -d '\r' > "$log" || true
   grep -q "All CPU(s) started at EL$el" "$log" || { echo "EL$el: Linux did not start at EL$el"; bad=1; continue; }
   if [ $host != "$KC_GRANULE" ]; then
@@ -62,6 +71,15 @@ for el in 1 2; do
   for l in "hello from XNU user space" "getpid() = 1" "child after fork" "parent reaped child; halting"; do
     if grep -qF "EL0HELLO: $l" "$log"; then echo "EL$el $CPUS CPU(s): $l"; else echo "EL$el $CPUS CPU(s): MISSING: $l"; bad=1; fi
   done
+  if [ $MEMORY = cma ]; then
+    # all of the reservation Linux's before the run and after it, XNU's DRAM from it, and the balloon there
+    n=$(grep -c "^INIT: /sys/module/fki/parameters/lent_mb = $RESERVE_MB\$" "$log" || true)
+    [ "$n" = 2 ] || { echo "EL$el: Linux did not have the whole reservation before and after the run"; bad=1; }
+    grep -q "xnu: contiguous DRAM at phys" "$log" || { echo "EL$el: no DRAM for XNU from the reservation"; bad=1; }
+    grep -q "XnuBalloon: lends the host what it asks for (now 256 MiB)" "$log" || { echo "EL$el: no balloon"; bad=1; }
+    ! grep -qE 'BUG:|WARNING:|Bad page' "$log" || { echo "EL$el: the kernel warned"; grep -m3 -A8 -E 'BUG:|WARNING:|Bad page' "$log"; bad=1; }
+    grep '^INIT: .*_mb = ' "$log" | sed "s/^INIT:/  EL$el/"
+  fi
   grep -E "^fki: xnu: monitor" "$log" | tail -1 | grep -oE "el0exc=[0-9]+ kfaults=[0-9]+" | sed "s/^/  EL$el /" || true
   ! grep -q 'Internal error: Oops' "$log" || { echo "EL$el: kernel oops"; grep -A20 'Internal error: Oops' "$log" | head -30; bad=1; }
 done

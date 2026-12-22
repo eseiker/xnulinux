@@ -9,8 +9,8 @@ them for a pull request that changes what they check.
 | Script | What |
 |---|---|
 | `build-kernel.sh SRC OUT 4k-48\|16k-48\|16k-47` | a minimal guest kernel fki.ko and xnu.ko load on |
-| `run-iface.sh KDIR WORK` | `fki-ko/test/iface` (enter, cpus, mem, window, fault, undef) at EL1 and EL2 |
-| `run-xnu.sh KDIR KC 4k\|16k WORK [CPUS]` | XNU from an HFS+ disk, running `launchd.c` at EL0, at EL1 and EL2; refused when KC's granule is not the guest kernel's |
+| `run-iface.sh KDIR WORK` | `fki-ko/test/iface` (enter, cpus, mem, window, fault, undef) at EL1 and EL2; then `mem` and `lend` on an fki.ko with a reservation (`reserve_mb` of a `cma=` area): lent to Linux, taken back, taken in part where a page in it cannot be moved, unloaded |
+| `run-xnu.sh KDIR KC 4k\|16k WORK [CPUS [cma]]` | XNU from an HFS+ disk, running `launchd.c` at EL0, at EL1 and EL2, in a carve-out or (`cma`) in a reservation that is Linux's before and after; refused when KC's granule is not the guest kernel's |
 
 `kc-free.bin` must come from the same tree as `xnu-ko/` (`LINUX64_ABI_VERSION`): a release's collection is refused by
 a newer `xnu.ko`.

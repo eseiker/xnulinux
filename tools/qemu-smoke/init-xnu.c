@@ -2,7 +2,7 @@
 /*
  * PID 1 of run-xnu.sh's guest. Puts /launchd on the HFS+ partition of /disk.img as sbin/launchd (a loop device at the
  * partition's offset, Linux's hfsplus mounted with force: the volume is journaled), then loads fki.ko and xnu.ko, which
- * boots XNU from that disk and returns when the hosted system ends.
+ * boots XNU from that disk and returns when the hosted system ends; then whose the memory is, xnu.ko unloaded.
  * Built with PART_OFF and PART_LEN (bytes), FKI_ARGS and XNU_ARGS (module parameters).
  */
 #include "sys.h"
@@ -52,11 +52,18 @@ void _start(void)
 	long r;
 
 	init_console();
+	sc(SYS_mkdirat, AT_FDCWD, (long)"/sys", 0755, 0, 0);
+	sc(SYS_mount, (long)"sysfs", (long)"/sys", (long)"sysfs", 0, 0);
 	if (put_launchd() == 0) {
 		r = load("/fki.ko", FKI_ARGS);
 		report("fki.ko", r);
-		if (r == 0)
+		if (r == 0) {
+			show("/sys/module/fki/parameters/lent_mb");
 			report("xnu.ko", load("/xnu.ko", XNU_ARGS));
+			show("/sys/module/xnu/parameters/balloon_lent_mb");
+			report("xnu.ko unloaded", unload("xnu"));
+			show("/sys/module/fki/parameters/lent_mb");
+		}
 	}
 	power_off();
 }

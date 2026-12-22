@@ -111,6 +111,8 @@ jobs:
           - { layout: 16k-48, kc: 16k, cpus: 2 }
           - { layout: 16k-47, kc: 16k, cpus: 1 }
           - { layout: 16k-47, kc: 16k, cpus: 2 }
+          - { layout: 4k-48, kc: 4k, cpus: 2, memory: cma }
+          - { layout: 16k-47, kc: 16k, cpus: 2, memory: cma }
           - { layout: 16k-48, kc: 4k, cpus: 1 }
           - { layout: 4k-48, kc: 16k, cpus: 1 }
     steps:
@@ -131,11 +133,11 @@ jobs:
           git -C "$RUNNER_TEMP/linux" fetch -q --depth 1 https://github.com/torvalds/linux "$LINUX_REV"
           git -C "$RUNNER_TEMP/linux" checkout -q FETCH_HEAD
           bash tools/qemu-smoke/build-kernel.sh "$RUNNER_TEMP/linux" "$RUNNER_TEMP/k" ${{ matrix.layout }}
-      - name: A ${{ matrix.kc }} hosted XNU at EL1 and EL2 (${{ matrix.cpus }} CPU(s))
-        run: bash tools/qemu-smoke/run-xnu.sh "$RUNNER_TEMP/k" "$RUNNER_TEMP/kc/kc-free.bin" ${{ matrix.kc }} "$RUNNER_TEMP/xnu" ${{ matrix.cpus }}
+      - name: A ${{ matrix.kc }} hosted XNU at EL1 and EL2 (${{ matrix.cpus }} CPU(s)${{ matrix.memory && ', in a reservation' }})
+        run: bash tools/qemu-smoke/run-xnu.sh "$RUNNER_TEMP/k" "$RUNNER_TEMP/kc/kc-free.bin" ${{ matrix.kc }} "$RUNNER_TEMP/xnu" ${{ matrix.cpus }} ${{ matrix.memory }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: xnu-${{ matrix.layout }}-${{ matrix.kc }}-${{ matrix.cpus }}-logs
+          name: xnu-${{ matrix.layout }}-${{ matrix.kc }}-${{ matrix.cpus }}${{ matrix.memory }}-logs
           path: ${{ runner.temp }}/xnu/*.log
           if-no-files-found: ignore
