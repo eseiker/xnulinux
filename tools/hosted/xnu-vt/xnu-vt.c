@@ -960,8 +960,11 @@ static void present_kms(struct named *shown)
     if (is_new(n, *shown))
         __atomic_store_n(&last_change, now, __ATOMIC_RELAXED);
     *shown = n;
-    if (drmModePageFlip(drm, crtc_id, screens[!front].fb_id, DRM_MODE_PAGE_FLIP_EVENT, NULL))
-        die("drmModePageFlip: %s", strerror(errno));
+    /* Busy: the mode set of acquire() is not on the screen yet. It has no event to wait for, as a flip has, and Asahi's
+     * display driver returns from it before; a frame that is there at once comes too early. */
+    for (began = now_us(); drmModePageFlip(drm, crtc_id, screens[!front].fb_id, DRM_MODE_PAGE_FLIP_EVENT, NULL); usleep(200))
+        if (errno != EBUSY || now_us() - began > 1000000)
+            die("drmModePageFlip: %s", strerror(errno));
     front = !front;
     flipping = 1;
     synced = 0;
