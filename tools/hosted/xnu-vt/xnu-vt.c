@@ -529,8 +529,8 @@ static void *present_main(void *arg)
     static const char *rows[ARROW_H + 1];
     /* --stats: microseconds in the window, by where they went */
     uint64_t since = 0, last = 0, longest = 0, t_image = 0, t_wait = 0, t_copy = 0, t_present = 0;
-    unsigned long shown = 0;
-    uint32_t first_seq = 0;
+    unsigned long shown = 0, again = 0, missed = 0;   /* again: the frame shown was the one before; missed: named, never shown */
+    uint32_t first_seq = 0, last_seq = 0;
     (void)arg;
     for (int i = 0; i < ARROW_H; i++)
         rows[i] = arrow[i];
@@ -551,16 +551,21 @@ static void *present_main(void *arg)
             stats_reset = 0;
             since = t0;
             last = longest = t_image = t_wait = t_copy = t_present = shown = 0;
-            vkp_present_us = vkp_fence_us = 0;
-            first_seq = ctl->frame_seq & ~1u;
+            vkp_present_us = vkp_fence_us = again = missed = 0;
+            first_seq = last_seq = ctl->frame_seq & ~1u;
         }
         vkp_frame_begin();
         uint64_t t1 = now_us(), copying = 0;
-        /* a whole frame: unchanged, and no swap taken after it, before the copy and after; after 12 ms, as it is */
+        /* The frame named, as it is: XnuDisplay names a surface once its frame is finished, and the Metal layer changes a
+         * framebuffer's pages in one copy at the end of a later frame, which comes after a newer one is named. Waiting
+         * until no swap was under way as well (frame_submits == frame_serial) missed the vertical sync, as at 120 frames
+         * a second one nearly always is. The framebuffer dump is drawn over where it is: that one is copied again when it
+         * changed meanwhile, and after 12 ms shown as it is. */
+        uint32_t seq;
         for (int tries = 0;; tries++) {
             int final = tries >= 40;
-            uint32_t seq = __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE);
-            if (!final && ((seq & 1) || ctl->frame_submits != ctl->frame_serial)) {
+            seq = __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE);
+            if (!final && (seq & 1)) {
                 waits++;
                 usleep(300);
                 continue;
@@ -572,7 +577,7 @@ static void *present_main(void *arg)
             copying += now_us() - c;
             if (final)
                 forced++;
-            if (final || (__atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE) == seq && ctl->frame_submits == ctl->frame_serial))
+            if (final || v.source || __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE) == seq)
                 break;
             recopies++;
         }
@@ -590,13 +595,20 @@ static void *present_main(void *arg)
                 longest = t3 - last;
             last = t3;
             shown++;
+            uint32_t newer = ((seq & ~1u) - last_seq) / 2;
+            if (!newer)
+                again++;
+            else
+                missed += newer - 1;
+            last_seq = seq & ~1u;
             if (t3 - since >= (uint64_t)stats_s * 1000000) {
                 double secs = (t3 - since) / 1e6, n = shown;
                 uint32_t swaps = ((ctl->frame_seq & ~1u) - first_seq) / 2;
-                fprintf(stderr, "xnu-vt: %.1f s: %lu frames shown (%.1f/s), %u swapped by macOS (%.1f/s), %.1f ms the longest between two; "
-                        "a frame's ms: %.2f for an image, %.2f waiting for a whole frame, %.2f copying, %.2f presenting "
+                fprintf(stderr, "xnu-vt: %.1f s: %lu frames shown (%.1f/s), %u swapped by macOS (%.1f/s), %lu shown again, "
+                        "%lu never shown, %.1f ms the longest between two; "
+                        "a frame's ms: %.2f for an image, %.2f waiting for one, %.2f copying, %.2f presenting "
                         "(%.2f in vkQueuePresentKHR, %.2f waiting for the arrow's pass)\n",
-                        secs, shown, n / secs, swaps, swaps / secs, longest / 1e3, t_image / n / 1e3, t_wait / n / 1e3,
+                        secs, shown, n / secs, swaps, swaps / secs, again, missed, longest / 1e3, t_image / n / 1e3, t_wait / n / 1e3,
                         t_copy / n / 1e3, t_present / n / 1e3, vkp_present_us / n / 1e3, vkp_fence_us / n / 1e3);
                 stats_reset = 1;
             }
@@ -705,7 +717,7 @@ static void release(void)
     active = 0;
     fprintf(stderr, "xnu-vt: left the VT: %lu frames drawn, %lu input records\n", frames, records);
     if (gpu)
-        fprintf(stderr, "xnu-vt: %lu surfaces imported, %lu waits for a whole frame, %lu copies made again, %lu frames shown as they were\n",
+        fprintf(stderr, "xnu-vt: %lu surfaces imported, %lu waits for a frame, %lu copies made again, %lu frames shown as they were\n",
                 imported, waits, recopies, forced);
 }
 
