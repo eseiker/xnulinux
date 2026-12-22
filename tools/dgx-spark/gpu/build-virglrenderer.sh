@@ -19,7 +19,7 @@ else
     libepoxy-dev libvulkan-dev libgbm-dev libegl-dev python3-yaml python3-mako >/dev/null
 fi
 # (under another name until it is whole: an error page or a transfer cut short is not the tarball of the next run)
-get() { [ -f "$1" ] || { curl -fsSLo "$1.part" "$2"; mv "$1.part" "$1"; }; }
+get() { [ -f "$1" ] || { curl -fsSL --retry 5 -o "$1.part" "$2"; mv "$1.part" "$1"; }; }
 get virglrenderer-$V.tar.gz $G/virglrenderer/-/archive/$V/virglrenderer-$V.tar.gz
 get venus-protocol-$PROTO.tar.gz $G/venus-protocol/-/archive/v$PROTO/venus-protocol-v$PROTO.tar.gz
 rm -rf src && mkdir -p src/subprojects/venus-protocol-$PROTO && tar -C src --strip-components=1 -xf virglrenderer-$V.tar.gz
