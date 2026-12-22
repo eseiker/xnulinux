@@ -14,6 +14,7 @@ concurrency:
 jobs:
   ubuntu:
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: DKMS, and the running kernel's headers
@@ -24,6 +25,7 @@ jobs:
         run: sudo bash tools/dkms/test.sh apt
   asahi-el10:
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
     container: quay.io/centos/centos:stream10
     steps:
       - uses: actions/checkout@v4

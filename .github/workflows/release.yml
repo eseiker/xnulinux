@@ -17,9 +17,17 @@ jobs:
   metal-bundle:
     uses: ./.github/workflows/metal-plugin.yml
 
+  # the kernel for each page size of the Linux it runs in
   apple-kc-kit:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
+    strategy:
+      matrix:
+        include:
+          - { name: apple-kc-kit, page: 4096 }
+          - { name: apple-kc-kit-16k, page: 16384 }
+    env:
+      XNU_PAGE: ${{ matrix.page }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,13 +63,13 @@ jobs:
           install -Dm644 scripts/kclink/macho.py "$kit/scripts/kclink/macho.py"
           install -Dm755 scripts/kc-amfi-platform.py "$kit/scripts/kc-amfi-platform.py"
           tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
-            -cf "$RUNNER_TEMP/apple-kc-kit.tar" -C "$RUNNER_TEMP" apple-kc-kit
-          python3 scripts/check-release-archive.py "$RUNNER_TEMP/apple-kc-kit.tar"
-          gzip -n "$RUNNER_TEMP/apple-kc-kit.tar"
+            -cf "$RUNNER_TEMP/${{ matrix.name }}.tar" -C "$RUNNER_TEMP" apple-kc-kit
+          python3 scripts/check-release-archive.py "$RUNNER_TEMP/${{ matrix.name }}.tar"
+          gzip -n "$RUNNER_TEMP/${{ matrix.name }}.tar"
       - uses: actions/upload-artifact@v4
         with:
-          name: apple-kc-kit
-          path: ${{ runner.temp }}/apple-kc-kit.tar.gz
+          name: ${{ matrix.name }}
+          path: ${{ runner.temp }}/${{ matrix.name }}.tar.gz
           if-no-files-found: error
 
   publish:
@@ -81,20 +89,23 @@ jobs:
           path: ${{ runner.temp }}/release
       - uses: actions/download-artifact@v4
         with:
-          name: apple-kc-kit
+          pattern: apple-kc-kit*
+          merge-multiple: true
           path: ${{ runner.temp }}/release
       - name: Check the release archives and write SHA256SUMS
         run: |
           release="$RUNNER_TEMP/release"
-          python3 scripts/check-release-archive.py "$release/XnuCpuMetal.bundle.tar.gz" "$release/apple-kc-kit.tar.gz"
+          python3 scripts/check-release-archive.py "$release/XnuCpuMetal.bundle.tar.gz" "$release/apple-kc-kit.tar.gz" \
+            "$release/apple-kc-kit-16k.tar.gz"
           cd "$release"
-          sha256sum XnuCpuMetal.bundle.tar.gz apple-kc-kit.tar.gz > SHA256SUMS
+          sha256sum XnuCpuMetal.bundle.tar.gz apple-kc-kit.tar.gz apple-kc-kit-16k.tar.gz > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: release-assets
           path: |
             ${{ runner.temp }}/release/XnuCpuMetal.bundle.tar.gz
             ${{ runner.temp }}/release/apple-kc-kit.tar.gz
+            ${{ runner.temp }}/release/apple-kc-kit-16k.tar.gz
             ${{ runner.temp }}/release/SHA256SUMS
           if-no-files-found: error
       - name: Publish the GitHub Release assets
@@ -107,7 +118,7 @@ jobs:
             refs/tags/v*) ;;
             *) echo "Publishing requires a workflow run on an existing v* tag" >&2; exit 1 ;;
           esac
-          assets=(XnuCpuMetal.bundle.tar.gz apple-kc-kit.tar.gz SHA256SUMS)
+          assets=(XnuCpuMetal.bundle.tar.gz apple-kc-kit.tar.gz apple-kc-kit-16k.tar.gz SHA256SUMS)
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             existing=$(mktemp -d)
             trap 'rm -rf "$existing"' EXIT
