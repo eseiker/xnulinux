@@ -11,6 +11,17 @@ time). The sections after this one are the record of how it got there. Three thi
 entry, the start and the stop. Nothing is installed into the system: no module in `/lib/modules`, no service, and
 the default boot entry stays as it is.
 
+### First: a hosted XNU with no Apple binary
+
+Before a macOS disk, `host/smoke.sh` boots XNU from the collection without Apple's kexts (16K: the `kc-free-16k`
+artifact of `.github/workflows/qemu-smoke.yml`) and a small HFS+ disk whose only program is a static `launchd`, which
+reaches EL0, forks and halts. It needs no boot entry and no reboot. The build half runs where the compilers are (on an
+image-based host, a container), the run half on the host as root:
+
+    bash tools/asahi/host/smoke.sh build "$K" kc-free.bin ~/xnusmoke     # make, clang, lld, gdisk, hfsplus-tools
+    # a kernel without hfsplus (RHEL's): HFSPLUS_SRC=<fs/hfsplus of its version> builds one for the run
+    sudo bash tools/asahi/host/smoke.sh run ~/xnusmoke                   # CPUS, CPU_LIST (8,9), RAM_MB (2048)
+
 ### What it takes
 
 - The Mac's own Fedora with the 16K kernel, and `kernel-16k-devel` of the same version (unpacked from its RPM is
@@ -26,7 +37,8 @@ the default boot entry stays as it is.
 
 ### The run's directory
 
-Everything of a run is in one directory, `~/xnuvm/host`, beside the disk (`~/xnuvm/mac.img`, `~/xnuvm/mac.conf`).
+Everything of a run is in one directory, `~/xnuvm/host`, beside the disk (`~/xnuvm/mac.img`, `~/xnuvm/mac.conf`;
+`DISK=` for a disk elsewhere: the run's directory needs a filesystem with symbolic links and owners, exFAT has neither).
 The scripts of `host/` are linked into it, and find the rest by where they are:
 
     mkdir -p ~/xnuvm/host/fw/xnu
@@ -42,7 +54,7 @@ The scripts of `host/` are linked into it, and find the rest by where they are:
 |---|---|
 | `fki.ko`, `xnu.ko` | built for the running kernel (`run.sh` refuses another's) |
 | `fw/xnu/kc.bin`, `fw/xnu/trustcache-mac.bin` | read through the kernel's firmware path, which `run.sh` sets and `stop.sh` gives back |
-| `drm/xnudrmd` | for `GPU=auto` only ("The Mac's GPU" below) |
+| `drm/xnudrmd` | the GPU bridge: where it and a render node are there, `run.sh` starts it (`GPU=auto`; `GPU=off` without) ("The Mac's GPU" below) |
 | `run/` | the run's files: `input` (keys and pointer), `fb.raw` (a link to the screen in `/dev/shm`), the keystore, logs |
 
 ### Memory: one boot entry
@@ -53,7 +65,7 @@ once; `boot-once.sh remove` takes it away. A reboot without it is the usual Fedo
 
 | the boot's command line | the hosted system gets | the Mac's GPU in Fedora |
 |---|---|---|
-| `cma=6G@0x10180000000 nokaslr` (the entry `boot-once.sh` makes) | `RESERVE_MB`, 5888 MiB at most | works: Fedora's desktop on it, and `GPU=auto` |
+| `cma=6G@0x10180000000 nokaslr` (the entry `boot-once.sh` makes; any size, e.g. `cma=16G@0x10180000000` on a 32 GB M2 Pro) | `RESERVE_MB`, the area less 256 MiB (5888 of 6 GiB) | works: Fedora's desktop on it, and `GPU=auto` |
 | `mem=6G nokaslr` (`sudo ARGS="mem=6G nokaslr" bash boot-once.sh`) | 6816 MiB, always there | no render node: Fedora's desktop on llvmpipe, no `GPU=auto` |
 | neither | 2 GiB if Linux has them in one piece | works, but a desktop that has run for a while has no such piece |
 
@@ -71,7 +83,7 @@ the same in each case (`view.sh`, below).
 |---|---|---|---|
 | no Metal | nothing | nothing | `sudo bash ~/xnuvm/host/run.sh` |
 | CPU rendering | `/Library/GPUBundles/XnuCpuMetal.bundle` | nothing | the same |
-| the Mac's GPU | the bundle built with the Venus driver, and the file `/Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` | a `cma=` boot, virglrenderer 1.3.0 with the repository's patch, `drm/xnudrmd` | `sudo GPU=auto bash ~/xnuvm/host/run.sh` |
+| the Mac's GPU | the bundle built with the Venus driver | a `cma=` boot, virglrenderer with the repository's patches, `drm/xnudrmd` | `sudo GPU=auto bash ~/xnuvm/host/run.sh` |
 
 - **No Metal.** A disk without the bundle has no Metal device at all. Not run here: every disk had the bundle.
 - **CPU rendering.** The bundle (`gpu/xnu-cpu-metal/README.md`, built on macOS; `scripts/mk-macvm-disk.sh` puts it
@@ -79,11 +91,16 @@ the same in each case (`view.sh`, below).
   hosted system falls back to whenever the bridge is not there, with the GPU's bundle too.
 - **The Mac's GPU.** The hosted Venus driver talks to `xnudrmd` on the host, which hands the commands to
   virglrenderer's render server on Honeykrisp ("Memory without `mem=`, and the GPU" below for what it needed).
-  - virglrenderer, into a prefix of its own (Fedora's package is built without Venus's render server):
+  - virglrenderer, into a prefix of its own (Fedora's package is built without Venus's render server): the commit of its
+    main branch and the Venus protocol that `tools/dgx-spark/gpu/build-virglrenderer.sh` names (`V`, `PROTO`), with every
+    patch of `gpu/venus/virglrenderer-patches`. The release 1.3.0 is too old for the patches, and passes
+    `VK_EXT_shader_tile_image` on to no guest (the point on Honeykrisp below). In a directory with the two unpacked, the
+    protocol as `subprojects/venus-protocol-1.1.3`:
 
-        sudo dnf install meson ninja-build libdrm-devel libepoxy-devel vulkan-headers vulkan-loader-devel
-        cd virglrenderer-1.3.0 && git apply /path/to/xnulinux/gpu/venus/virglrenderer-patches/0002-*.patch
-        meson setup build --prefix ~/xnuvm/host/virgl/prefix -Dvenus=true -Dtests=false && ninja -C build install
+        sudo dnf install meson ninja-build libdrm-devel libepoxy-devel vulkan-headers vulkan-loader-devel python3-mako
+        for p in /path/to/xnulinux/gpu/venus/virglrenderer-patches/*.patch; do patch -p1 < $p; done
+        meson setup build --prefix ~/xnuvm/host/virgl/prefix --buildtype=release --wrap-mode=nodownload -Dvenus=true \
+          -Drender-server-worker=process && ninja -C build install
 
   - `xnudrmd`, against that prefix and finding it at run time:
 
@@ -94,9 +111,18 @@ the same in each case (`view.sh`, below).
         cp gpu/xnu-drm/xnudrmd ~/xnuvm/host/drm/
 
   - On the disk: the bundle with `libvulkan_virtio.dylib` in it (`gpu/venus/build-darwin.sh`, then the bundle's own
-    build) and `gpu/xnu-cpu-metal/patches/metal2vulkan/0009`. In the running system, from its console:
-    `touch /Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` (Honeykrisp orders a tile's reads without saying so
-    in a way the Metal layer knows; without the file WindowServer ends a second after the login).
+    build), and nothing beside it.
+  - Honeykrisp with `gpu/honeykrisp/patches` (Mesa 26.3.1), for `xnudrmd` alone. The desktop is drawn right without it;
+    it is for speed. In a Fedora toolbox, `bash gpu/honeykrisp/build.sh` installs it into `~/xnuvm/host/mesa` and checks
+    that the reads below compile to reads of the tile. `run.sh` points `xnudrmd` at it (`VK_DRIVER_FILES`) when it is
+    there; the desktop's other Vulkan programs keep the system's. WindowServer blends in its shaders over their own
+    read of the target (`[[color(n)]]`). On Fedora's Honeykrisp each such draw ends the render, which stores the target and
+    loads it again: 92 times a frame while a window is dragged on an M2 Pro, 10 ms of the GPU's time where a frame at
+    120 Hz has 8.3. The patch adds `VK_EXT_shader_tile_image`, with which the Metal layer reads the tile and the render
+    goes on: under 6 ms.
+  - Icons drawn while the rendering was wrong stay wrong after it is fixed: the Dock showed them across restarts of
+    the system and of the Dock, and after the IconServices caches under `/private/var/folders` were removed. System
+    Settings → Appearance → Icon & widget style, changed and changed back, draws every icon again.
   - `run.sh` starts `xnudrmd` before `xnu.ko`, on the cores the hosted system does not have, and says
     `xnudrmd: serving virglrenderer (Venus)`; its log is `run/xnudrmd.log`. In the hosted system
     `Virtio-GPU Venus (Apple M1 Pro (G13S C0))` is the device.
@@ -115,8 +141,10 @@ in the hosted console `ifconfig en0 inet 192.168.77.2 netmask 255.255.255.0 up`,
     ~/xnuvm/host/view.sh                         # the screen, keyboard and pointer: as the user, no root
     sudo bash ~/xnuvm/host/stop.sh               # sync in the hosted system, both modules out
 
-`run.sh` takes `CPUS` (2), `CPU_LIST` (`6,7`: Firestorm cores), `RAM_MB`, `BOOTARGS` and `FB_MS` (33: how often the
-screen is written). The desktop is there about a minute after `started`. The screen is 1280x800.
+`run.sh` takes `CPU_LIST` (every CPU, the fastest first; XNU's CPUs give theirs back to Linux while idle, and the
+Blizzard ones are XNU's efficiency cores; `CPU_LIST=6,7` for two Firestorm cores only), `CPUS` (`CPU_LIST`'s count), `RAM_MB`, `BOOTARGS`, `FB_MS` (33: how often the
+screen is written) and `FB_MAX` (3840x2400: the largest mode that may be asked for). The desktop is there about a
+minute after `started`. The screen is 1280x800 until another mode is asked for.
 
 - **The window.** `view.sh` is `tools/hosted/xnu-view.py`: the picture `xnu.ko` writes to `/dev/shm/xnu-fb.raw`,
   scaled to the window, and the window's keys and pointer written to `run/input`. Full screen; F11 changes that, and
@@ -125,6 +153,21 @@ screen is written). The desktop is there about a minute after `started`. The scr
   the keyboard, GNOME's shortcuts go to the hosted system, and the Super key is its Command key; GNOME asks once
   whether the window may. Super+Alt+Left and Super+Alt+Right are not passed on: they give the shortcuts back, and
   are GNOME's own way to the next workspace, so the same keys go from Fedora to macOS and back.
+- **On a VT of its own.** `tools/hosted/xnu-vt` (`docs/display.md`) with `--output gpu` shows the hosted frames
+  through Honeykrisp with no copy on the CPU, at the panel's refresh (120 Hz on an M2 Pro MacBook Pro), the pages
+  imported as fki's dma-buf; `--mode native@2` gives macOS the panel's resolution at twice the density. Start it from
+  the desktop (the touchpad is opened then) and switch with Fn+Ctrl+Option+F8. The output is the display subsystem's
+  card, not the GPU's (`…406400000.gpu-card` has no KMS), and its number changes between boots:
+
+      sudo xnu-vt --tty /dev/tty8 --card /dev/dri/by-path/platform-soc:display-subsystem-card --output gpu \
+          --mode native@2 --input ~/xnuvm/host/run/input
+
+  Coming back to `--output gpu`'s VT after another VT had the display (the desktop or a text console; the first
+  time on the VT was always right) froze every VT, the kernel still logging: the VT switch waits for xnu-vt, and
+  xnu-vt released the Vulkan display when it left and acquired it again when it came back. It now keeps the display
+  and its swapchain and only drops master, and comes back from the desktop and from a text console alike.
+  `--output kms` did not freeze.
+
 - **The pointer** shown is Fedora's: the hosted cursor is a layer of its own that is not in the picture.
 - **The console** is `/dev/xnu-chan0`, a root shell of the hosted system, the user's after `run.sh`:
   `printf 'sw_vers\n' >> /dev/xnu-chan0`, the answer in the kernel log (`journalctl -k -f`, lines
@@ -132,9 +175,17 @@ screen is written). The desktop is there about a minute after `started`. The scr
 - **Without the window:** `tools/hosted/fb2png.py /dev/shm/xnu-fb.raw 1280 800 out.png` for a picture,
   `tools/hosted/xnu-input.py --file ~/xnuvm/host/run/input click 640 400 type hello` for input.
 - A disk older than the collection (macOS 15 on the 27.2 collection) needs the boot arguments of "A macOS 15 disk on
-  the 27.2 collection" below, which are `run.sh`'s defaults.
+  the 27.2 collection" below: `run.sh` adds them when `mac.conf`'s `MACOS` is older than 27, and leaves them out for
+  a macOS 27 disk, whose frameworks a padded user-client structure (`linux64_uc_pad=1`) does not fit.
 
-Stop the hosted system before the Mac sleeps, reboots or the guest is started: nothing else ends it cleanly.
+`fki.ko` brings up `xnu0`, the hosted system's link, which NetworkManager takes for a network of the host's and reports
+as a failed connection. `run.sh` tells it to leave `xnu0` alone before loading `fki.ko`, until the next boot
+(`/run/NetworkManager/conf.d`); for good, the same `[keyfile]` and `unmanaged-devices=interface-name:xnu0` in
+`/etc/NetworkManager/conf.d/xnulinux.conf`.
+
+Stop the hosted system before the Mac sleeps, reboots or the guest is started: nothing else ends it cleanly. A suspend
+with it running froze the machine on resume, so `run.sh` blocks sleep (`systemd-inhibit`, the lid included) until
+`xnu.ko` is unloaded.
 
 ### In a KVM guest instead
 
@@ -303,9 +354,27 @@ What it took beside the tables:
 - The user address space is 47 bits, as with 4K pages: with the 39 bits of XNU's 16K configuration by itself, nano
   malloc could not reserve its zone (`nano zone abandoned due to inability to reserve vm space`).
 
-Not run with 16K pages: `fki-ko/test` and `xnu-ko/test` (the first needs its test modules built on the host as
-well), more than two CPUs, the GPU bridge, a macOS 27 disk, the collection without Apple's kexts (refused:
-`scripts/free-kc` is laid out for 4K pages), and an EL0 host.
+In QEMU (`tools/qemu-smoke`, run by `.github/workflows/qemu-smoke.yml`), with Linux at EL1 and at EL2 on 16K kernels
+of 48 and of 47 bits: `fki-ko/test/iface` (enter, cpus, mem, window, fault, undef) passes, and a 16K kernel with the
+collection without Apple's kexts (`scripts/free-kc`, made at the 16K kernel's link address) boots from an HFS+ disk and
+runs a static `launchd` at EL0 that forks and reaps its child, on one CPU and two. `xnu-ko/test` has 16K cases.
+
+On a second machine, a MacBook Pro with an M2 Pro (32 GB) under an Asahi kernel of an EL10 distribution
+(`7.3.4-0.hs100.el10.aarch64+16k`, 16K pages, 48 bits, Linux at EL2): `fki-ko/test/iface` (enter, cpus, mem,
+window, fault, undef) passes, and `host/smoke.sh` with the collection without Apple's kexts runs `launchd` at EL0 on
+one CPU (Linux's CPU 8), to its fork, wait4 and halt.
+
+On the same M2 Pro, a macOS 27.3 (`26C62`) disk from `scripts/mk-macvm-disk.sh` with the collection linked from
+27.3's kernelcache, from `host/run.sh` with `DISK=` on a USB drive, `CPUS=2 CPU_LIST=8,9 RESERVE_MB=0 RAM_MB=3072` (no
+`cma=` reservation: XNU's DRAM asked of Linux when `xnu.ko` loads): the desktop, rendered on the hosted CPUs, slowly.
+watchdogd stops itself on a trap (`brk #1`, SIGTRAP) a few seconds in, every run, and launchd starts it to panic the
+system when it exits: `run.sh` gives a macOS 27 disk `panic_on_crash_disabled=1`. Why watchdogd stops is open.
+
+Then the same disk with a `cma=` reservation, every CPU of the M2 Pro and its GPU ("The Mac's GPU" above, with the
+patched Honeykrisp), shown by `xnu-vt --output gpu --mode native@2` at 3024x1964 and 120 Hz: a large Safari window moved
+evenly to and fro is at a new place in 489 of the 493 frames shown, and a frame takes the GPU under 6 ms.
+
+Not run with 16K pages: a 47-bit 16K kernel on hardware, and an EL0 host.
 
 ## Linux at EL2
 
@@ -365,23 +434,17 @@ only, which `fki.ko reserve_mb=5888` takes whole when it loads (after `drop_cach
 try: Linux has pages of its own there by then). `fki_contig_alloc` hands the reservation out from its first 32 MiB
 boundary, which CMA does not align to. The GPU driver is up beside the hosted system, which has 5.7 GiB.
 
-With that, `xnudrmd` on virglrenderer (1.3.0 built with `gpu/venus/virglrenderer-patches/0002`; Fedora's package is
-without it) serves the Mac's GPU (Honeykrisp) to the hosted Venus driver, `GPU=auto`: WindowServer draws the login
+With that, `xnudrmd` on virglrenderer serves the Mac's GPU (Honeykrisp) to the hosted Venus driver, `GPU=auto`: WindowServer draws the login
 window with its picture on `Virtio-GPU Venus (Apple M1 Pro (G13S C0))`. `xnudrmd` took the host's pages for 4 KiB
 ones when it listed a mapping's physical ranges (fki answers one address a page of the host's): every client's first
 mapping came out as 36 ranges of which 27 were not addresses, and the hosted driver's `vkCreateInstance` failed
-(`Venus backend open failed (device open: OutOfMemory(Host))`, then lavapipe). 
+(`Venus backend open failed (device open: OutOfMemory(Host))`, then lavapipe).
 
-WindowServer then ended a second after the login (and the system waited at the login window): its first pipeline of
-a session blends into an extended-range attachment, which the Metal layer computes in the function over its own read
-of the attachment and builds only where that read is ordered, by the pixel interlock or rasterization-order color
-attachment access (`newRenderPSO failed ... Unsupported { feature: FramebufferFetch, needs: AnyOf(...)`, then Core
-Animation's `Metal failed to build render pipeline`). Honeykrisp has neither, and has
-`dynamicRenderingLocalRead`. `gpu/xnu-cpu-metal/patches/metal2vulkan/0009` takes such a device for one that orders
-the read when `METAL2VULKAN_TILE_ORDERED_INPUTS=1`, which the plugin sets where the file
-`/Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` exists. With it the login goes through and the desktop is drawn
-on the GPU (17 clients of `xnudrmd`, a render process each). Whether the GPU orders the overlapping fragments of one
-draw was not tested, nor how fast any of it is; the desktop picture is the plain yellow of the CPU renderer's runs.
+WindowServer blends in its shaders over their own read of the target, an extended-range one at its login. Honeykrisp has
+neither the pixel interlock nor rasterization-order attachment access; metal2vulkan reads the target there through the
+attachment feedback loop, with a barrier before each such draw, and with `gpu/honeykrisp/patches` from the tile. Icons
+that an earlier stage without either had drawn broken were kept by the Dock until the icon style was changed and changed
+back.
 
 ## Open
 
