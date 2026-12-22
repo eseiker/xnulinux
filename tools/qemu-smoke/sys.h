@@ -25,6 +25,7 @@ void *memcpy(void *d, const void *s, unsigned long n) { unsigned char *p = d; co
 #define SYS_write 64
 #define SYS_dup3 24
 #define SYS_sync 81
+#define SYS_delete_module 106
 #define SYS_reboot 142
 #define SYS_ioctl 29
 #define SYS_finit_module 273
@@ -61,6 +62,21 @@ static long load(const char *path, const char *args)
 	sc(SYS_close, fd, 0, 0, 0, 0);
 	return r;
 }
+
+/* "INIT: PATH = what it holds" (sysfs: a line) */
+static __attribute__((unused)) void show(const char *path)
+{
+	char b[128];
+	long fd = sc(SYS_openat, AT_FDCWD, (long)path, 0, 0, 0), n;
+
+	if (fd < 0) { report(path, fd); return; }
+	n = sc(SYS_read, fd, (long)b, sizeof(b) - 1, 0, 0);
+	b[n > 0 ? n : 0] = 0;
+	say("INIT: "); say(path); say(" = "); say(b);
+	sc(SYS_close, fd, 0, 0, 0, 0);
+}
+
+static __attribute__((unused)) long unload(const char *name) { return sc(SYS_delete_module, (long)name, 0, 0, 0, 0); }
 
 static void __attribute__((noreturn)) power_off(void)
 {

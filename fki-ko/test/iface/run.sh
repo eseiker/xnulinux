@@ -8,13 +8,15 @@
 # loads and unloads fki.ko itself, with the parameters each group of checks needs, and at the end loads it again with
 # those it found), the kernel's headers (KDIR: /lib/modules/$(uname -r)/build by default), cc, ip, losetup. It runs as
 # the user and asks sudo itself: sudo before it would drop KDIR.
-#   run.sh            every group but the last
+#   run.sh            every group but the last two
 #   run.sh NAME...    only these: enter clock idle cpus mem window fault fp file blob net netq netwake chan shm unload
-#                     reload cpulist cpulist-bad reserve carve carve-hole
+#                     reload cpulist cpulist-bad reserve carve carve-hole lend
 # On a host that cannot build (an image-based system, whose compilers are in a container that may not load modules:
 # SELinux denies module_load to a container's spc_t), the two halves apart:
 #   run.sh --build DIR            the test module and the helpers into DIR, where the kernel tree and cc are
 #   BUILT=DIR run.sh [NAME...]    the checks with those, as root on the host (insmod, ip, losetup, dmesg; no compiler)
+# lend asks Linux for all the memory it has free, to find a page of its own in the reservation: by name too. It needs a CMA
+# area with 160 MiB free.
 # The helpers are dynamically linked: built in a container of the host's own distribution, they run on it.
 # carve-hole loads fki.ko with a carve-out where the machine has no memory at all. An fki.ko that does not refuse that
 # one maps it, and the machine stops at the first access: ask for it by name, where that can be afforded.
@@ -35,7 +37,7 @@ fi
 was=no
 if [ -z "$build" ] && [ -d /sys/module/fki ]; then		# as it was loaded: put back at the end
   was=
-  for f in /sys/module/fki/parameters/*; do v=$(tr -d '\n' < "$f"); [ -z "$v" ] || [ "$v" = 0 ] || was="$was ${f##*/}=$v"; done
+  for f in /sys/module/fki/parameters/*; do case $f in */reserved_mb|*/lent_mb) continue ;; esac; v=$(tr -d '\n' < "$f"); [ -z "$v" ] || [ "$v" = 0 ] || was="$was ${f##*/}=$v"; done
 fi
 
 W=$(mktemp -d) || exit 2
@@ -197,6 +199,9 @@ for t in $all; do
     mark reserve; load reserve_mb=1048576
     since | grep '^fki: .*reserved' | sed 's/^/  /'
     since | grep -q 'NOT reserved'; line $? "reserve_mb=1048576 (more than there is): fki.ko loads and says so";;
+  lend)		# the reservation is Linux's while no foreign kernel has it, but for what Linux cannot move
+    [ "$(cma)" -ge 163840 ] 2>/dev/null || { echo "  skipped: this kernel has no CMA area with 160 MiB free (cma=)"; continue; }
+    load reserve_mb=160; mod lend resv=160;;
   carve)	# a carve-out that is Linux's own memory: refused, not mapped
     ram=$($S awk -F'[- ]' '/System RAM/ { print $1; exit }' /proc/iomem)
     base=$(printf '%#x' $(( (0x$ram + 0x4000000) & ~0x1fffff )))

@@ -90,15 +90,20 @@ int fki_random_wait(void);
 /*
  * Physically contiguous memory with real physical addresses (for a foreign kernel whose own page tables
  * the hardware walks). va is a kernel linear-map address (RW, not executable). size rounds up to a power of two.
+ *
+ * On a host where memory is reserved for it (reserve_mb), Linux has that memory while no foreign kernel does, and its
+ * pages are moved out here: this can take seconds, and -EBUSY says some could not be. fki_contig_alloc_min() then gives
+ * the largest piece there is, where that is min bytes or more: r->size says how much. (Elsewhere it is all or nothing.)
  */
 int fki_contig_alloc(unsigned long size, struct fki_region *r);
+int fki_contig_alloc_min(unsigned long min, unsigned long size, struct fki_region *r);
 void fki_contig_free(struct fki_region *r);
 /*
  * The foreign kernel's memory lent to Linux while it does not need it (a balloon). fki_mem_give() gives Linux the whole
  * pages at physical address pa, which the foreign kernel does not touch until fki_mem_take() gives the same pages back.
  * Only memory of the reservation (fki_contig_alloc's on a host with a CMA area, reserve_mb) can be lent: its pages go to
  * the CMA area, where Linux puts only pages it can move, so they can be taken back (Linux's moved out; the pages come
- * back zeroed). fki_contig_free() takes back what is still lent. From inside fki_enter() (Linux runs while they work).
+ * back zeroed). What is still lent at fki_contig_free() stays Linux's. From inside fki_enter() (Linux runs while they work).
  * 0, -EINVAL (not whole pages; to give: some lent already; to take: some not lent), -EFAULT (not the foreign kernel's
  * memory), -EOPNOTSUPP (not the reservation's, or this kernel cannot take pages back), -EBUSY (a host service holds one
  * of the pages; to take: Linux cannot move one of them now, try again later).

@@ -27,7 +27,7 @@
 #include "fki.h"
 
 static char *t = "", *path = "", *dev = "", *blob = "";
-static unsigned long n, devn, pending, send, resv, rounds = 20000;
+static unsigned long n, devn, pending, send, resv, leave, rounds = 20000;
 static long want;
 static int cpus[NR_CPUS], cpus_n;	/* fki's cpu_list, when it was loaded with one */
 module_param(t, charp, 0);
@@ -39,6 +39,7 @@ module_param(devn, ulong, 0);
 module_param(pending, ulong, 0);
 module_param(send, ulong, 0);
 module_param(resv, ulong, 0);
+module_param(leave, ulong, 0);
 module_param(rounds, ulong, 0);
 module_param(want, long, 0);
 module_param_array(cpus, int, &cpus_n, 0);
@@ -912,6 +913,132 @@ static void t_mem(void)
 		fki_contig_free(&c);
 }
 
+/* ---- the reservation lent to Linux and taken back ---- */
+
+/* An fki parameter's number, as a process reads it; -1 when it cannot be read */
+static long fki_param(const char *name)
+{
+	char p[64], buf[24] = "";
+	struct file *f;
+	long v = -1;
+	loff_t pos = 0;
+
+	snprintf(p, sizeof(p), "/sys/module/fki/parameters/%s", name);
+	f = filp_open(p, O_RDONLY, 0);
+	if (IS_ERR(f))
+		return -1;
+	if (kernel_read(f, buf, sizeof(buf) - 1, &pos) <= 0 || kstrtol(strim(buf), 10, &v))
+		v = -1;
+	filp_close(f, NULL);
+	return v;
+}
+
+/*
+ * A page of Linux's own in [from, to) of physical memory, which Linux cannot move (it is on no list and in no mapping,
+ * and has a holder): movable pages are asked for until one is from there, and the others given back.
+ */
+static struct page *page_in(phys_addr_t from, phys_addr_t to)
+{
+	struct page *pg, *next, *hit = NULL;
+	LIST_HEAD(others);
+
+	while (!hit && (pg = alloc_page(GFP_HIGHUSER_MOVABLE | __GFP_NORETRY | __GFP_NOWARN))) {
+		if (page_to_phys(pg) >= from && page_to_phys(pg) < to)
+			hit = pg;
+		else
+			list_add(&pg->lru, &others);
+	}
+	list_for_each_entry_safe(pg, next, &others, lru) {
+		list_del(&pg->lru);
+		__free_page(pg);
+	}
+	return hit;
+}
+
+struct mem_call { fki_u64 pa, len; int take; };
+static long mem_fn(void *p)
+{
+	struct mem_call *c = p;
+
+	return c->take ? fki_mem_take(c->pa, c->len) : fki_mem_give(c->pa, c->len);
+}
+static long mem_call(fki_u64 pa, fki_u64 len, int take)
+{
+	struct mem_call c = { pa, len, take };
+
+	return in_foreign(mem_fn, &c, NULL);
+}
+
+/*
+ * fki.ko was loaded with reserve_mb=resv, 128 or more: Linux has all of it while the foreign kernel has none, a page Linux
+ * cannot move in the second of its 32 MiB chunks costs that one and what is on its shorter side, and what the foreign kernel lends of its
+ * part comes back zeroed. (What is below the reservation's first block boundary no foreign kernel gets: rest.) leave=1: that page stays, for the unload of fki.ko after it.
+ */
+static void t_lend(void)
+{
+	struct fki_region c = {}, d = {};
+	unsigned long size, chunk = 32 << 20, rest, before, after;
+	struct page *pg;
+	fki_u64 base;
+	long r[6];
+	int err;
+
+	CHECK(fki_param("reserved_mb") == resv && fki_param("lent_mb") == resv, "fki.ko has %ld MiB reserved, and Linux has %ld of them", fki_param("reserved_mb"),
+	      fki_param("lent_mb"));
+	err = fki_contig_alloc_min(2 << 20, resv << 20, &c);
+	size = c.size;
+	rest = resv - (size >> 20);
+	CHECK(!err && rest < 32 && !memchr_inv(c.va, 0, c.size) && fki_param("lent_mb") == rest, "all of it = %d: %lu MiB, zeroed; Linux has %ld MiB", err, size >> 20,
+	      fki_param("lent_mb"));
+	if (err)
+		return;
+	base = c.pa;
+	memset(c.va, 0xa5, c.size);
+	r[0] = mem_call(base + chunk, 4 << 20, 0);
+	r[1] = mem_call(base + chunk, PAGE_SIZE, 0);
+	r[2] = fki_param("lent_mb");
+	r[3] = mem_call(base + chunk + (4 << 20), PAGE_SIZE, 1);
+	r[4] = mem_call(base + chunk, 4 << 20, 1);
+	r[5] = mem_call(base + size, PAGE_SIZE, 0);
+	CHECK(!r[0] && r[1] == -EINVAL && r[2] == rest + 4 && r[3] == -EINVAL && !r[4] && r[5] == -EFAULT && !memchr_inv(c.va + chunk, 0, 4 << 20) &&
+	      !memchr_inv(c.va, 0xa5, chunk),
+	      "4 MiB lent = %ld, a page of them again = %ld (Linux has %ld MiB), one that is not lent back = %ld, the 4 MiB back = %ld, zeroed; one past the end lent = %ld",
+	      r[0], r[1], r[2], r[3], r[4], r[5]);
+	r[0] = mem_call(base, 2 << 20, 0);
+	fki_contig_free(&c);
+	CHECK(!r[0] && fki_param("lent_mb") == resv, "freed with 2 MiB lent (%ld): Linux has %ld MiB", r[0], fki_param("lent_mb"));
+
+	before = ALIGN(base + 1, chunk) - base;	/* what is below the second chunk, and above it */
+	after = size - before - chunk;
+	pg = page_in(base + before, base + before + chunk);
+	CHECK(pg, "a page of Linux's in the reservation%s", pg ? "" : ": none to be had");
+	if (!pg)
+		return;
+	memset(page_address(pg), 0x5a, PAGE_SIZE);
+	err = fki_contig_alloc(size, &c);
+	CHECK(err == -EBUSY && fki_param("lent_mb") == resv, "all of it, with that page there = %d; Linux has %ld MiB", err, fki_param("lent_mb"));
+	err = fki_contig_alloc_min(max(before, after) + (2 << 20), size, &c);
+	CHECK(err == -EBUSY, "%lu MiB or more of it = %d", (max(before, after) >> 20) + 2, err);
+	err = fki_contig_alloc_min(2 << 20, size, &c);
+	CHECK(!err && c.pa == (after > before ? base + before + chunk : base) && c.size == max(before, after) && !memchr_inv(c.va, 0, c.size) &&
+	      fki_param("lent_mb") == resv - (c.size >> 20), "2 MiB or more of it = %d: %llu MiB from %llu MiB on, zeroed; Linux has %ld MiB", err, c.size >> 20,
+	      (c.pa - base) >> 20, fki_param("lent_mb"));
+	if (!err) {
+		int e2 = mem_call(page_to_phys(pg), PAGE_SIZE, 1);
+
+		CHECK(e2 == -EFAULT, "that page, which is not in it, taken = %d", e2);
+		fki_contig_free(&c);
+	}
+	CHECK(!memchr_inv(page_address(pg), 0x5a, PAGE_SIZE), "that page is as it was");
+	if (leave)
+		return;
+	__free_page(pg);
+	err = fki_contig_alloc(size, &d);
+	CHECK(!err && d.pa == base && !memchr_inv(d.va, 0, d.size), "all of it, once that page is free = %d, zeroed", err);
+	if (!err)
+		fki_contig_free(&d);
+}
+
 /* fki.ko was loaded with a carve-out (carve_base=, carve_mb=) that run.sh chose to be refused: want is the error */
 static void t_carve(void)
 {
@@ -1083,7 +1210,7 @@ static void t_window(void)
 static const struct { const char *name; void (*fn)(void); } tests[] = {
 	{ "enter", t_enter }, { "clock", t_clock }, { "idle", t_idle }, { "cpus", t_cpus }, { "net", t_net }, { "netwake", t_netwake },
 	{ "chan", t_chan }, { "shm", t_shm },
-	{ "file", t_file }, { "blob", t_blob }, { "mem", t_mem }, { "carve", t_carve }, { "fault", t_fault }, { "undef", t_undef }, { "window", t_window }, { "fp", t_fp },
+	{ "file", t_file }, { "blob", t_blob }, { "mem", t_mem }, { "lend", t_lend }, { "carve", t_carve }, { "fault", t_fault }, { "undef", t_undef }, { "window", t_window }, { "fp", t_fp },
 };
 
 static int __init ifacetest_init(void)

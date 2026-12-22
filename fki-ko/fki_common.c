@@ -85,7 +85,22 @@ EXPORT_SYMBOL(fki_random_wait);
 
 static int cpu_list[NR_CPUS];
 static int cpu_list_n;
-module_param_array(cpu_list, int, &cpu_list_n, 0444);
+/* Written again while no foreign kernel is loaded and no process has a device of fki's open: fki.ko may be there from the boot on. */
+static int cpu_list_set(const char *val, const struct kernel_param *kp)
+{
+	if (THIS_MODULE->state == MODULE_STATE_LIVE && module_refcount(THIS_MODULE))
+		return -EBUSY;
+	return param_array_ops.set(val, kp);
+}
+static int cpu_list_get(char *buf, const struct kernel_param *kp)
+{
+	return param_array_ops.get(buf, kp);
+}
+static const struct kernel_param_ops cpu_list_ops = { .set = cpu_list_set, .get = cpu_list_get };
+static struct kparam_array cpu_list_arr = {
+	.max = NR_CPUS, .elemsize = sizeof(int), .num = &cpu_list_n, .ops = &param_ops_int, .elem = cpu_list,
+};
+module_param_cb(cpu_list, &cpu_list_ops, &cpu_list_arr, 0644);
 
 int fki_cpu_map(int cpu)
 {

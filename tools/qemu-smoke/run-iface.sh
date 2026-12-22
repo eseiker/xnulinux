@@ -9,6 +9,7 @@ set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd); P=$(cd "$D/../.." && pwd)
 K=$(cd "$1" && pwd); W=$2
 GROUPS_RUN=(enter cpus mem window fault undef)
+RESV_RUN=("t=mem resv=128" "t=lend resv=160" "t=lend resv=160 leave=1")	# with fki.ko reserve_mb=160, each on a fresh load
 rm -rf "$W"; mkdir -p "$W/iface/fki-ko" "$W/root/dev" "$W/root/proc"
 cp -r "$P/fki-ko" "$W/"
 cp "$P"/fki-ko/test/iface/{main.c,asm.S,Makefile} "$W/iface/"; cp "$P/fki-ko/fki.h" "$W/iface/fki-ko/"
@@ -16,7 +17,7 @@ make -s -C "$K" M="$W/fki-ko" KBUILD_MODPOST_WARN=1 modules
 make -s -C "$K" M="$W/iface" KBUILD_EXTRA_SYMBOLS="$W/fki-ko/Module.symvers" KBUILD_MODPOST_WARN=1 modules
 list=$(printf '"t=%s",' "${GROUPS_RUN[@]}")
 ${CC:-cc} -O1 -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -DGROUPS="${list%,}" -I"$D" \
-  -o "$W/root/init" "$D/init-iface.c"
+  -DRESV='"reserve_mb=160"' -DRESV_GROUPS="$(printf '"%s",' "${RESV_RUN[@]}" | sed 's/,$//')" -o "$W/root/init" "$D/init-iface.c"
 cp "$W/fki-ko/fki.ko" "$W/iface/ifacetest.ko" "$W/root/"
 (cd "$W/root" && find . | cpio -o -H newc --quiet > "$W/initramfs.cpio")
 
@@ -28,17 +29,23 @@ for el in 1 2; do
   # memset faults in load_module at any exception level
   timeout 900 qemu-system-aarch64 -M virt,virtualization=$virt,gic-version=3 -cpu max,pauth-impdef=on -smp 4 -m 2G \
     -nographic -no-reboot -kernel "$K/arch/arm64/boot/Image" -initrd "$W/initramfs.cpio" \
-    -append "console=ttyAMA0 loglevel=8 rdinit=/init cma=128M panic=1 arm64.nolva arm64.nomops" < /dev/null |
+    -append "console=ttyAMA0 loglevel=8 rdinit=/init cma=256M@0x50000000 panic=1 arm64.nolva arm64.nomops" < /dev/null |
     tr -d '\r' > "$log" || true
   grep -q "All CPU(s) started at EL$el" "$log" || { echo "EL$el: Linux did not start at EL$el"; bad=1; continue; }
   for g in "${GROUPS_RUN[@]}"; do
-    v=$(grep -E "^ifacetest: $g: (ok|FAIL)$" "$log" | awk '{ print $3 }' || true)
+    v=$(grep -E "^ifacetest: $g: (ok|FAIL)$" "$log" | awk 'NR == 1 { print $3 }' || true)
     if [ "$v" = ok ]; then
       echo "EL$el $g: ok"
     else
       echo "EL$el $g: ${v:-no verdict}"; bad=1
     fi
   done
+  n=$(grep -cE '^ifacetest: (mem|lend): ok$' "$log" || true)
+  if [ "$n" = 4 ]; then echo "EL$el with a reservation: ok"; else echo "EL$el with a reservation: $n of 4 groups of memory ok"; bad=1; fi
+  # (the last unload: the 32 MiB with the page that cannot be moved stay Linux's, and it goes on)
+  if grep -q '^fki: Linux has pages it cannot move in 32 MiB of the reservation' "$log" && grep -q '^INIT: fki.ko unloaded at last = 0$' "$log"; then
+    echo "EL$el unloaded with a page that cannot be moved: ok"; else echo "EL$el unloaded with a page that cannot be moved: no"; bad=1; fi
+  ! grep -qE 'BUG:|WARNING:|Bad page' "$log" || { echo "EL$el: the kernel warned"; grep -m3 -A8 -E 'BUG:|WARNING:|Bad page' "$log"; bad=1; }
   grep -E '^ifacetest: (FAIL|L1\[)' "$log" | sed "s/^/  EL$el /" || true
   ! grep -q 'Internal error: Oops' "$log" || { echo "EL$el: kernel oops"; grep -A20 'Internal error: Oops' "$log" | head -30; bad=1; }
 done
