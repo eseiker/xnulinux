@@ -60,6 +60,12 @@ with two fingers on it the right button, as is a tap of two fingers (off the pad
 of travel, no press). The input devices stay open while the desktop has the screen (only not
 grabbed): the MacBook's pad refuses an open that comes after the compositor closed it.
 
+An Apple keyboard has its own modifiers on the VT: what `hid_apple` was told to swap for the desktop (`swap_fn_leftctrl`,
+`swap_opt_cmd`, `swap_ctrl_cmd`) is written 0 when the VT is entered and written back when it is left or `xnu-vt` ends,
+each time once every key is up. So the chord that leaves is Ctrl-Option-F<n> as the keys are printed, whatever it is on
+the desktop. An `xnu-vt` that was killed (`SIGKILL`) on the VT leaves the swaps off: write them to
+`/sys/module/hid_apple/parameters` again. A swap made elsewhere (keyd, a udev hwdb) is not undone.
+
 With NVIDIA's driver both outputs need `nvidia-drm` loaded with `modeset=1`. The hosted pointer's image is a layer of
 its own that is in neither the dump nor the surfaces: `xnu-vt` draws an arrow where it sent the pointer.
 A wheel scrolls by pixels through XnuInput's scroll service (40 pixels a notch, in the direction macOS's natural scrolling

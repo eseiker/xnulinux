@@ -8,7 +8,8 @@
  * kms copies xnu.ko's fb_dump into a dumb buffer; gpu shows each frame from the hosted system's own memory (xnu-vt-vk.c).
  * --mode asks xnu.ko for a display mode when the VT is entered. The hosted pointer image is not in the frame: an arrow is
  * drawn where the pointer was sent. --stats (gpu) says every SECONDS on the VT how many frames were shown and how many
- * macOS swapped, the longest time between two shown, and where a frame's time went.
+ * macOS swapped, the longest time between two shown, and where a frame's time went. While the VT is the active one an
+ * Apple keyboard's modifiers are where it has them printed, whatever hid_apple was told to swap for the desktop.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -59,7 +60,7 @@ struct rec { uint16_t type, code; int32_t value; } __attribute__((packed));
  * pressed: whether it pressed the pad. */
 struct dev {
     int fd; char name[24]; int abs_min[2], abs_max[2], hires[2];
-    int touchpad, res[2], last[2], have[2], fingers, button, most, pressed;
+    int keyboard, touchpad, res[2], last[2], have[2], fingers, button, most, pressed;
     double scroll[2], touch, travel;
 };
 
@@ -183,7 +184,7 @@ static void open_devices(void)
             continue;
         }
         struct dev *v = &devs[ndev];
-        *v = (struct dev){.fd = fd, .touchpad = touchpad};
+        *v = (struct dev){.fd = fd, .keyboard = keyboard, .touchpad = touchpad};
         strcpy(v->name, e->d_name);
         v->hires[0] = BIT(rel, REL_WHEEL_HI_RES);
         v->hires[1] = BIT(rel, REL_HWHEEL_HI_RES);
@@ -224,6 +225,59 @@ static void grab_devices(int on)
         devs[kept++] = devs[i];
     }
     ndev = kept;
+}
+
+/* The modifiers hid_apple swaps for the desktop (fn and left Control, Option and Command) are not swapped on the VT:
+ * macOS expects an Apple keyboard's own. The driver is told so, and the keys are not swapped back here, because it also
+ * turns fn with a key into another one (fn-left into Home), by the key that is fn to it. */
+#ifndef HID_APPLE
+#define HID_APPLE "/sys/module/hid_apple/parameters/"
+#endif
+static struct { const char *path; char desktop[16]; } swaps[] = {
+    {HID_APPLE "swap_fn_leftctrl", ""}, {HID_APPLE "swap_opt_cmd", ""}, {HID_APPLE "swap_ctrl_cmd", ""},
+};
+static int swaps_off;
+
+/* off: what the desktop has is kept, and 0 written; else it is written back. */
+static void set_swaps(int off)
+{
+    for (size_t i = 0; i < sizeof swaps / sizeof swaps[0]; i++) {
+        int fd = open(swaps[i].path, O_RDWR | O_CLOEXEC);
+        if (fd < 0 && errno == ENOENT)   /* no Apple keyboard's driver, or one without this swap */
+            continue;
+        ssize_t n = 0;
+        if (fd >= 0 && off && (n = read(fd, swaps[i].desktop, sizeof swaps[i].desktop - 1)) > 0)
+            swaps[i].desktop[n] = 0;
+        const char *value = off ? "0" : swaps[i].desktop;
+        if (fd < 0 || n < 0 || (*value && pwrite(fd, value, strlen(value), 0) < 0))
+            fprintf(stderr, "xnu-vt: %s: %s: its keys stay as they are\n", swaps[i].path, strerror(errno));
+        if (fd >= 0)
+            close(fd);
+    }
+    swaps_off = off;
+}
+
+static void restore_swaps(void)
+{
+    if (swaps_off)
+        set_swaps(0);
+}
+
+/* The swaps follow the VT once no key is down (the chord that switched VTs is, at first): a key pressed as one and let
+ * go as another would stay down for whoever reads the keyboard next. */
+static void follow_swaps(void)
+{
+    if (swaps_off == active)
+        return;
+    for (int i = 0; i < ndev; i++) {
+        uint8_t down[KEY_MAX / 8 + 1] = {0};
+        if (!devs[i].keyboard || ioctl(devs[i].fd, EVIOCGKEY(sizeof down), down) < 0)   /* (unplugged: none are) */
+            continue;
+        for (size_t b = 0; b < sizeof down; b++)
+            if (down[b])
+                return;
+    }
+    set_swaps(active);
 }
 
 static void pointer(void)
@@ -931,6 +985,7 @@ int main(int argc, char **argv)
         ioctl(tty, VT_SETMODE, &process))
         die("%s: taking the VT: %s", ttypath, strerror(errno));
     atexit(leave_tty);
+    atexit(restore_swaps);
     struct vt_stat state;
     if (ioctl(tty, VT_GETSTATE, &state))
         die("VT_GETSTATE: %s", strerror(errno));
@@ -996,6 +1051,7 @@ int main(int argc, char **argv)
             uint64_t ticks;
             if (read(tfd, &ticks, sizeof ticks) != sizeof ticks)
                 die("timerfd: %s", strerror(errno));
+            follow_swaps();
             static unsigned since_scan;
             if (active && (since_scan += ticks) >= (unsigned)fps) {
                 since_scan = 0;
