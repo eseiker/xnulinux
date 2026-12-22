@@ -8,7 +8,9 @@
 #   CPU_LIST (every CPU, the fastest first: XNU boots on the first), CPUS (CPU_LIST's count), RAM_MB, BOOTARGS.
 #   XNU's CPU gives its Linux CPU back while it is idle, or preempted in user code, and at least every 2 ms in its
 #   kernel (docs/smp.md), so the host keeps what the hosted system does not use. CPU_LIST=6,7 CPUS=2: two cores only
-#   RESERVE_MB (on a cma= boot, the area less 256 MiB: 5888 of cma=6G; 0: none)
+#   RESERVE_MB (on a cma= boot, what fki.ko has reserved since the boot, else the area less 256 MiB: 5888 of cma=6G; 0: none)
+#   RAM_MIN_MB (4096, or RAM_MB where that is less) with a reservation: Linux has that memory until now, and where it has
+#              pages there that cannot be moved, the hosted system starts with the largest piece, down to this much
 #   DISK (../mac.img): the disk elsewhere, e.g. on a drive whose filesystem cannot hold this directory's links
 #   GPU (auto where drm/xnudrmd and a render node are there; off: the hosted system renders on its CPUs) the GPU
 #              bridge: drm/xnudrmd on the host's render node
@@ -21,7 +23,8 @@
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for fb2png.py and xnu-stream.py
 #   FB_MAX (3840x2400) the largest display mode xnu-vt --mode or fb_mode may ask for (a MacBook's panel: native@2)
 # The hosted system's memory, by what this boot's command line has (boot-once.sh):
-#   cma=6G@0x10180000000  fki.ko takes RESERVE_MB (5888) of that area when it loads; the Mac's GPU driver stays up.
+#   cma=6G@0x10180000000  fki.ko takes RESERVE_MB (5888) of that area when it loads, at boot (boot-once.sh) or here, and
+#                         lends it to Linux until xnu.ko starts and after it ends; the Mac's GPU driver stays up.
 #                         Any size does (cma=16G@...: 16128): Linux uses what the hosted system does not, for pages it can move
 #   mem=6G                the stretch of RAM Linux left out, as fki's carve-out; the Mac's GPU driver does not come up
 #   neither               2 GiB asked of Linux in one piece, which a desktop that has run for a while does not have
@@ -89,8 +92,11 @@ CMA_MB=$(( $(awk '/^CmaTotal:/ {print $2}' /proc/meminfo) / 1024 ))
 if grep -qE '(^| )cma=' /proc/cmdline && [ "$CMA_MB" -ge 2048 ] && [ "${RESERVE_MB:-}" != 0 ]; then
   # fki.ko takes the area when it loads: all of it but 256 MiB, which stays the drivers' (DMA). RESERVE_MB=0: no
   # reservation, XNU's DRAM asked of Linux in one piece when xnu.ko loads (RAM_MB, as on a boot without cma=)
-  RESERVE_MB=${RESERVE_MB:-$(( (CMA_MB - 256) / 2 * 2 ))}
+  HAVE=$(fki_param reserved_mb)
+  [ "$HAVE" != 0 ] || HAVE=$(( (CMA_MB - 256) / 2 * 2 ))
+  RESERVE_MB=${RESERVE_MB:-$HAVE}
   RAM_MB=${RAM_MB:-$((RESERVE_MB - 32 - 132 - FB_MB))}	# up to 32 MiB to the first block boundary, then the image, the boot data and the screen
+  RAM_MIN_MB=${RAM_MIN_MB:-$((RAM_MB < 4096 ? RAM_MB : 4096))}
   CARVE="reserve_mb=$RESERVE_MB"
 elif grep -qw 'mem=6G' /proc/cmdline; then
   # where this boot has things, for the record and for the checks below
@@ -136,20 +142,7 @@ if command -v nmcli > /dev/null && [ -d /run/NetworkManager ]; then
   printf '[keyfile]\nunmanaged-devices=interface-name:xnu0\n' > /run/NetworkManager/conf.d/xnulinux.conf
   nmcli general reload conf || echo "NetworkManager did not reload its configuration: it may take xnu0" >&2
 fi
-if [ -d /sys/module/fki ] && [ -n "$CARVE" ] && [ "$(cat /sys/module/fki/parameters/carve_mb)$(cat /sys/module/fki/parameters/reserve_mb)" = 00 ]; then rmmod fki; fi
-if [ -n "${RESERVE_MB:-}" ] && [ ! -d /sys/module/fki ]; then
-  # the area holds Linux's movable pages until fki.ko takes it: the page cache out first, and again when a page in it
-  # could not be moved at that moment
-  for try in 1 2 3 4 5; do
-    sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory
-    T0=$(date +%s); insmod "$FKI_KO" cpu_list="$CPU_LIST" $CARVE
-    journalctl -k -b -q --no-pager -o cat --since "@$T0" | grep -q "fki: $RESERVE_MB MiB for the foreign kernel's DRAM reserved" && break
-    rmmod fki; echo "try $try: fki.ko did not get its $RESERVE_MB MiB from the area ($(grep CmaFree /proc/meminfo | tr -s ' '))"
-    [ $try != 5 ] || { echo "pages in the area that cannot be moved: sooner after the boot, or a smaller RESERVE_MB" >&2; exit 1; }
-    sleep 3
-  done
-fi
-[ -d /sys/module/fki ] || insmod "$FKI_KO" cpu_list="$CPU_LIST" $CARVE
+load_fki "$CPU_LIST" "$CARVE"
 journalctl -k -b -q --no-pager -o cat --since "-10s" | grep '^fki:' || true
 
 # GPU=auto: the bridge's Linux end (./drm/xnudrmd, with virglrenderer on the host's render node) before xnu.ko, off
@@ -179,23 +172,37 @@ if [ "$GPU" = auto ]; then
 fi
 ID=$(printf %s "$BOOT_UUID" | sha256sum | tr a-f A-F)
 for try in 1 2 3; do
-  if [ -z "$CARVE" ]; then	# one physically contiguous block from Linux: free the page cache and compact first
+  # one physically contiguous block from Linux, or the reservation it has had until now: the page cache out first
+  if [ -z "$CARVE" ] || [ "$(fki_param lent_mb)" != 0 ]; then
     sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory
   fi
   T0=$(date +%s)
-  setsid nohup insmod "$XNU_KO" mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image=xnu/kc.bin trustcache=xnu/trustcache-mac.bin \
+  setsid nohup insmod "$XNU_KO" mode=3 cpus="$CPUS" ram_mb="$RAM_MB" ram_min_mb="${RAM_MIN_MB:-0}" image=xnu/kc.bin trustcache=xnu/trustcache-mac.bin \
     disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
     input_in="$H/run/input" fb_dump="$FB" fb_dump_ms="$FB_MS" fb_max_width="${FB_MAX%x*}" fb_max_height="${FB_MAX#*x}" keystore="$H/run/keystore.bin" bootargs="\"$BOOTARGS\"" \
     serial="XN${ID:0:10}" ecid="0x${ID:10:12}" ecpus="$ECPUS" \
     model="$MODEL" soc_name="\"$SOC_NAME\"" product_name="\"$PRODUCT_NAME\"" "${SCREEN[@]}" > "$H/run/insmod.log" 2>&1 < /dev/null &
+  INSMOD=$!
+  # its memory first: Linux moves out of the reservation what it has there, some seconds of work on a full machine
+  while kill -0 $INSMOD 2>/dev/null; do
+    LOG=$(journalctl -k -b -q --no-pager -o cat --since "@$T0")
+    ! grep -qE 'xnu: contiguous (DRAM at|allocation failed)' <<< "$LOG" || break
+    sleep 0.5
+  done
   sleep 6
   LOG=$(journalctl -k -b -q --no-pager -o cat --since "@$T0")
   echo "$LOG" | grep -q "contiguous allocation failed" || break
   echo "try $try: no contiguous memory for XNU's DRAM ($(grep MemAvailable /proc/meminfo | tr -s ' '))"
-  [ $try != 3 ] && [ -z "$CARVE" ] || { echo "$LOG" | grep -E '^fki:' | tail -5 >&2; echo "it needs a boot with mem= and a carve-out (boot-once.sh)" >&2; exit 1; }
+  if [ "${CARVE%%=*}" = reserve_mb ]; then
+    grep 'cannot move now' <<< "$LOG" >&2 || true
+    [ $try != 3 ] || { echo "Linux has pages in the reservation that it cannot move: a smaller RAM_MIN_MB (it was $RAM_MIN_MB), or right after a boot" >&2; exit 1; }
+  else
+    [ $try != 3 ] && [ -z "$CARVE" ] || { echo "$LOG" | grep -E '^fki:' | tail -5 >&2; echo "it needs a boot with its memory set aside (boot-once.sh)" >&2; exit 1; }
+  fi
   sleep 5
 done
 echo "$LOG" | grep -E '^fki: (xnu|carve|[0-9])' | tail -25 | cut -c1-160
+! grep 'cannot move now' <<< "$LOG" || echo "less memory than RAM_MB=$RAM_MB for the hosted system this time (that line): RAM_MIN_MB=$RAM_MB would have refused it"
 # the hosted console and the screen, for the user who started this
 [ ! -e /dev/xnu-chan0 ] || chown "${SUDO_UID:-0}" /dev/xnu-chan0
 chmod a+r "$FB" 2>/dev/null || true

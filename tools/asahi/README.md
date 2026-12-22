@@ -103,7 +103,8 @@ The scripts of `host/` are linked into it, and find the rest by where they are:
 The hosted system's memory is one piece of RAM that Linux gives up, and which piece decides whether the Mac's GPU is
 there. `sudo bash ~/xnuvm/host/boot-once.sh` adds a boot entry beside the default one and makes it the next boot,
 once; `boot-once.sh always` puts the same arguments on every kernel, the ones installed later too; `boot-once.sh remove`
-takes both away. A reboot without it is the usual Fedora.
+takes both away. A reboot without it is the usual Fedora. With DKMS's `fki.ko` (`tools/dkms/install.sh`) it also makes a
+systemd unit, `xnulinux-fki.service`, which loads `fki.ko` early in a boot with these arguments and in no other.
 
 | the boot's command line | the hosted system gets | the Mac's GPU in Fedora |
 |---|---|---|
@@ -111,9 +112,19 @@ takes both away. A reboot without it is the usual Fedora.
 | `mem=6G nokaslr` (`sudo ARGS="mem=6G nokaslr" bash boot-once.sh`) | 6816 MiB, always there | no render node: Fedora's desktop on llvmpipe, no `GPU=auto` |
 | neither | 2 GiB if Linux has them in one piece | works, but a desktop that has run for a while has no such piece |
 
-With `cma=` the area holds Linux's movable pages until `fki.ko` takes it. `run.sh` empties the page cache, compacts
-and tries five times; a page that cannot be moved then leaves it short, and a smaller claim goes through
-(`RESERVE_MB=4096`, what a desktop session of some hours gave here). Right after the boot the whole 5888 are free.
+With `cma=` the memory is the hosted system's only while it runs:
+
+- **At boot** `fki.ko` reserves the area but for 256 MiB, all of it still free, and lends it to Linux at once.
+  `free` shows it, and processes and the page cache use it (movable pages only: not the kernel's own, nor a driver's).
+- **`run.sh`** empties the page cache, and `xnu.ko` takes the memory back: Linux moves out what it has there. A page that
+  cannot be moved at that moment is tried again for five seconds; then the hosted system starts with the largest piece
+  there is, `RAM_MIN_MB` (4096) at least, and `run.sh` says so. `RAM_MIN_MB=` as large as `RAM_MB` is all or nothing.
+- **While it runs** the two share it (`balloon.sh`, "Memory lent back to Linux" below).
+- **When it ends** Linux has all of it again.
+
+`xnulinux status` says how much is reserved and how much of that Linux has now (`reserved_mb` and `lent_mb` in
+`/sys/module/fki/parameters`). Without the unit (`fki.ko` built by hand) `run.sh` loads it, which has to find the area
+free then: it tries five times, and `RESERVE_MB=4096` is a smaller claim, what a desktop session of some hours gave here.
 The address is 6 GiB into the RAM, which `boot-once.sh` reads from `/proc/iomem`.
 
 ### Video: which of the three
@@ -179,12 +190,12 @@ in the hosted console `ifconfig en0 inet 192.168.77.2 netmask 255.255.255.0 up`,
 
 ### Start, look, stop
 
-    sudo GPU=auto bash ~/xnuvm/host/run.sh       # or without GPU=auto; RESERVE_MB=4096 when the claim falls short
+    sudo GPU=auto bash ~/xnuvm/host/run.sh       # or without GPU=auto
     ~/xnuvm/host/view.sh                         # the screen, keyboard and pointer: as the user, no root
-    sudo bash ~/xnuvm/host/stop.sh               # sync in the hosted system, both modules out
+    sudo bash ~/xnuvm/host/stop.sh               # sync in the hosted system, xnu.ko out; fki.ko too, unless the boot loaded it
 
 `run.sh` takes `CPU_LIST` (every CPU, the fastest first; XNU's CPUs give theirs back to Linux while idle, and the
-Blizzard ones are XNU's efficiency cores; `CPU_LIST=6,7` for two Firestorm cores only), `CPUS` (`CPU_LIST`'s count), `RAM_MB`, `BOOTARGS`, `FB_MS` (33: how often the
+Blizzard ones are XNU's efficiency cores; `CPU_LIST=6,7` for two Firestorm cores only), `CPUS` (`CPU_LIST`'s count), `RAM_MB`, `RAM_MIN_MB`, `BOOTARGS`, `FB_MS` (33: how often the
 screen is written to `/dev/shm/xnu-fb.raw`) and `FB_MAX` (3840x2400: the largest mode that may be asked for). The desktop is there about a
 minute after `started`. The screen is 1280x800 until another mode is asked for (`view.sh` does); with the notch, the
 panel's from the start.
@@ -251,8 +262,8 @@ panel's from the start.
 
 `fki.ko` brings up `xnu0`, the hosted system's link, which NetworkManager takes for a network of the host's and reports
 as a failed connection. `run.sh` tells it to leave `xnu0` alone before loading `fki.ko`, until the next boot
-(`/run/NetworkManager/conf.d`); for good, the same `[keyfile]` and `unmanaged-devices=interface-name:xnu0` in
-`/etc/NetworkManager/conf.d/xnulinux.conf`.
+(`/run/NetworkManager/conf.d`); `boot-once.sh`, whose unit loads `fki.ko` before NetworkManager starts, for good
+(`/etc/NetworkManager/conf.d/xnulinux.conf`, which `boot-once.sh remove` takes away).
 
 Stop the hosted system before the Mac sleeps, reboots or the guest is started: nothing else ends it cleanly. A suspend
 with it running froze the machine on resume, so `run.sh` blocks sleep (`systemd-inhibit`, the lid included) until

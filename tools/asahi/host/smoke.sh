@@ -65,7 +65,7 @@ run() {
   for f in fki.ko xnu.ko launchd disk.img disk.conf fw/xnu/kc-free.bin; do [ -f "$O/$f" ] || { echo "no $O/$f: $0 build first" >&2; exit 2; }; done
   for m in fki xnu; do
     [ "$(modinfo -F vermagic "$O/$m.ko" | cut -d' ' -f1)" = "$(uname -r)" ] || { echo "$m.ko is not built for $(uname -r)" >&2; exit 2; }
-    [ ! -d /sys/module/$m ] || { echo "$m.ko is loaded: not beside it (a hosted system: stop.sh)" >&2; exit 2; }
+    [ ! -d /sys/module/$m ] || { echo "$m.ko is loaded: not beside it (a hosted system: stop.sh; fki.ko from the boot, boot-once.sh: rmmod fki)" >&2; exit 2; }
   done
   . "$O/disk.conf"
   CPUS=${CPUS:-1}; CPU_LIST=${CPU_LIST:-8,9}; RAM_MB=${RAM_MB:-2048}; TIMEOUT=${TIMEOUT:-300}

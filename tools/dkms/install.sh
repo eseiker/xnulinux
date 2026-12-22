@@ -6,8 +6,8 @@
 #                       `git pull`: a changed source replaces the one before it, the same one is left alone
 #   install.sh remove   both modules and their source, from every kernel
 # What is put in /usr/src is source alone, and what is built stays on this machine: xnu.ko is no module to hand on
-# (LICENSE, docs/hosted-service.md §2.1), so no `dkms mkbmdeb` or `mktarball` of it either. Neither module is loaded here
-# or at boot.
+# (LICENSE, docs/hosted-service.md §2.1), so no `dkms mkbmdeb` or `mktarball` of it either. Neither module is loaded here,
+# nor at boot by this (on a Mac, tools/asahi/host/boot-once.sh has fki.ko loaded in the boots it sets up).
 set -euo pipefail
 R=$(cd "$(dirname "$0")/../.." && pwd); NAME=xnulinux
 MODULES=${MODULES:-/lib/modules}; SRC=${SRC:-/usr/src}	# (other directories: tests/scripts)

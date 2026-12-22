@@ -89,8 +89,51 @@ check '... after a kernel update: DKMS'"'"'s for the new one, both of them' eval
 echo 7.5.0+16k > "$T/kernel"; find_modules "$H" > "$T/out" 2>&1; s=$?
 check '... for a kernel that has none: says how to build them' eval '[ $s != 0 ] && says tools/dkms/install.sh'
 
+# load_fki: what is loaded is a directory with fki.ko's parameters; insmod gives it the reservation it is asked for, from
+# the attempt on that $T/gets says
+export SYSMOD=$T/sysmod SYSVM=$T/sysvm; mkdir "$SYSMOD" "$SYSVM"; FP=$SYSMOD/fki/parameters
+stub insmod <<'EOF'
+p=$SYSMOD/fki/parameters; mkdir -p "$p"; echo 0 | tee "$p/reserved_mb" "$p/lent_mb" > "$p/carve_mb"; echo built > "$SYSMOD/fki/srcversion"
+n=$(cat "$T/gets"); echo $((n - 1)) > "$T/gets"
+for a in "${@:2}"; do
+  case $a in
+    cpu_list=*) echo "${a#*=}" > "$p/cpu_list" ;;
+    reserve_mb=*) [ "$n" -gt 1 ] || echo "${a#*=}" | tee "$p/lent_mb" > "$p/reserved_mb" ;;
+    carve_mb=*) echo "${a#*=}" > "$p/carve_mb" ;;
+  esac
+done
+EOF
+stub rmmod <<< 'rm -r "$SYSMOD/$1"'
+for c in pkill sync sleep; do stub $c <<< ':'; done; stub pgrep <<< 'exit 1'
+stub modinfo <<< 'echo built'
+FKI_KO=$T/fki.ko
+load() { : > "$T/calls"; echo "$1" > "$T/gets"; load_fki "$2" "$3" > "$T/out" 2>&1; }
+load 1 0,1 reserve_mb=5888; s=$?
+check 'fki.ko loaded with its reservation, the page cache out first' eval '[ $s = 0 ] && called "^insmod $T/fki.ko cpu_list=0,1 reserve_mb=5888$" && [ "$(cat "$SYSVM/drop_caches")" = 3 ]'
+load 1 4,5 reserve_mb=5888; s=$?
+check '... there already, as from the boot: kept, with this run'"'"'s CPUs' eval '[ $s = 0 ] && not called "^(ins|rm)mod" && [ "$(cat "$FP/cpu_list")" = 4,5 ]'
+load 1 4,5 ""; s=$?
+check '... not where no reservation is wanted' eval '[ $s = 0 ] && called "^rmmod fki" && [ "$(cat "$FP/reserved_mb")" = 0 ]'
+load 1 4,5 reserve_mb=5888; s=$?
+check '... nor one without it where it is' eval '[ $s = 0 ] && called "^rmmod fki" && [ "$(cat "$FP/reserved_mb")" = 5888 ]'
+echo another > "$SYSMOD/fki/srcversion"; load 1 4,5 reserve_mb=5888; s=$?
+check '... nor one of another build' eval '[ $s = 0 ] && called "^rmmod fki" && called "^insmod "'
+load 1 4,5 "carve_base=0x10182000000 carve_mb=6816"; s=$?
+check '... nor one without the carve-out' eval '[ $s = 0 ] && called "^rmmod fki" && called "^insmod .* carve_base=0x10182000000 carve_mb=6816$"'
+rm -r "$SYSMOD/fki"; load 3 0 reserve_mb=5888; s=$?
+check 'the area not free at first: tried again' eval '[ $s = 0 ] && says "try 2: fki.ko did not get its 5888 MiB" && [ "$(cat "$FP/reserved_mb")" = 5888 ]'
+rm -r "$SYSMOD/fki"; load 9 0 reserve_mb=5888; s=$?
+check '... five times, and then said, with nothing left loaded' eval '[ $s != 0 ] && says "a smaller RESERVE_MB" && [ ! -e "$SYSMOD/fki" ]'
+rm "$T/bin/sleep" "$T/bin/pkill" "$T/bin/pgrep"
+# modinfo -k KERNEL -n NAME, -n NAME: DKMS's
+stub modinfo <<'EOF'
+k=$(cat "$T/kernel"); [ "$1" != -k ] || { k=$2; shift 2; }
+case " $(cat "$T/dkms-has") " in *" $k "*) echo "/lib/modules/$k/extra/$2.ko.xz" ;; *) exit 1 ;; esac
+EOF
+
 # ---- boot-once.sh
-B=$P/tools/asahi/host/boot-once.sh; export ENTRIES=$T/entries IOMEM=$T/iomem ALWAYS=$T/always; mkdir "$ENTRIES"
+B=$P/tools/asahi/host/boot-once.sh; export ENTRIES=$T/entries IOMEM=$T/iomem ALWAYS=$T/always UNIT=$T/xnulinux-fki.service NM=$T/nm; mkdir "$ENTRIES" "$NM"
+stub systemctl <<< ':'; stub modprobe <<< ':'
 iomem() { printf '%s : System RAM\n  10000000-1fffffff : Kernel code\n' "$@" > "$IOMEM"; }
 args() { /bin/bash "$B" args > "$T/out" 2>&1; }
 iomem 10007b44000-1033dbfffff 1033ddc8000-103d6807fff; args
@@ -112,10 +155,14 @@ printf 'title CentOS\nversion 7.4.1+16k\nlinux /vmlinuz\noptions root=x ro\n' > 
 echo 7.3.4+16k > "$T/kernel"; : > "$T/calls"; /bin/bash "$B" > "$T/out" 2>&1; s=$?
 check 'the entry for an updated kernel, not booted yet, whose modules DKMS has' eval '[ $s = 0 ] && grep -qx "options root=x ro cma=16G@0x10180000000 nokaslr" "$ENTRIES/id-7.4.1+16k-xnulinux.conf" && called "^grub2-editenv - set next_entry=id-7.4.1.16k-xnulinux"'
 check '... in place of the earlier kernel'"'"'s, the default one untouched' eval '[ ! -e "$ENTRIES/id-7.3.4+16k-xnulinux.conf" ] && grep -qx "options root=x ro" "$ENTRIES/id-7.4.1+16k.conf"'
+check '... and fki.ko loaded early in a boot with that area, and in no other' eval 'grep -qx "ConditionKernelCommandLine=cma=16G@0x10180000000" "$UNIT" && grep -q "^ExecStart=.*modprobe fki reserve_mb=16128$" "$UNIT" && called "^systemctl enable -q xnulinux-fki.service" && grep -q xnu0 "$NM/xnulinux.conf"'
 echo 7.3.4+16k > "$T/dkms-has"; /bin/bash "$B" > "$T/out" 2>&1; s=$?
 check '... one without modules: refused' eval '[ $s != 0 ] && says "has no fki.ko"'
 /bin/bash "$B" always > "$T/out" 2>&1
 check 'always: every kernel' called '^grubby --update-kernel=ALL --args=cma=16G@0x10180000000 nokaslr'
 /bin/bash "$B" remove > "$T/out" 2>&1
 check '... and taken away again' eval 'called "^grubby --update-kernel=ALL --remove-args=cma=16G@0x10180000000 nokaslr" && [ ! -e "$ALWAYS" ] && [ "$(ls "$ENTRIES")" = id-7.4.1+16k.conf ]'
+check '... the unit too' eval 'called "^systemctl disable -q xnulinux-fki.service" && [ ! -e "$UNIT" ] && [ ! -e "$NM/xnulinux.conf" ]'
+ARGS="mem=6G nokaslr" /bin/bash "$B" always > "$T/out" 2>&1; s=$?
+check 'mem= in place of cma=: no fki.ko at boot' eval '[ $s = 0 ] && [ ! -e "$UNIT" ]'
 finish

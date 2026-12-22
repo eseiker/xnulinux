@@ -6,16 +6,21 @@
 #                         one, or after one that failed, is the usual one again
 #   boot-once.sh always   ARGS on every kernel's command line, the ones installed later included (grubby)
 #   boot-once.sh remove   both taken away
+# Either way fki.ko is loaded early in a boot with ARGS and in no other (a systemd unit, xnulinux-fki.service), while the
+# area is still empty: it reserves the area but for 256 MiB, and lends it to Linux until the hosted system starts. That
+# is for a fki.ko of DKMS's (tools/dkms/install.sh); one built by hand is loaded by run.sh.
 #   boot-once.sh args     what ARGS are for this Mac, and nothing else
 #
 # ARGS (cma=SIZE@ADDRESS nokaslr, SIZE and ADDRESS worked out from this Mac's memory): Linux keeps all of its memory, and
-# SIZE of it are an area only movable pages go to, which fki.ko takes when it loads (run.sh's reserve_mb). It is 6 GiB, or
+# SIZE of it are an area only movable pages go to (processes' memory, the page cache: not the kernel's own nor a
+# driver's, so not all of the memory can be such an area), which fki.ko reserves. It is 6 GiB, or
 # 16 GiB on a Mac with 32 or more, from 6 GiB above the start of RAM: cma=6G@0x10180000000 on a 16 GB M1 Pro. mem=6G instead
 # (ARGS="mem=6G nokaslr") takes the memory away from Linux, and with it the pages at the top of RAM the GPU driver needs
 # ("ttb at 0x103fff78000 is not mapped", no render node). nokaslr: the kernel stays where the boot loader put it, and
 # Linux's own tables stay out of the hosted kernel's address window.
 set -euo pipefail
 E=${ENTRIES:-/boot/loader/entries}; IOMEM=${IOMEM:-/proc/iomem}; ALWAYS=${ALWAYS:-/etc/xnulinux-boot-args}	# (other files: tests/scripts)
+UNIT=${UNIT:-/etc/systemd/system/xnulinux-fki.service}; NM=${NM:-/etc/NetworkManager/conf.d}
 [ "$(id -u)" = 0 ] || { echo "as root: sudo bash $0" >&2; exit 1; }
 H=$(cd "$(dirname "$0")" && pwd)
 
@@ -35,6 +40,31 @@ print('cma=%dG@%#x nokaslr' % (size, base))
 PY
 }
 
+fki_at_boot() {	# the unit for a boot with ARGS, where they have an area and DKMS has fki.ko
+  local area size
+  area=$(tr ' ' '\n' <<< "$ARGS" | grep '^cma=' || true); size=${area#cma=}; size=${size%%@*}
+  case $size in *G) size=$(( ${size%G} * 1024 )) ;; *M) size=${size%M} ;; *) return 0 ;; esac
+  modinfo -n fki > /dev/null 2>&1 || { echo "no fki.ko of DKMS's: run.sh loads the one built by hand, not the boot"; return 0; }
+  cat > "$UNIT" <<EOF
+[Unit]
+Description=xnulinux: fki.ko, with the hosted system's memory reserved and lent to Linux until it starts
+DefaultDependencies=no
+ConditionKernelCommandLine=$area
+Before=local-fs-pre.target sysinit.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$(command -v modprobe) fki reserve_mb=$(( (size - 256) / 2 * 2 ))
+
+[Install]
+WantedBy=sysinit.target
+EOF
+  systemctl daemon-reload; systemctl enable -q "$(basename "$UNIT")"
+  # its xnu0, the hosted system's link, is there before NetworkManager is, which would ask it for DHCP (run.sh)
+  [ ! -d "$NM" ] || printf '[keyfile]\nunmanaged-devices=interface-name:xnu0\n' > "$NM/xnulinux.conf"
+}
+
 case ${1:-} in
   ""|always|args) ARGS=${ARGS:-$(cma_args)} ;;
   remove)
@@ -43,7 +73,8 @@ case ${1:-} in
     if [ -e "$ALWAYS" ]; then
       grubby --update-kernel=ALL --remove-args="$(cat "$ALWAYS")"; rm -f "$ALWAYS"
     fi
-    echo "removed: the xnulinux boot entry, any next boot set to it, and its arguments on every kernel"; exit 0 ;;
+    if [ -e "$UNIT" ]; then systemctl disable -q "$(basename "$UNIT")"; rm -f "$UNIT" "$NM/xnulinux.conf"; systemctl daemon-reload; fi
+    echo "removed: the xnulinux boot entry, any next boot set to it, its arguments on every kernel, and fki.ko at boot"; exit 0 ;;
   *) echo "usage: $0 [always|remove|args]" >&2; exit 2 ;;
 esac
 if [ "${1:-}" = args ]; then echo "$ARGS"; exit 0; fi
@@ -52,6 +83,7 @@ if [ "${1:-}" = always ]; then
   [ ! -e "$ALWAYS" ] || grubby --update-kernel=ALL --remove-args="$(cat "$ALWAYS")"
   echo "$ARGS" > "$ALWAYS"
   grubby --update-kernel=ALL --args="$ARGS"
+  fki_at_boot
   echo "every kernel boots with $ARGS (boot-once.sh remove: without again). Reboot, then: sudo bash $H/run.sh"; exit 0
 fi
 
@@ -66,6 +98,7 @@ sed -E -e "s/^(title .*)\$/\1 [xnulinux: $ARGS]/" -e "s/^(options .*)\$/\1 $ARGS
 chmod 644 "$E/$N.conf"
 grep -q "^options .* $ARGS\$" "$E/$N.conf" || { rm -f "$E/$N.conf"; echo "$E/$ID.conf has no options line to add to" >&2; exit 1; }
 for f in "$E"/*-xnulinux.conf; do [ "$f" = "$E/$N.conf" ] || rm -f "$f"; done	# (an earlier kernel's)
+fki_at_boot
 grub2-editenv - set next_entry="$N"
 echo "new entry $E/$N.conf:"; sed 's/^/    /' "$E/$N.conf"
 echo "grub environment:"; grub2-editenv - list | sed 's/^/    /'
