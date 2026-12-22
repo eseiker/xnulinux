@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # This Mac as macOS names it, from the device tree Asahi's boot loader gives Linux: four lines for run.sh, the model
 # identifier (Mac14,9), the chip (Apple M2 Pro) and the marketing name (MacBook Pro (14-inch, M2 Pro, 2023)).
-# The fourth is the panel's height where it is shown whole, with its notch, and 0 where it is not or has none: by that
-# number macOS knows the screen's shape. The boot loader writes the notch's rows (apple,notch-height) into the display
+# The fourth is the panel's mode (3024x1964) where it is shown whole, with its notch, and 0 where it is not or has none:
+# by the height macOS knows the screen's shape. The boot loader writes the notch's rows (apple,notch-height) into the display
 # processor's node, and the display driver leaves them out of its modes, which are then 16 to a whole number, unless it
 # is told not to (appledrm.show_notch=1 on Linux's command line).
 # The device tree has the board (apple,j414s) and not the identifier: the table is Asahi's list of devices
@@ -29,7 +29,7 @@ if [ -e "$DT/aliases/dcp" ] && ROWS=$DT$(tr -d '\0' < "$DT/aliases/dcp")/apple,n
   for m in "$DRM"/card*-eDP-*/modes; do
     [ -s "$m" ] || continue	# no display driver, or the panel is not up
     IFS=x read -r W HIGH < "$m"
-    [ $((HIGH * 16 % W)) = 0 ] || NOTCH=$HIGH
+    [ $((HIGH * 16 % W)) = 0 ] || NOTCH=${W}x$HIGH
   done
 fi
 printf '%s\n' "$MODEL" "Apple $SOC" "$NAME" "$NOTCH"

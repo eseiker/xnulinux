@@ -18,9 +18,9 @@ check 'a panel whose notch the boot loader did not note' fourth 0
 printf '\0\0\0\112' > "$DT/soc/dcp@38bc00000/apple,notch-height"; modes 3024x1890 1920x1200
 check '... its panel without the notch rows' fourth 0
 modes 3024x1964 3024x1890
-check '... its panel shown whole' fourth 1964
+check '... its panel shown whole' fourth 3024x1964
 modes 2560x1664
-check "... another panel's height" fourth 1664
+check "... another panel's mode" fourth 2560x1664
 rm "$DRM/card1-eDP-1/modes" "$DT/aliases/dcp"
 tree j314s t6000 'Apple MacBook Pro (14-inch, M1 Pro, 2021)'; identity
 check 'an M1 Pro one' says MacBookPro18,3 'Apple M1 Pro' 'MacBook Pro (14-inch, M1 Pro, 2021)' 0

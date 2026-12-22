@@ -144,7 +144,8 @@ in the hosted console `ifconfig en0 inet 192.168.77.2 netmask 255.255.255.0 up`,
 `run.sh` takes `CPU_LIST` (every CPU, the fastest first; XNU's CPUs give theirs back to Linux while idle, and the
 Blizzard ones are XNU's efficiency cores; `CPU_LIST=6,7` for two Firestorm cores only), `CPUS` (`CPU_LIST`'s count), `RAM_MB`, `BOOTARGS`, `FB_MS` (33: how often the
 screen is written to `/dev/shm/xnu-fb.raw`) and `FB_MAX` (3840x2400: the largest mode that may be asked for). The desktop is there about a
-minute after `started`. The screen is 1280x800 until another mode is asked for (`view.sh` does).
+minute after `started`. The screen is 1280x800 until another mode is asked for (`view.sh` does); with the notch, the
+panel's from the start.
 
 - **The window.** `view.sh` is `tools/hosted/xnu-view.py`: the hosted system's frames, scaled to the window, and the
   window's keys and pointer written to `run/input`. The frames come from `xnu-vt --serve run/frames`
@@ -167,10 +168,12 @@ minute after `started`. The screen is 1280x800 until another mode is asked for (
   `/sys/class/drm/card*-eDP-*/modes`). `identity.sh` takes that height where the device tree has a notch
   (`apple,notch-height`), and `run.sh` tells the hosted system (`xnu.ko notched_panel=`): `/product` has it as the
   number macOS knows the screen's shape by, which it is on the 14 and 16-inch MacBook Pros (1964, 2234; a MacBook
-  Air's was not looked up), and XnuDisplay is the built-in display and no longer an external one. It fits the panel's
-  own mode only: `xnu-vt --mode native@2`, and what `view.sh` asks for on that panel. Linux's desktop has the rows too
-  then, and what it draws in the middle of them is behind the notch. `NOTCH=0` keeps the hosted screen a plain
-  rectangle. Not yet run on a Mac: neither the menu bar's height nor the built-in display has been seen to work.
+  Air's was not looked up), and XnuDisplay is the built-in display and no longer an external one. The hosted screen is
+  then the panel's mode at twice the density from the boot on, and no other can be asked for (`docs/display.md`).
+  Linux's desktop has the rows too then, and what it draws in the middle of them is behind the notch. `NOTCH=0` keeps
+  the hosted screen a plain rectangle of any mode. On an M2 Pro MacBook Pro macOS took the display for the built-in one
+  and kept its menu bar clear of the notch (`NSScreen.safeAreaInsets`), then still at 1280x800; it has not been seen in
+  the panel's mode yet.
 - **On a VT of its own.** `tools/hosted/xnu-vt` (`docs/display.md`) with `--output gpu` shows the hosted frames
   through Honeykrisp with no copy on the CPU, at the panel's refresh (120 Hz on an M2 Pro MacBook Pro), the pages
   imported as fki's dma-buf; `--mode native@2` gives macOS the panel's resolution at twice the density. Start it from
