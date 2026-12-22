@@ -20,7 +20,7 @@ said = {}
 
 
 def frame():
-    """The hosted system's screen as the viewers get it: width, height, BGRA."""
+    """The hosted system's desktop as the viewers get it: width, height, BGRA, and its place on the display."""
     server = subprocess.Popen([XNU_VT, '--serve', FRAMES], stderr=subprocess.PIPE, text=True)
     try:
         for line in server.stderr:
@@ -33,8 +33,8 @@ def frame():
             s.connect(FRAMES)
             size, fds, _, _ = socket.recv_fds(s, 8, 1)
             s.send(b'n')
-            slot, w, h = struct.unpack('<III', s.recv(12))
-            return w, h, os.pread(fds[0], w * h * 4, slot * struct.unpack('<Q', size)[0])
+            slot, w, h, *place = struct.unpack('<9I', s.recv(36))
+            return w, h, os.pread(fds[0], w * h * 4, slot * struct.unpack('<Q', size)[0]), place
     finally:
         server.terminate()
         server.wait()
@@ -80,8 +80,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers['Content-Length'])).decode()
         said[name] = body if name == 'end' else json.loads(body)
         if name == 'boxes':
-            w, h, pixels = frame()
-            said['picture'] = w, h, pink(w, h, pixels, int((said[name]['left'] + 20) * w / said[name]['w']))
+            w, h, pixels, place = frame()
+            said['picture'] = w, h, place, pink(w, h, pixels, int((said[name]['left'] + 20) * w / said[name]['w']))
             click(said[name])
             print('now click on the black dot in each of the five boxes, one after the other', flush=True)
         self.send_response(200)
@@ -114,10 +114,11 @@ def main():
         server.handle_request()
     if 'clicks' not in said:
         sys.exit(f'the hosted system said: {said["end"]}')
-    boxes, (w, h, runs) = said['boxes'], said['picture']
+    boxes, (w, h, place, runs) = said['boxes'], said['picture']
     k = boxes['h'] / h
     middle = [(boxes['left'] + boxes['wide'] / 2, top + boxes['high'] / 2) for top in boxes['tops']]
-    print(f'screen {boxes["w"]} x {boxes["h"]} @{boxes["scale"]}, notch {boxes["notch"]}, picture {w} x {h}')
+    print(f'screen {boxes["w"]} x {boxes["h"]} @{boxes["scale"]}, notch {boxes["notch"]}, picture {w} x {h}, '
+          'at {0},{1} {2} x {3} of {4} x {5}'.format(*place))
     print('boxes put at:  ' + ' '.join(f'{top}-{top + boxes["high"]}' for top in boxes['tops']))
     print('macOS says:    ' + ' '.join(f'{top}-{top + boxes["high"]}' for top in boxes['placed']))
     print('in the picture:' + ''.join(f' {a * k:.1f}-{b * k:.1f}' for a, b in runs))
