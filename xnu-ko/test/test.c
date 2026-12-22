@@ -447,6 +447,7 @@ static struct {
 	int fb_max_w, fb_max_h;		/* the largest mode there is room for, when larger than fb_w x fb_h */
 	const char *serial, *dram_type, *dram_vendor, *disk_medium;
 	unsigned long ecid;
+	unsigned int notched;
 } want = { 1, 0, "VirtualMac2,1", "Apple Virtual", "xnulinux", 0, 0, 0, 0, 0, 1280, 800, 1, 0 };
 
 static const struct xr_node *dt_root;
@@ -712,6 +713,13 @@ static int boot_data(uint64_t image_end)
 	str(n, "/product", "product-name", want.product);
 	u32(n, "/product", "udid-version", 2);
 	if (want.soc) str(n, "/product", "product-soc-name", want.soc); else none(n, "/product", "product-soc-name");
+	if (want.notched) {
+		u32(n, "/product", "artwork-device-subtype", want.notched);
+		u32(n, "/product", "partially-occluded-display", 1);
+	} else {
+		none(n, "/product", "artwork-device-subtype");
+		none(n, "/product", "partially-occluded-display");
+	}
 	/* /sgx: kexts/XnuCpuMetal matches "xnulinux,gpu" and takes a "model" of up to 64 bytes with its terminator */
 	n = at("/sgx");
 	str(n, "/sgx", "compatible", "xnulinux,gpu");
@@ -1052,6 +1060,7 @@ static int c_names(void)
 	return insmod(0, handed);
 }
 static int c_names_empty(void) { small(); soc_name = ""; want.soc = 0; gpu_model = ""; return insmod(0, handed); }
+static int c_notched(void) { small(); notched_panel = want.notched = 1964; return insmod(0, handed); }
 static int c_hardware(void)
 {
 	small(); serial = (char *)(want.serial = "XN0123456789"); dram_type = (char *)(want.dram_type = "LPDDR5");
@@ -1959,6 +1968,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "EL0 host: a boot CPU whose MPIDR does not round-trip through 4+4+4 slot is refused", c_el0_mpidr_non_roundtrip_boot },
 	{ "model, soc_name, product_name and gpu_model: in the root, /product and /sgx", c_names },
 	{ "soc_name and gpu_model given empty: no property", c_names_empty },
+	{ "notched_panel: the shape's number and the notch in /product", c_notched },
 	{ "serial, ecid, dram_type, dram_vendor and disk_medium: in the root and /chosen", c_hardware },
 	{ "serial, dram_type, dram_vendor and disk_medium given empty: no property", c_hardware_empty },
 	{ "model=xnulinux: listed once in the root's compatible", c_model_own },

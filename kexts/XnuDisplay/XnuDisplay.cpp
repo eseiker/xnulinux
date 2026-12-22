@@ -28,6 +28,7 @@
 #include "IOMobileFramebufferABI.h"
 #include "DroidVMVirtioGpu.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -1872,6 +1873,17 @@ static OSDictionary *point(uint32_t x, uint32_t y)
     return dictionary;
 }
 
+// Whether xnu.ko was told that the panel is a MacBook's with its notch (notched_panel=, /product as on such a Mac). The
+// shape is the built-in display's on a Mac, so this display is not external then, and WindowServer does not take it for a
+// paravirtualized one (see the class registration).
+static bool notchedPanel()
+{
+    IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane);
+    bool notched = product && product->propertyExists("partially-occluded-display");
+    OSSafeReleaseNULL(product);
+    return notched;
+}
+
 // AppleParavirtDisplay::createDisplayAttributes, with the display of the boot framebuffer: one timing (the GOP mode) with one
 // 8-bit SDR color element. Chromaticities are sRGB's (16.16 fixed point, as the panel's EDID would give them).
 bool XnuDisplay::createDisplayAttributes()
@@ -1954,7 +1966,7 @@ bool XnuDisplay::createDisplayAttributes()
             setProperty("ParavirtDisplayPrefs", prefs);
             prefs->release();
         }
-        setProperty("external", true);
+        setProperty("external", !notchedPanel());
         setProperty("primary", 0ULL, 32);   // AppleParavirtDisplay's display index
         done = setProperty("DisplayAttributes", attributes) && setProperty("Transport", transport) &&
             setProperty("ColorElements", colors) && setProperty("TimingElements", timings) &&
