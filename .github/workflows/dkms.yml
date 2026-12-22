@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# fki.ko and xnu.ko as a DKMS package (tools/dkms), with DKMS itself: installed for the kernels that are there, built by the
+# distribution's own hooks for a kernel installed later, replaced by a changed source, taken away. On Ubuntu 24.04 and
+# Fedora 44. Nothing is loaded.
+name: dkms
+on:
+  push:
+    paths: [.github/workflows/dkms.yml, tools/dkms/**, fki-ko/**, xnu-ko/**, xnu-patches/include/**]
+  pull_request:
+    paths: [.github/workflows/dkms.yml, tools/dkms/**, fki-ko/**, xnu-ko/**, xnu-patches/include/**]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  ubuntu:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: DKMS, and the running kernel's headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dkms "linux-headers-$(uname -r)" >/dev/null
+      - name: Install, a kernel after it, a changed source, remove
+        run: sudo bash tools/dkms/test.sh apt
+  fedora:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    container: quay.io/fedora/fedora:44
+    steps:
+      - uses: actions/checkout@v4
+      - name: DKMS, and no initramfs for the kernels
+        run: |
+          dnf install -y -q dkms kmod gcc make findutils diffutils gawk
+          # (nothing boots them here: minutes each)
+          mkdir -p /etc/kernel/install.d; for i in 50-dracut 51-dracut-rescue; do ln -s /dev/null /etc/kernel/install.d/$i.install; done
+          dnf list --showduplicates kernel-core
+      - name: Install, a kernel after it, a changed source, remove
+        run: bash tools/dkms/test.sh dnf
