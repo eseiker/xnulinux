@@ -33,7 +33,9 @@ read. What it makes is Apple's software, for the machines of whoever made it: it
 
 `setup` can be run again, after `git pull` too: what is there stays. On a machine set up by hand (the section after this
 one) `setup` without `--from` keeps the disk and the collection and adds the rest; that collection has to be of a revision with
-the same `LINUX64_ABI_VERSION` as this checkout, or `xnu.ko` refuses it. The kernel kit is the latest release's
+the same `LINUX64_ABI_VERSION` as this checkout, or `xnu.ko` refuses it.
+A `git pull` that changes the hosted kernel or a kext comes with a new kit, and `setup --kit FILE` links that one in place of
+the collection that is there. The kernel kit is the latest release's
 `apple-kc-kit-16k.tar.gz`; `--kit FILE` takes another, such as the artifact of `.github/workflows/apple-kc-kit.yml`.
 Not part of it: the patched Honeykrisp, which is for speed ("Video" below).
 
