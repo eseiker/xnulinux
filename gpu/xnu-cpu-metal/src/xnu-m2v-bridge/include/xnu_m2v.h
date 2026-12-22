@@ -184,6 +184,15 @@ Xm2vDevice *xm2v_device_open_direct(const char *loader_path, void *direct_driver
 bool xm2v_device_supports_texture_sample_count(const Xm2vDevice *dev, uint64_t count);
 void xm2v_device_release(Xm2vDevice *dev);
 size_t xm2v_device_name(const Xm2vDevice *dev, char *out, size_t size);
+/* What the runtime did since the device was made, times in nanoseconds: its own command buffers (uploads, the zeroing of
+ * new textures) and the GPU's time in them, which no command buffer's xm2v_command_buffer_gpu_ns holds; the textures it
+ * zeroed; encoders and barriers; draws that read their own attachment in place and through a copy; vkQueueSubmit2 calls;
+ * and the command buffers' time from commit to scheduled, from there to the GPU's start, and from its end to the handlers. */
+typedef struct {
+    uint64_t own_buffers, own_gpu, clears, clear_bytes, passes, barriers, loop_reads, read_copies, read_copy_bytes,
+        submissions, to_scheduled, to_gpu, to_handler;
+} Xm2vWork;
+void xm2v_device_work(const Xm2vDevice *dev, Xm2vWork *out);
 uint64_t xm2v_device_max_buffer_length(const Xm2vDevice *dev);
 /* Whether a no-copy buffer on the device can use its pages in place (xm2v_buffer_imported); false on Venus. */
 bool xm2v_device_imports_host_pointers(const Xm2vDevice *dev);

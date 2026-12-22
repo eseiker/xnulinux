@@ -85,6 +85,23 @@ static void xcmPaceAdd(XcmPace::Span XcmPace::*span, uint64_t since) {
     (gPace.*span).add(took);
 }
 static uint64_t xcmPaceStart() { return xcmPaceOn() ? xcmNow() : 0; }
+static Xm2vDevice *xcmDeviceHandle();
+// A second line: what the runtime did for each of the `frames` and of the `buffers` since the line before.
+static void xcmPaceWork(uint64_t frames, uint64_t buffers) {
+    static Xm2vWork before;
+    Xm2vWork now = {};
+    xm2v_device_work(xcmDeviceHandle(), &now);
+    double f = frames ? frames : 1, b = buffers ? buffers : 1;
+    auto each = [&](uint64_t Xm2vWork::*of, double n) { return (now.*of - before.*of) / n; };
+    fprintf(gPaceFile, "XCM work, a frame: %.1f passes, %.1f barriers, %.1f draws that read their target in place, %.1f through a copy "
+            "(%.2f MB); %.1f textures zeroed (%.2f MB); the runtime's own %.1f command buffers, %.2f ms on the GPU; %.1f submissions; "
+            "a command buffer: %.2f ms to scheduled, %.2f to the GPU, %.2f from its end to the handlers\n",
+            each(&Xm2vWork::passes, f), each(&Xm2vWork::barriers, f), each(&Xm2vWork::loop_reads, f), each(&Xm2vWork::read_copies, f),
+            each(&Xm2vWork::read_copy_bytes, f) / 1e6, each(&Xm2vWork::clears, f), each(&Xm2vWork::clear_bytes, f) / 1e6,
+            each(&Xm2vWork::own_buffers, f), each(&Xm2vWork::own_gpu, f) / 1e6, each(&Xm2vWork::submissions, f),
+            each(&Xm2vWork::to_scheduled, b) / 1e6, each(&Xm2vWork::to_gpu, b) / 1e6, each(&Xm2vWork::to_handler, b) / 1e6);
+    before = now;
+}
 // At the commit of a command buffer that draws surfaces: the time since the last one of the display's, where it is one too,
 // and the line when it is due.
 static void xcmPaceFrame(bool displays) {
@@ -106,6 +123,7 @@ static void xcmPaceFrame(bool displays) {
             p.held.count, p.held.mean(), p.held.max(), p.buffers, p.notDisplays,
             p.whole.count, p.whole.mean(), p.whole.max(), p.newSurface, p.newSize, p.backing.mean(), p.backing.max(),
             p.last[0] ? p.last : "none", p.newAddress, p.over.count, p.over.mean(), p.texture.count, p.texture.mean(), p.asked.count, p.asked.mean());
+    xcmPaceWork(p.apart.count, p.buffers);
     gPace = XcmPace();
     since = now;
 }

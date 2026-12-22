@@ -58,6 +58,7 @@ pub extern "C" fn xm2v_device_open_direct(
             }
             let mut options = DeviceOptions::default();
             options.linear_bytes_kept = honeykrisp(&name);
+            options.first_clears_zero = true;
             if let Some(dir) = cstr_opt(cache_dir) {
                 options.pipeline_cache_dir = Some(PathBuf::from(dir));
                 // XNU_CPU_METAL_CACHE_MAX_MB: the blob's bound, at least 16 MiB
@@ -69,6 +70,53 @@ pub extern "C" fn xm2v_device_open_direct(
             return Ok(boxed(XDevice(DevCore::new(instance.clone(), physical, dev, name)?)));
         }
         Err(if refused.is_empty() { "no Vulkan device".into() } else { refused.join("; ") })
+    })
+}
+
+/// What the runtime did since the device was made (xnu_m2v.h's `Xm2vWork`), times in nanoseconds.
+#[repr(C)]
+#[derive(Default)]
+pub struct Xm2vWork {
+    own_buffers: u64,
+    own_gpu: u64,
+    clears: u64,
+    clear_bytes: u64,
+    passes: u64,
+    barriers: u64,
+    loop_reads: u64,
+    read_copies: u64,
+    read_copy_bytes: u64,
+    submissions: u64,
+    to_scheduled: u64,
+    to_gpu: u64,
+    to_handler: u64,
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_device_work(dev: *const XDevice, out: *mut Xm2vWork) {
+    guard((), || {
+        let m = get(dev)?.0.dev.counters().metrics();
+        let work = Xm2vWork {
+            own_buffers: m.runtime_command_buffers,
+            own_gpu: m.runtime_command_buffer_gpu_nanos,
+            clears: m.texture_clears,
+            clear_bytes: m.texture_clear_bytes,
+            passes: m.passes,
+            barriers: m.barriers,
+            loop_reads: m.attachment_loop_reads,
+            read_copies: m.attachment_read_copies,
+            read_copy_bytes: m.attachment_read_copy_bytes,
+            submissions: m.submissions,
+            to_scheduled: m.commit_to_scheduled_nanos,
+            to_gpu: m.scheduled_to_gpu_start_nanos,
+            to_handler: m.gpu_end_to_handler_nanos,
+        };
+        if out.is_null() {
+            return Err("xm2v_device_work: null".into());
+        }
+        // SAFETY: the caller's, an `Xm2vWork` to write.
+        unsafe { out.write(work) };
+        Ok(())
     })
 }
 
