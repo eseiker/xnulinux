@@ -186,10 +186,11 @@ void xm2v_device_release(Xm2vDevice *dev);
 size_t xm2v_device_name(const Xm2vDevice *dev, char *out, size_t size);
 /* What the runtime did since the device was made, times in nanoseconds: its own command buffers (uploads, the zeroing of
  * new textures) and the GPU's time in them, which no command buffer's xm2v_command_buffer_gpu_ns holds; the textures it
- * zeroed; encoders and barriers; draws that read their own attachment in place and through a copy; vkQueueSubmit2 calls;
+ * zeroed; encoders and barriers; draws that read their own attachment from the tile, in memory after a barrier that ends
+ * the render, and through a copy; vkQueueSubmit2 calls;
  * and the command buffers' time from commit to scheduled, from there to the GPU's start, and from its end to the handlers. */
 typedef struct {
-    uint64_t own_buffers, own_gpu, clears, clear_bytes, passes, barriers, loop_reads, read_copies, read_copy_bytes,
+    uint64_t own_buffers, own_gpu, clears, clear_bytes, passes, barriers, tile_reads, loop_reads, read_copies, read_copy_bytes,
         submissions, to_scheduled, to_gpu, to_handler;
 } Xm2vWork;
 void xm2v_device_work(const Xm2vDevice *dev, Xm2vWork *out);

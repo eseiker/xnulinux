@@ -56,4 +56,18 @@ for fmt in 9 37 44 97; do
 done
 VK_DRIVER_FILES="$ICD" AGX_MESA_DEBUG=shaders ./ordered-read plain > plain.log 2>&1 && grep -q ld_tile plain.log ||
   { echo "the read without the flags is not a read of the tile (plain.log)" >&2; exit 1; }
-echo "installed: $ICD (ordered input attachment reads from the tile: checked)"
+# The second patch's (test/tile-image.c): a tile image's read (VK_EXT_shader_tile_image), as metal2vulkan's framebuffer fetch
+# is, compiles to a read of the tile at one sample and at four, and is refused where the formats are not known
+glslangValidator -V "$HERE"/test/tile-image.frag -o tile-image.spv > /dev/null
+glslangValidator -V -DSAMPLES "$HERE"/test/tile-image.frag -o tile-image-ms.spv > /dev/null
+cc -O2 "$HERE"/test/tile-image.c -o tile-image -lvulkan
+export MESA_SHADER_CACHE_DISABLE=1	# (a cached shader is not printed)
+for fmt in 9 37 44 50 64 97 122; do
+  for samples in 1 4; do
+    VK_DRIVER_FILES="$ICD" FMT=$fmt SAMPLES=$samples AGX_MESA_DEBUG=shaders ./tile-image > tile.log 2>&1 &&
+      grep -q ld_tile tile.log || { echo "format $fmt, $samples sample(s): no tile image read of the tile (tile.log)" >&2; exit 1; }
+  done
+done
+VK_DRIVER_FILES="$ICD" ./tile-image library > library.log 2>&1 ||
+  { echo "a tile image read without the formats was not refused (library.log)" >&2; exit 1; }
+echo "installed: $ICD (input attachment and tile image reads from the tile: checked)"

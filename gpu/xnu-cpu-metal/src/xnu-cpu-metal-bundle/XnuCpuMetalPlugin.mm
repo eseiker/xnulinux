@@ -17,6 +17,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <mach-o/loader.h>
+#include <algorithm>
 #include <atomic>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -84,6 +85,19 @@ static void xcmPaceAdd(XcmPace::Span XcmPace::*span, uint64_t since) {
     std::lock_guard<std::mutex> lk(gPaceLock);
     (gPace.*span).add(took);
 }
+// The textures made since the last line, by what they are made of: how many, and their first level's texels.
+static std::unordered_map<std::string, std::pair<uint64_t, uint64_t>> gPaceTextures;
+static void xcmPaceTexture(const Xm2vTextureDesc &d) {
+    if (!xcmPaceOn()) return;
+    char what[128];
+    snprintf(what, sizeof(what), "%llux%llu format %llu usage %llu levels %llu samples %llu", (unsigned long long)d.width,
+             (unsigned long long)d.height, (unsigned long long)d.pixel_format, (unsigned long long)d.usage,
+             (unsigned long long)d.mipmap_level_count, (unsigned long long)d.sample_count);
+    std::lock_guard<std::mutex> lk(gPaceLock);
+    auto &made = gPaceTextures[what];
+    made.first++;
+    made.second = d.width * d.height * d.sample_count;
+}
 static uint64_t xcmPaceStart() { return xcmPaceOn() ? xcmNow() : 0; }
 static Xm2vDevice *xcmDeviceHandle();
 // A second line: what the runtime did for each of the `frames` and of the `buffers` since the line before.
@@ -93,14 +107,22 @@ static void xcmPaceWork(uint64_t frames, uint64_t buffers) {
     xm2v_device_work(xcmDeviceHandle(), &now);
     double f = frames ? frames : 1, b = buffers ? buffers : 1;
     auto each = [&](uint64_t Xm2vWork::*of, double n) { return (now.*of - before.*of) / n; };
-    fprintf(gPaceFile, "XCM work, a frame: %.1f passes, %.1f barriers, %.1f draws that read their target in place, %.1f through a copy "
-            "(%.2f MB); %.1f textures zeroed (%.2f MB); the runtime's own %.1f command buffers, %.2f ms on the GPU; %.1f submissions; "
+    fprintf(gPaceFile, "XCM work, a frame: %.1f passes, %.1f barriers; draws that read their target: %.1f in the tile, %.1f after a barrier, "
+            "%.1f through a copy (%.2f MB); %.1f textures zeroed (%.2f MB); the runtime's own %.1f command buffers, %.2f ms on the GPU; %.1f submissions; "
             "a command buffer: %.2f ms to scheduled, %.2f to the GPU, %.2f from its end to the handlers\n",
-            each(&Xm2vWork::passes, f), each(&Xm2vWork::barriers, f), each(&Xm2vWork::loop_reads, f), each(&Xm2vWork::read_copies, f),
+            each(&Xm2vWork::passes, f), each(&Xm2vWork::barriers, f), each(&Xm2vWork::tile_reads, f), each(&Xm2vWork::loop_reads, f),
+            each(&Xm2vWork::read_copies, f),
             each(&Xm2vWork::read_copy_bytes, f) / 1e6, each(&Xm2vWork::clears, f), each(&Xm2vWork::clear_bytes, f) / 1e6,
             each(&Xm2vWork::own_buffers, f), each(&Xm2vWork::own_gpu, f) / 1e6, each(&Xm2vWork::submissions, f),
             each(&Xm2vWork::to_scheduled, b) / 1e6, each(&Xm2vWork::to_gpu, b) / 1e6, each(&Xm2vWork::to_handler, b) / 1e6);
     before = now;
+    std::vector<std::pair<uint64_t, std::string>> most;
+    for (auto &[what, made] : gPaceTextures) most.push_back({made.first * made.second, std::to_string(made.first) + " of " + what});
+    std::sort(most.rbegin(), most.rend());
+    fprintf(gPaceFile, "XCM textures made:");
+    for (size_t i = 0; i < most.size() && i < 6; i++) fprintf(gPaceFile, "%s %s", i ? ";" : "", most[i].second.c_str());
+    fprintf(gPaceFile, "\n");
+    gPaceTextures.clear();
 }
 // At the commit of a command buffer that draws surfaces: the time since the last one of the display's, where it is one too,
 // and the line when it is due.
@@ -3256,6 +3278,7 @@ static id xcmDev_newTexture(id self, SEL, MTLTextureDescriptor *desc) {
     uint64_t began = xcmPaceStart();
     Xm2vTexture *t = xm2v_texture_new(gXm2vDevice, &td);
     xcmPaceAdd(&XcmPace::texture, began);
+    if (t) xcmPaceTexture(td);
     if (!t) {
         const char *err = xm2v_last_error() ?: "?";
         static int sNewTexFailLogs = 0;

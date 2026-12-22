@@ -1,0 +1,273 @@
+Upstream: Mesa 26.3.1 (https://archive.mesa3d.org/mesa-26.3.1.tar.xz), after 0001
+Upstream-License: MIT
+Patch-License: MIT (provided under the same license as upstream)
+Subject: hk: VK_EXT_shader_tile_image, colour reads
+
+A draw of a dynamic rendering that reads its own colour attachment through the attachment feedback loop needs a barrier
+after the draws before it, and a barrier ends the render: the attachment is stored to memory and loaded again for each.
+macOS's WindowServer blends so (Metal's framebuffer fetch): 92 such draws a frame of 3024x1964 while a window is dragged on
+an M2 Pro, in 59 passes, 10 ms of the GPU's time where a frame at 120 Hz has 8.3.
+
+A tile image's read is 0001's read of the tile, in rasterization order, with no barrier and the render going on:
+metal2vulkan takes it for [[color(n)]] where the device has the extension with coherent reads. Colour alone, at any
+sample count, where 0001's state is known with the fragment shader (the formats, the samples, no spilled attachment) and
+the attachment locations are the identity. A tile image has no read of memory to fall back to: a pipeline without that
+state (the fragment shader of a graphics pipeline library, a shader object) is refused with
+VK_ERROR_FEATURE_NOT_PRESENT and says why.
+
+diff --git a/src/asahi/vulkan/hk_physical_device.c b/src/asahi/vulkan/hk_physical_device.c
+index c5a51c8..3b75915 100644
+--- a/src/asahi/vulkan/hk_physical_device.c
++++ b/src/asahi/vulkan/hk_physical_device.c
+@@ -214,6 +214,7 @@ hk_get_device_extensions(const struct hk_instance *instance,
+       .EXT_shader_subgroup_ballot = true,
+       .EXT_shader_subgroup_vote = true,
+       .EXT_shader_uniform_buffer_unsized_array = true,
++      .EXT_shader_tile_image = true,
+       .EXT_shader_viewport_index_layer = true,
+       .EXT_subgroup_size_control = true,
+ #ifdef HK_USE_WSI_PLATFORM
+@@ -623,6 +624,11 @@ hk_get_device_features(
+       .rasterizationOrderDepthAttachmentAccess = false,
+       .rasterizationOrderStencilAttachmentAccess = false,
+ 
++      /* VK_EXT_shader_tile_image: colour alone (hk_shader.c) */
++      .shaderTileImageColorReadAccess = true,
++      .shaderTileImageDepthReadAccess = false,
++      .shaderTileImageStencilReadAccess = false,
++
+       /* VK_KHR_robustness2 */
+       .robustBufferAccess2 = true,
+       .robustImageAccess2 = true,
+@@ -1026,6 +1032,11 @@ hk_get_device_properties(const struct agx_device *dev,
+ 
+       /* VK_EXT_physical_device_drm gets populated later */
+ 
++      /* VK_EXT_shader_tile_image */
++      .shaderTileImageCoherentReadAccelerated = true,
++      .shaderTileImageReadSampleFromPixelRateInvocation = false,
++      .shaderTileImageReadFromHelperInvocation = false,
++
+       /* VK_EXT_provoking_vertex */
+       .provokingVertexModePerPipeline = true,
+       .transformFeedbackPreservesTriangleFanProvokingVertex = true,
+diff --git a/src/asahi/vulkan/hk_shader.c b/src/asahi/vulkan/hk_shader.c
+index fae5d1a..ecbf152 100644
+--- a/src/asahi/vulkan/hk_shader.c
++++ b/src/asahi/vulkan/hk_shader.c
+@@ -80,8 +80,14 @@ struct hk_fs_key {
+    uint8_t tib_rt_count;
+    uint16_t tib_formats[HK_MAX_RTS]; /* enum pipe_format */
+    uint8_t tib_input_rt[HK_MAX_RTS];
++
++   /** Fragment output location i is colour attachment i for every i, so a tile
++    * image's Location (VK_EXT_shader_tile_image) names the attachment.
++    */
++   bool tib_locations;
++   uint8_t pad;
+ };
+-static_assert(sizeof(struct hk_fs_key) == 4 + 3 * HK_MAX_RTS, "packed");
++static_assert(sizeof(struct hk_fs_key) == 6 + 3 * HK_MAX_RTS, "packed");
+ 
+ struct hk_vs_key {
+    struct agx_velem_key attribs[32];
+@@ -249,9 +255,11 @@ hk_fs_key_tib(const struct hk_fs_key *key)
+ 
+ /* Colour input attachments that are the render's colour attachments are read
+  * from the tile, in rasterization order, where the fragment shader's state
+- * fixes the tilebuffer: the colour formats, one sample (an input attachment of
+- * a multisampled render reads any sample), no spilled render target, and the
+- * input attachment map. Whether the pipeline asks for that order does not
++ * fixes the tilebuffer: the colour formats, the samples, no spilled render
++ * target, and the input attachment map. (One of a multisampled render reads any
++ * sample, so lower_tile_input_attachment leaves those.) A tile image is read
++ * from the tile alone, under the same conditions. Whether the pipeline asks for
++ * that order does not
+  * matter: in a graphics pipeline library the colour blend state that carries
+  * the flag is another library's, compiled apart from the fragment shader, and
+  * the tile holds every earlier write of the pixel, which is what a read after
+@@ -276,11 +283,10 @@ hk_populate_fs_tib_key(struct hk_fs_key *key,
+    if (state->rp == NULL || state->ms == NULL ||
+        state->rp->attachments == MESA_VK_RP_ATTACHMENT_INFO_INVALID ||
+        BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
+-       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP) ||
+-       state->ms->rasterization_samples != VK_SAMPLE_COUNT_1_BIT)
++       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP))
+       return;
+ 
+-   struct hk_fs_key k = {.tib_samples = 1};
++   struct hk_fs_key k = {.tib_samples = state->ms->rasterization_samples};
+    k.tib_rt_count = state->rp->color_attachment_count;
+    for (unsigned i = 0; i < k.tib_rt_count; ++i) {
+       k.tib_formats[i] =
+@@ -304,6 +310,11 @@ hk_populate_fs_tib_key(struct hk_fs_key *key,
+          k.tib_input_rt[index] = c;
+    }
+ 
++   const struct vk_color_attachment_location_state *cal = state->cal;
++   k.tib_locations = !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP);
++   for (unsigned c = 0; cal && c < k.tib_rt_count; ++c)
++      k.tib_locations &= cal->color_map[c] == c;
++
+    if (getenv("HK_TILE_INPUTS_LOG")) {
+       mesa_logi("hk: tile reads: %u rt(s), formats %u %u %u %u, input->rt "
+                 "%d %d %d %d",
+@@ -313,42 +324,29 @@ hk_populate_fs_tib_key(struct hk_fs_key *key,
+    }
+ 
+    /* HK_TILE_INPUTS (bisecting on hardware): 0 reads every input attachment
+-    * as an image; single only in pipelines with one colour attachment
++    * as an image; single only in pipelines with one colour attachment. A tile
++    * image has no other read.
+     */
+    const char *only = getenv("HK_TILE_INPUTS");
+    if (only && (!strcmp(only, "0") ||
+                 (!strcmp(only, "single") && k.tib_rt_count != 1)))
+-      return;
++      memset(k.tib_input_rt, 0xff, sizeof(k.tib_input_rt));
+ 
+    key->tib_samples = k.tib_samples;
+    key->tib_rt_count = k.tib_rt_count;
+    memcpy(key->tib_formats, k.tib_formats, sizeof(k.tib_formats));
+    memcpy(key->tib_input_rt, k.tib_input_rt, sizeof(k.tib_input_rt));
++   key->tib_locations = k.tib_locations;
+ }
+ 
+-/* A colour input attachment's read as a read of the tile (fbfetch), which
++/* Replaces intr by a read of colour attachment rt from the tile (fbfetch), which
+  * agx_nir_lower_tilebuffer lowers once the outputs went to the epilog: the
+  * hardware orders it after every earlier fragment's write of the pixel.
+  */
+-static bool
+-lower_tile_input_attachment(nir_builder *b, nir_intrinsic_instr *intr,
+-                            void *data)
++static void
++replace_by_tile_read(nir_builder *b, nir_intrinsic_instr *intr,
++                     const struct hk_fs_key *key, unsigned rt)
+ {
+-   const struct hk_fs_key *key = data;
+-
+-   /* vk_nir_lower_input_attachment_loads: base is the input attachment index,
+-    * src[3] the offset into an array of them
+-    */
+-   if (intr->intrinsic != nir_intrinsic_image_deref_input_attachment_load ||
+-       nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS ||
+-       !nir_src_is_const(intr->src[3]))
+-      return false;
+-
+-   unsigned index = nir_intrinsic_base(intr) + nir_src_as_uint(intr->src[3]);
+-   if (index >= HK_MAX_RTS || key->tib_input_rt[index] == 0xff)
+-      return false;
+-
+-   unsigned rt = key->tib_input_rt[index];
+    enum pipe_format format = key->tib_formats[rt];
+    unsigned comps = util_format_get_nr_components(format);
+    unsigned bit_size = intr->def.bit_size;
+@@ -385,9 +383,80 @@ lower_tile_input_attachment(nir_builder *b, nir_intrinsic_instr *intr,
+    nir_def *texel = nir_vec(b, chans, intr->def.num_components);
+    nir_def_replace(&intr->def, texel);
+    b->shader->info.fs.uses_fbfetch_output = true;
++}
++
++/* A colour input attachment's read as a read of the tile */
++static bool
++lower_tile_input_attachment(nir_builder *b, nir_intrinsic_instr *intr,
++                            void *data)
++{
++   const struct hk_fs_key *key = data;
++
++   /* vk_nir_lower_input_attachment_loads: base is the input attachment index,
++    * src[3] the offset into an array of them
++    */
++   if (intr->intrinsic != nir_intrinsic_image_deref_input_attachment_load ||
++       nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_SUBPASS ||
++       !nir_src_is_const(intr->src[3]))
++      return false;
++
++   unsigned index = nir_intrinsic_base(intr) + nir_src_as_uint(intr->src[3]);
++   if (index >= HK_MAX_RTS || key->tib_input_rt[index] == 0xff)
++      return false;
++
++   replace_by_tile_read(b, intr, key, key->tib_input_rt[index]);
+    return true;
+ }
+ 
++/* A tile image's read (VK_EXT_shader_tile_image). In a multisampled render its
++ * sample is the invocation's own (shaderTileImageReadSampleFromPixelRateInvocation
++ * is false), which the sample loop gives the read.
++ */
++static bool
++lower_tile_image(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const struct hk_fs_key *key = data;
++
++   if (intr->intrinsic != nir_intrinsic_load_tile_image ||
++       !nir_src_is_const(intr->src[0]) || !key->tib_locations)
++      return false;
++
++   unsigned rt = nir_intrinsic_io_semantics(intr).location - FRAG_RESULT_DATA0 +
++                 nir_src_as_uint(intr->src[0]);
++   if (rt >= key->tib_rt_count)
++      return false;
++
++   if (key->tib_samples > 1)
++      b->shader->info.fs.uses_sample_shading = true;
++
++   replace_by_tile_read(b, intr, key, rt);
++   return true;
++}
++
++static bool
++is_tile_image(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   *(bool *)data |= intr->intrinsic == nir_intrinsic_load_tile_image;
++   return false;
++}
++
++/* Tile image reads left in a shader hk_lower_nir lowered: nothing else can read
++ * the tile, so its pipeline is not made
++ */
++static VkResult
++hk_check_tile_images(struct hk_device *dev, nir_shader *nir)
++{
++   bool left = false;
++   nir_shader_intrinsics_pass(nir, is_tile_image, nir_metadata_all, &left);
++   if (!left)
++      return VK_SUCCESS;
++
++   return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
++                    "a tile image read needs the colour formats, the samples "
++                    "and the attachment locations with the fragment shader, "
++                    "and no spilled colour attachment");
++}
++
+ /* HK_TILE_INPUTS_LOG: the input attachment reads a fragment shader still has
+  * once the tile reads are lowered, by kind, which nir_lower_input_attachments
+  * makes image reads
+@@ -1019,6 +1088,12 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
+          NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+                   lower_tile_input_attachment, nir_metadata_control_flow,
+                   &fs_key);
++
++         bool tile_images = false;
++         NIR_PASS(tile_images, nir, nir_shader_intrinsics_pass,
++                  lower_tile_image, nir_metadata_control_flow, &fs_key);
++         if (tile_images)
++            NIR_PASS(_, nir, nir_remove_dead_derefs);
+       }
+ 
+       if (getenv("HK_TILE_INPUTS_LOG"))
+@@ -1558,6 +1633,13 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
+                    info->set_layouts, features, state);
+    }
+ 
++   result = hk_check_tile_images(dev, nir);
++   if (result != VK_SUCCESS) {
++      ralloc_free(nir);
++      hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
++      return result;
++   }
++
+    mesa_shader_stage sw_stage = nir->info.stage;
+ 
+    union hk_key key_tmp, *key = NULL;
