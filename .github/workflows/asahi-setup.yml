@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Setting the hosted system up on a Mac's Asahi Linux (tools/asahi/xnulinux setup) in containers of the two distributions
+# it knows, with their real packages, compilers and DKMS: the kernel's headers and modules, the GPU bridge, xnu-vt. What a
+# container cannot have is a stand-in: the running kernel's name, its page size, the device tree, the disk and the
+# collection (nothing of Apple's is here). And the Mac's part (tools/asahi/mac/prepare.sh) under macOS's own bash and tar.
+name: asahi-setup
+on:
+  push:
+    paths: [.github/workflows/asahi-setup.yml, tools/asahi/**, tools/dkms/**, tools/dgx-spark/gpu/build-virglrenderer.sh, gpu/xnu-drm/**, tools/hosted/xnu-vt/**, tests/scripts/asahi-*]
+  pull_request:
+    paths: [.github/workflows/asahi-setup.yml, tools/asahi/**, tools/dkms/**, tools/dgx-spark/gpu/build-virglrenderer.sh, gpu/xnu-drm/**, tools/hosted/xnu-vt/**, tests/scripts/asahi-*]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  linux:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: CentOS Stream 10, image: 'quay.io/centos/centos:stream10' }
+          - { name: Fedora 44, image: 'quay.io/fedora/fedora:44' }
+    name: ${{ matrix.name }}
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: A 16K kernel, as the running one
+        run: |
+          if [ -e /etc/centos-release ]; then
+            dnf install -y -q epel-release dnf-plugins-core
+            dnf config-manager --set-enabled crb
+            printf '[asahi]\nname=CentOS Hyperscale Asahi\nbaseurl=https://mirror.stream.centos.org/SIGs/10-stream/hyperscale/aarch64/packages-asahi/\ngpgcheck=0\n' > /etc/yum.repos.d/asahi.repo
+            dnf install -y -q --disablerepo='*' --enablerepo=asahi --enablerepo=baseos --enablerepo=appstream kernel-16k-core kernel-16k-modules-core
+          else
+            dnf install -y -q kernel-16k-core kernel-16k-modules-core
+          fi
+          dnf install -y -q sudo kmod findutils diffutils tar awk
+          mkdir -p /opt/stand-in /tmp/dt
+          rpm -q --qf '%{version}-%{release}.%{arch}+16k\n' kernel-16k-core | tail -1 > /tmp/running
+          printf '#!/bin/bash\n[ "$*" != -r ] || { cat /tmp/running; exit; }\nexec /usr/bin/uname "$@"\n' > /opt/stand-in/uname
+          printf '#!/bin/bash\n[ "$*" != PAGESIZE ] || { echo 16384; exit; }\nexec /usr/bin/getconf "$@"\n' > /opt/stand-in/getconf
+          printf '#!/bin/bash\nprintf "Avail\\n 90G\\n"\n' > /opt/stand-in/df
+          chmod +x /opt/stand-in/*; printf 'apple,j414s\0apple,t6020\0' > /tmp/dt/compatible
+          echo 'Defaults !secure_path' > /etc/sudoers.d/stand-in; chmod 440 /etc/sudoers.d/stand-in
+          echo "the kernel: $(cat /tmp/running)"
+      - name: xnulinux setup, twice
+        run: |
+          export PATH=/opt/stand-in:$PATH DT=/tmp/dt XNUVM=/tmp/xnuvm
+          mkdir -p $XNUVM/host/fw/xnu; for f in mac.img mac.conf host/fw/xnu/kc.bin host/fw/xnu/trustcache-mac.bin; do echo stand-in > $XNUVM/$f; done
+          tools/asahi/xnulinux setup
+          tools/asahi/xnulinux setup > /tmp/again; grep "are there" /tmp/again
+      - name: What it left
+        run: |
+          export PATH=/opt/stand-in:$PATH XNUVM=/tmp/xnuvm; K=$(cat /tmp/running)
+          xnulinux status | tee /tmp/status || true
+          grep "ok       fki.ko and xnu.ko for this kernel, $K" /tmp/status
+          modinfo -k "$K" -F vermagic xnu | grep "^$K "
+          ldd $XNUVM/host/drm/xnudrmd | grep "libvirglrenderer.* $XNUVM/host/virgl/prefix/"
+          test -x $XNUVM/host/xnu-vt; test -L $XNUVM/host/modules.sh
+          python3 -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk'
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: prepare.sh with stand-ins for tart and the downloads
+        run: /bin/bash tests/scripts/asahi-mac-prepare.test.sh
+      - name: prepare.sh --check with the system's own tools
+        run: |
+          s=0; /bin/bash tools/asahi/mac/prepare.sh --check --out "$HOME/out" 2>&1 | tee out.txt || s=$?
+          grep 'the hosted system.s macOS: 27.3' out.txt; grep 'GB free' out.txt
+          grep 'which Linux does not read as it is' out.txt     # APFS, by diskutil's and plutil's answers
+          grep -E 'nothing was changed|not on this Mac as it is' out.txt; test ! -e "$HOME/xnulinux-mac"

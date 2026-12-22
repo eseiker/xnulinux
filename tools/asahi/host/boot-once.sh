@@ -15,7 +15,7 @@
 # ("ttb at 0x103fff78000 is not mapped", no render node). nokaslr: the kernel stays where the boot loader put it, and
 # Linux's own tables stay out of the hosted kernel's address window.
 set -euo pipefail
-E=${ENTRIES:-/boot/loader/entries}; IOMEM=${IOMEM:-/proc/iomem}	# (other files: tests/scripts)
+E=${ENTRIES:-/boot/loader/entries}; IOMEM=${IOMEM:-/proc/iomem}; ALWAYS=${ALWAYS:-/etc/xnulinux-boot-args}	# (other files: tests/scripts)
 [ "$(id -u)" = 0 ] || { echo "as root: sudo bash $0" >&2; exit 1; }
 H=$(cd "$(dirname "$0")" && pwd)
 
@@ -40,8 +40,8 @@ case ${1:-} in
   remove)
     rm -f "$E"/*-xnulinux.conf; grub2-editenv - unset next_entry
     # what `always` wrote, as it wrote it
-    if [ -e /etc/xnulinux-boot-args ]; then
-      grubby --update-kernel=ALL --remove-args="$(cat /etc/xnulinux-boot-args)"; rm -f /etc/xnulinux-boot-args
+    if [ -e "$ALWAYS" ]; then
+      grubby --update-kernel=ALL --remove-args="$(cat "$ALWAYS")"; rm -f "$ALWAYS"
     fi
     echo "removed: the xnulinux boot entry, any next boot set to it, and its arguments on every kernel"; exit 0 ;;
   *) echo "usage: $0 [always|remove|args]" >&2; exit 2 ;;
@@ -49,8 +49,8 @@ esac
 if [ "${1:-}" = args ]; then echo "$ARGS"; exit 0; fi
 
 if [ "${1:-}" = always ]; then
-  [ ! -e /etc/xnulinux-boot-args ] || grubby --update-kernel=ALL --remove-args="$(cat /etc/xnulinux-boot-args)"
-  echo "$ARGS" > /etc/xnulinux-boot-args
+  [ ! -e "$ALWAYS" ] || grubby --update-kernel=ALL --remove-args="$(cat "$ALWAYS")"
+  echo "$ARGS" > "$ALWAYS"
   grubby --update-kernel=ALL --args="$ARGS"
   echo "every kernel boots with $ARGS (boot-once.sh remove: without again). Reboot, then: sudo bash $H/run.sh"; exit 0
 fi

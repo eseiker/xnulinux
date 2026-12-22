@@ -52,8 +52,10 @@ def check_macho(file, filetype):
         return Image(header + file.read(command_size))
 
 
-def check_kit(read):
+def check_kit(read, page):
     manifest = json.load(read('kit.json'))
+    if manifest['page_size'] != page:
+        raise ValueError(f'kit.json: a kernel for pages of {manifest["page_size"]} bytes, not {page}')
     if not re.fullmatch(r'[0-9a-f]{64}', manifest['kernelcache_sha256']):
         raise ValueError('kit.json: invalid kernelcache SHA-256')
 
@@ -97,7 +99,8 @@ def check_kit(read):
 
 
 def check_archive(path):
-    if path.name in {'apple-kc-kit.tar', 'apple-kc-kit.tar.gz'}:
+    page = {'apple-kc-kit': 4096, 'apple-kc-kit-16k': 16384}.get(path.name.removesuffix('.gz').removesuffix('.tar'))
+    if page:
         root = 'apple-kc-kit'
     elif path.name == 'XnuCpuMetal.bundle.tar.gz':
         root = 'XnuCpuMetal.bundle'
@@ -127,7 +130,7 @@ def check_archive(path):
                 raise ValueError(f'missing archive file {root}/{name}')
             return tar.extractfile(member)
 
-        expected = check_kit(read) if root == 'apple-kc-kit' else METAL_FILES
+        expected = check_kit(read, page) if root == 'apple-kc-kit' else METAL_FILES
         optional = set() if root == 'apple-kc-kit' else METAL_OPTIONAL_FILES
         files = {f'{root}/{name}' for name in expected}
         allowed_files = files | {f'{root}/{name}' for name in optional}

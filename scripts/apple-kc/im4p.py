@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Unpack a kernelcache for scripts/apple-kc/link.sh, with python3 alone (and lzfse for an LZFSE payload):
+"""Unpack a kernelcache for scripts/apple-kc/link.sh, with python3 alone (and lzfse, or macOS's own compression_tool, for
+an LZFSE payload):
 
     im4p.py INPUT OUTPUT [MEMBER]
 
 INPUT is an IPSW (a zip: MEMBER, default kernelcache.release.vma2, is read from it), an IPSW's URL (Apple's own:
 only the member is downloaded, with HTTP range requests), an IM4P, an IMG4 with the IM4P in it (the kernelcache file of
 an installed macOS, on its Preboot volume), or an unpacked Mach-O (copied). An IM4P is DER: SEQUENCE { "IM4P", type,
-description, OCTET STRING payload, ... }; the payload is LZFSE ("bvx2...", decoded by the lzfse tool: apt install
-lzfse), LZSS ("complzss" with Apple's 0x180-byte header), or plain.
+description, OCTET STRING payload, ... }; the payload is LZFSE ("bvx2...", decoded by the lzfse tool, apt install
+lzfse, or in macOS by compression_tool), LZSS ("complzss" with Apple's 0x180-byte header), or plain.
 
 A file that is cut short or does not unpack to what it says is refused, and OUTPUT is not written: the DER lengths
 must fit the file, the unpacked size must be the one the IM4P (LZFSE) or the LZSS header states, and the result must
@@ -187,15 +188,16 @@ def main():
         return
     body, size = payload(data)
     if body[:4] == b'bvx2':
-        lz = shutil.which('lzfse')
-        if not lz:
+        lzfse, macos = shutil.which('lzfse'), shutil.which('compression_tool')
+        if not lzfse and not macos:
             raise SystemExit('the kernelcache is LZFSE-compressed: install lzfse (apt install lzfse)')
+        decode = [lzfse, '-decode'] if lzfse else [macos, '-decode', '-a', 'lzfse']
         # beside OUTPUT, moved there once it is known to be whole
         with tempfile.NamedTemporaryFile() as f, tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(dst))) as d:
             f.write(body)
             f.flush()
             out = os.path.join(d, 'kernelcache')
-            if subprocess.run([lz, '-decode', '-i', f.name, '-o', out]).returncode != 0 or not os.path.exists(out):
+            if subprocess.run([*decode, '-i', f.name, '-o', out]).returncode != 0 or not os.path.exists(out):
                 raise SystemExit(f'{src}: lzfse could not decode the payload (damaged?)')
             have = os.path.getsize(out)
             if size is not None and have != size:

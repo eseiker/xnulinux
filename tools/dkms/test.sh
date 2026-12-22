@@ -11,6 +11,7 @@ R=$(cd "$(dirname "$0")/../.." && pwd); I=$R/tools/dkms/install.sh
 has() {	# has KERNEL: both modules, for that kernel, with their licenses, and xnu.ko's symbols from fki.ko
   local m; for m in fki xnu; do
     [ "$(modinfo -k "$1" -F vermagic $m | cut -d' ' -f1)" = "$1" ] || { echo "FAIL  $m.ko of $1"; dkms status; exit 1; }
+    [ "$(find "/lib/modules/$1/" -name "$m.ko*" | wc -l)" = 1 ] || { echo "FAIL  more than one $m.ko:"; find "/lib/modules/$1/" -name "$m.ko*"; exit 1; }
   done
   [ "$(modinfo -k "$1" -F license xnu)" = Proprietary ] && [ "$(modinfo -k "$1" -F license fki)" = GPL ] &&
     [ "$(modinfo -k "$1" -F depends xnu)" = fki ] || { echo "FAIL  licenses or dependencies of $1"; exit 1; }
