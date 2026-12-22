@@ -89,7 +89,7 @@ gpu() {	# the GPU bridge and xnu-vt
   local -x PKG_CONFIG_PATH=$p/lib64/pkgconfig
   make -B -C "$R/gpu/xnu-drm" xnudrmd LDLIBS="$(pkg-config --libs virglrenderer) -Wl,-rpath,$p/lib64"
   install -m 755 "$R/gpu/xnu-drm/xnudrmd" "$H/drm/xnudrmd"
-  make -C "$R/tools/hosted/xnu-vt"; install -m 755 "$R/tools/hosted/xnu-vt/xnu-vt" "$H/xnu-vt"
+  make -C "$R/tools/hosted/xnu-vt"	# (it stays there, where run.sh takes it for view's frames)
 }
 
 setup() {
@@ -139,6 +139,7 @@ status() {
     [ "$(cat "$H/fw/xnu/kc.abi")" = "$(abi)" ] || line 1 "a kc.bin for this checkout's xnu.ko (interface version $(abi); it is $(cat "$H/fw/xnu/kc.abi")): xnulinux setup"
   elif [ -s "$H/fw/xnu/kc.bin" ]; then echo "  note     kc.bin was linked by hand: this checkout's xnu.ko loads one of interface version $(abi) only"; fi
   if [ -x "$H/drm/xnudrmd" ]; then line 0 "the GPU bridge"; else line 1 "the GPU bridge (without it the hosted system draws on its CPUs)"; fi
+  if [ -x "$R/tools/hosted/xnu-vt/xnu-vt" ]; then line 0 "xnu-vt"; else line 1 "xnu-vt, which view and vt show the screen with: xnulinux setup"; fi
   if grep -qE '(^| )(cma=[^ ]*@|mem=6G)' /proc/cmdline; then line 0 "this boot has memory set aside"; else line 1 "memory set aside in this boot: xnulinux boot, and a reboot"; fi
   if [ -d /sys/module/xnu ]; then echo "  running"; else echo "  not running"; fi
   return $bad
@@ -154,6 +155,6 @@ case ${1:-} in
   stop) exec sudo bash "$H/stop.sh" ;;
   view) shift; exec "$H/view.sh" "$@" ;;
   vt) shift
-    exec sudo "$H/xnu-vt" --tty /dev/tty8 --card /dev/dri/by-path/platform-soc:display-subsystem-card --output gpu --mode native@2 --input "$H/run/input" "$@" ;;
+    exec sudo "$R/tools/hosted/xnu-vt/xnu-vt" --tty /dev/tty8 --card /dev/dri/by-path/platform-soc:display-subsystem-card --output gpu --mode native@2 --input "$H/run/input" "$@" ;;
   *) sed -n '3,18p' "$0" | cut -c3- >&2; exit 2 ;;
 esac
