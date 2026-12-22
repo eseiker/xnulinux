@@ -64,6 +64,8 @@ The pointer's positions go to XnuInput every 2 ms on the path between the device
 reports less often than the display is refreshed left a dragged window standing still in the frames without a report.
 Two keys tell uneven input from uneven drawing: Ctrl-Alt-G moves the pointer to and fro by itself, evenly, for ten
 seconds (hold a window by its title bar meanwhile), and Ctrl-Alt-R sends the reports as they come, and again smoothed.
+After Ctrl-Alt-G with `--output gpu`, `xnu-vt` says how many pixels the window went in each frame shown, from the frames
+themselves: a window with text or pictures in it can be followed, a plain one cannot.
 With `--stats SECONDS`, `xnu-vt` says how often the devices reported and how many of macOS's frames had no new position.
 
 With NVIDIA's driver both outputs need `nvidia-drm` loaded with `modeset=1`. The hosted pointer's image is a layer of

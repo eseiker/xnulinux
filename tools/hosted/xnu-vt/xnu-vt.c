@@ -254,6 +254,13 @@ static void grab_devices(int on)
     ndev = kept;
 }
 
+static void gpu_hold(void)
+{
+    __atomic_store_n(&gpu_wanted, 1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&gpu_lock);
+    __atomic_store_n(&gpu_wanted, 0, __ATOMIC_RELEASE);
+}
+
 /* The pointer's way from the devices to macOS. A device reports at a rate of its own, XnuInput looks for reports every
  * 4 ms and more, and WindowServer moves a dragged window to the last position it has as it makes a frame: of 120 frames a
  * second, one in five has no new position where a pad reports 95 times, and the window stands still in it however well
@@ -267,11 +274,25 @@ static double rx, ry;   /* where the devices have the pointer; px, py: where it 
 static struct { uint64_t t; double x, y; } path[3];   /* the last reports, the newest last */
 static int path_fd = -1, path_on, moved, smooth = 1;
 /* Ctrl-Alt-G: the pointer goes to and fro by itself for GLIDE_US, evenly, whatever the devices report: a window held
- * meanwhile that does not move evenly is not drawn or shown evenly. Ctrl-Alt-R: the path above, or each report as it comes. */
+ * meanwhile that does not move evenly is not drawn or shown evenly. In the first half its position is sent every
+ * PATH_TICK_US, in the second every PAD_TICK_US, as often as a pad reports. What the window did is measured in the frames
+ * shown (track_shown) and said at the end. Ctrl-Alt-R: the path above, or each report as it comes. */
 #define GLIDE_US 10000000
 #define GLIDE_SPEED 1000   /* output pixels a second */
 #define GLIDE_REACH 500    /* to each side */
-static uint64_t glide_end, glide_last;
+#define PAD_TICK_US 8000
+static uint64_t glide_end, glide_last, glide_turn;   /* glide_turn: when it last turned round */
+
+/* The frames shown while the pointer goes by itself: of each the pixels in some rows below the pointer, to either side */
+#define TRACK_ROWS 16
+#define TRACK_SIDE 300
+#define TRACK_MOST 60      /* pixels a frame looked for */
+#define TRACK_FRAMES 1400
+static struct track {
+    int fresh, slow, turning, x;   /* another surface than the one before; the second half; a turn is not long past; the first pixel's column */
+    uint8_t green[TRACK_ROWS][2 * TRACK_SIDE];
+} *track;
+static int tracked, tracking;      /* tracking: the presenting thread fills track (set and cleared under gpu_lock) */
 static double glide_low, glide_high, glide_speed;
 
 static void pointer(void)
@@ -290,9 +311,9 @@ static void pointer(void)
     pthread_mutex_unlock(&pace_lock);
 }
 
-static void path_timer(int on)
+static void path_timer(int every_us)
 {
-    struct itimerspec t = {{0, on ? PATH_TICK_US * 1000 : 0}, {0, on ? PATH_TICK_US * 1000 : 0}};
+    struct itimerspec t = {{0, every_us * 1000}, {0, every_us * 1000}};
     if (timerfd_settime(path_fd, 0, &t, NULL))
         die("the pointer's timer: %s", strerror(errno));
 }
@@ -303,7 +324,8 @@ static void path_rest(void)
     px = rx;
     py = ry;
     path_on = 0;
-    path_timer(glide_end != 0);
+    if (!glide_end)
+        path_timer(0);
     pointer();
 }
 
@@ -349,10 +371,72 @@ static void path_report(uint64_t t)
         path[2].x = rx;
         path[2].y = ry;
         if (!path_on)
-            path_timer(1);
+            path_timer(PATH_TICK_US);
         path_on = 1;
     }
     clicked = moved = 0;
+}
+
+/* How far the picture around the pointer went from one frame to the next: the shift with the least difference. -1: the rows
+ * are too plain to tell. */
+static int track_shift(const struct track *a, const struct track *b)
+{
+    long least = -1, most = 0;
+    int shift = 0;
+    for (int d = -TRACK_MOST; d <= TRACK_MOST; d++) {
+        /* the picture's column c is at c - b->x in b, and was d to the left in a */
+        int from = b->x > a->x + d ? b->x : a->x + d, to = (b->x < a->x + d ? b->x : a->x + d) + 2 * TRACK_SIDE;
+        long sum = 0;
+        if (to - from < TRACK_SIDE)
+            continue;
+        for (int r = 0; r < TRACK_ROWS; r++)
+            for (int c = from; c < to; c++)
+                sum += abs(b->green[r][c - b->x] - a->green[r][c - d - a->x]);
+        sum = sum * 100 / (to - from);
+        if (least < 0 || sum < least) {
+            least = sum;
+            shift = d;
+        }
+        most = sum > most ? sum : most;
+    }
+    return most < 100 * TRACK_ROWS / 4 || least * 2 > most ? -1 : abs(shift);
+}
+
+static void track_say(void)
+{
+    for (int slow = 0; slow < 2; slow++) {
+        int shown = 0, fresh = 0, still = 0, jumps = 0, plain = 0, last = -1, moves = 0;
+        double sum = 0, squares = 0;
+        char line[1200] = "";
+        for (int i = 0, n = 0; i < tracked; i++) {
+            const struct track *t = &track[i];
+            int before = last;
+            last = i;
+            if (t->slow != slow || t->turning || before < 0)
+                continue;
+            int d = track_shift(&track[before], t);
+            shown++;
+            fresh += t->fresh;
+            if (n < (int)sizeof line - 16 && shown > 60 && shown <= 300)
+                n += snprintf(line + n, sizeof line - n, d < 0 ? " ?" : t->fresh ? " %d" : d ? " %d*" : " -", d);
+            if (d < 0) {
+                plain++;
+                continue;
+            }
+            moves++;
+            sum += d;
+            squares += d * d;
+            still += d == 0;
+            jumps += d > 1.6 * GLIDE_SPEED / scale / 120;
+        }
+        double mean = moves ? sum / moves : 0;
+        fprintf(stderr, "xnu-vt: the window, a position every %d ms: %d frames shown, %d of them macOS's new ones; it went %.1f pixels a frame "
+                "(the pointer %.1f), uneven by %.1f; it stood still in %d, went more than 1.6 times as far in %d; %d too plain to tell\n",
+                (slow ? PAD_TICK_US : PATH_TICK_US) / 1000, shown, fresh, mean, (double)GLIDE_SPEED / scale / 120,
+                sqrt(moves ? squares / moves - mean * mean : 0), still, jumps, plain);
+        /* (*: the surface named was the last one's: XnuDisplay gave up the frame between, and macOS drew in the one shown) */
+        fprintf(stderr, "xnu-vt: pixels in each frame shown (-: no new frame, *: in the same surface):%s\n", line);
+    }
 }
 
 static void path_tick(void)
@@ -364,9 +448,21 @@ static void path_tick(void)
         if (rx >= glide_high || rx <= glide_low) {
             rx = rx >= glide_high ? glide_high : glide_low;
             glide_speed = rx == glide_high ? -fabs(glide_speed) : fabs(glide_speed);
+            glide_turn = now;
+        }
+        static int slow;
+        if (slow != (now > glide_end - GLIDE_US / 2)) {
+            slow = !slow;
+            path_timer(slow ? PAD_TICK_US : PATH_TICK_US);
         }
         if (now >= glide_end) {
             glide_end = 0;
+            if (gpu) {
+                gpu_hold();
+                tracking = 0;
+                pthread_mutex_unlock(&gpu_lock);
+                track_say();
+            }
             fprintf(stderr, "xnu-vt: the pointer is the devices' again\n");
         }
         pthread_mutex_lock(&pace_lock);
@@ -397,7 +493,16 @@ static void glide(void)
     glide_speed = (double)GLIDE_SPEED / scale;
     glide_last = now_us();
     glide_end = glide_last + GLIDE_US;
-    path_timer(1);
+    glide_turn = glide_last;
+    if (gpu) {
+        if (!track && !(track = malloc(TRACK_FRAMES * sizeof *track)))
+            die("out of memory");
+        gpu_hold();
+        tracked = 0;
+        tracking = 1;
+        pthread_mutex_unlock(&gpu_lock);
+    }
+    path_timer(PATH_TICK_US);
     fprintf(stderr, "xnu-vt: the pointer goes to and fro by itself for %d s\n", GLIDE_US / 1000000);
 }
 
@@ -578,6 +683,7 @@ static void resize(int w, int h)
     ry = py;
     path_on = 0;
     glide_end = 0;
+    tracking = 0;   /* (the presenting thread waits meanwhile) */
     path_timer(0);
     width = w;
     height = h;
@@ -625,13 +731,6 @@ static int foreign_dmabuf(const struct range *ranges, unsigned count)
             strerror(errno));
     close(hc);
     return fd;
-}
-
-static void gpu_hold(void)
-{
-    __atomic_store_n(&gpu_wanted, 1, __ATOMIC_RELEASE);
-    pthread_mutex_lock(&gpu_lock);
-    __atomic_store_n(&gpu_wanted, 0, __ATOMIC_RELEASE);
 }
 
 /* The frame XnuDisplay names at `seq` as a view (of width 0 when it cannot be shown). 0: it changed meanwhile. */
@@ -746,6 +845,25 @@ static int is_new(struct named n, struct named shown)
     return !(n.seq & 1) && n.id != shown.id;
 }
 
+/* The frame just shown, for track_say. */
+static void track_shown(const struct vkp_view *v, int fresh, uint64_t now)
+{
+    if (!tracking || tracked == TRACK_FRAMES || !v->width)
+        return;
+    struct track *t = &track[tracked++];
+    int x = (int)px - TRACK_SIDE, right = v->width - 2 * TRACK_SIDE;
+    t->fresh = fresh;
+    t->slow = now > glide_end - GLIDE_US / 2;
+    t->turning = now - glide_turn < 150000;
+    t->x = x < 0 ? 0 : x > right ? right : x;
+    for (int r = 0; r < TRACK_ROWS; r++) {
+        int y = (int)py + 8 + r * 37, bottom = (int)v->height - 1;
+        const uint8_t *row = (const uint8_t *)surfaces[v->source].map + v->offset + (size_t)(y < bottom ? y : bottom) * v->row_pixels * 4;
+        for (int c = 0; c < 2 * TRACK_SIDE; c++)   /* green, of BGRA */
+            t->green[r][c] = row[(t->x + c) * 4 + 1];
+    }
+}
+
 static void *present_main(void *arg)
 {
     static const char *rows[ARROW_H + 1];
@@ -818,6 +936,7 @@ static void *present_main(void *arg)
         last_named = n;
         uint64_t t2 = now_us();
         vkp_frame_end(&v);
+        track_shown(&v, fresh, t1);
         ctl->present_beat = ctl->present_beat + 1;
         frames++;
         if (stats_s) {
@@ -938,6 +1057,11 @@ static void acquire(void)
 
 static void release(void)
 {
+    if (glide_end && gpu) {
+        gpu_hold();
+        tracking = 0;
+        pthread_mutex_unlock(&gpu_lock);
+    }
     glide_end = 0;
     path_on = 0;
     path_timer(0);
