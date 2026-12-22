@@ -370,6 +370,8 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
     BOOL _iosurfaceSyncedIn;
     BOOL _iosurfaceInPlace;   // the GPU works on the surface's own pages: nothing to copy either way
     BOOL _iosurfaceIsYCbCrBacking;
+    XcmTexture *_surfacePages;   // a framebuffer's (xcmDrawnApart): the texture over its pages, which the GPU copies this one to
+    XcmTexture *_viewed;         // the texture this one is a view of, where that one has _surfacePages
     BOOL _displayFenced;
     uint64_t _displayFenceChecked;
     XcmBuffer *_buffer;
@@ -674,6 +676,12 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
     @synchronized(self) {
         if (!_iosurface || !_handle || _iosurfaceInPlace) return;
         if (IOSurfaceLock(_iosurface, 0, nullptr) == kIOReturnSuccess) {
+            if (_surfacePages) {   // the command buffer's last pass copied it; the lock says the surface changed (its seed)
+                IOSurfaceUnlock(_iosurface, 0, nullptr);
+                _iosurfaceSeed = IOSurfaceGetSeed(_iosurface);
+                _iosurfaceSyncedIn = YES;
+                return;
+            }
             void *base = nullptr;
             size_t bpr = 0;
             if (xcmIOSurfacePlaneLayout(_iosurface, _iosurfacePlane, _width, _height, _pixelFormat, &base, &bpr)) {
@@ -876,6 +884,10 @@ static std::unordered_map<uint32_t, int> gDisplayPending;   // by surface id; ab
         view->_iosurfaceSeed = _iosurfaceSeed;
         view->_iosurfaceSyncedIn = _iosurfaceSyncedIn;
         view->_iosurfaceInPlace = _iosurfaceInPlace;
+        if (_surfacePages) {
+            view->_surfacePages = _surfacePages;
+            view->_viewed = _viewed ?: self;
+        }
     }
     if (view && _buffer && levelRange.location == 0 && sliceRange.location == 0) {
         view->_buffer = _buffer;
@@ -2538,6 +2550,16 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     for (id surface in inUse) IOSurfaceDecrementUseCount((__bridge IOSurfaceRef)surface);
     (void)toRelease;
 }
+// The framebuffers this command buffer drew apart, copied to their surfaces' pages by its last pass.
+- (void)copyToSurfacePages {
+    for (XcmTexture *tex in _dirtyIOSurfaceTextures) {
+        if (!tex->_surfacePages) continue;
+        Xm2vBlitEncoder *blit = xm2v_blit_encoder_new(_handle);
+        bool copied = blit && xm2v_blit_encoder_copy_texture(blit, (tex->_viewed ?: tex)->_handle, tex->_surfacePages->_handle);
+        if (blit) copied = xm2v_blit_encoder_end(blit) && copied;
+        if (!copied) fprintf(stderr, "XCM framebuffer not copied to surface %u: %s\n", IOSurfaceGetID(tex->_iosurface), xm2v_last_error() ?: "?");
+    }
+}
 - (void)commit {
     BOOL needsWait = NO;
     NSUInteger nSched = 0, nComp = 0, nDirty = 0, nRet = 0;
@@ -2548,6 +2570,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         nSched = _scheduledHandlers.count;
         nComp = _completedHandlers.count;
         nDirty = _dirtyIOSurfaceTextures.count;
+        if (_handle) [self copyToSurfacePages];
         _displayOnly = nDirty > 0;
         for (XcmTexture *tex in _dirtyIOSurfaceTextures) {
             if (![tex displayFenced]) { _displayOnly = NO; break; }
@@ -3313,6 +3336,15 @@ static XcmTexture *xcmNewTextureOverIOSurface(id self, MTLTextureDescriptor *des
     return tex;
 }
 
+// Whether a texture over a surface's pages is drawn as an image of its own, which the command buffer's last pass copies to
+// the pages: WindowServer's render targets, the framebuffers. XnuDisplay completes a swap before the next frame is on
+// screen, so WindowServer draws into a framebuffer the host may still be reading: drawn in place, the host showed it half
+// drawn (flicker). The copy is one pass of whole texels.
+static bool xcmDrawnApart(MTLTextureDescriptor *desc) {
+    static const bool sWindowServer = !strcmp(getprogname(), "WindowServer");
+    return sWindowServer && (desc.usage & MTLTextureUsageRenderTarget);
+}
+
 static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, IOSurfaceRef surface, NSUInteger plane) {
     if (xcmTraceOn()) fprintf(stderr, "XCM enter newTextureIOSurface desc=%p surf=%p plane=%lu\n", (__bridge void *)desc, surface, (unsigned long)plane);
     if (!gXm2vDevice || !desc) return nil;
@@ -3389,10 +3421,8 @@ static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, I
             }
         }
     }
-    if (surface) {
-        XcmTexture *over = xcmNewTextureOverIOSurface(self, desc, surface, plane);
-        if (over) return over;
-    }
+    XcmTexture *over = surface ? xcmNewTextureOverIOSurface(self, desc, surface, plane) : nil;
+    if (over && !xcmDrawnApart(desc)) return over;
     // Force Shared storage internally so replaceRegion/getBytes sync with IOSurface directly.
     MTLTextureDescriptor *copy = [desc copy];
     copy.storageMode = MTLStorageModeShared;
@@ -3415,6 +3445,7 @@ static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, I
         CFRetain(surface);
         tex->_iosurface = surface;
         tex->_iosurfacePlane = plane;
+        tex->_surfacePages = over;
         [tex syncFromIOSurfaceIfNeeded];
     }
     return tex;
