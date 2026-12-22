@@ -87,7 +87,7 @@ host, back to back; time from `kern.boottime` to the Dock process starting (firs
 
 What it took:
 
-- The machine identity (`xnu.ko model=`, default `VirtualMac2,1`): sandboxed processes read MobileGestalt's product type
+- The machine identity (`xnu.ko model=`, default `VirtualMac2,1`; on an Asahi host the Mac's own, `tools/asahi/README.md`): sandboxed processes read MobileGestalt's product type
   from `/product`'s `sub-product-type` and `unique-model` only; without them apsd aborted at every start and loginwindow's
   MDM pre-login check-in (`CP_PreLoginCheckIn`) waited about 100 s for it.
 - The user-space exception entry stores the user state and signs it once (it checked and re-signed it five times).
