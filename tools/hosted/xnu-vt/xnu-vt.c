@@ -525,63 +525,53 @@ static uint64_t now_us(void)
     return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
 }
 
-/* --stats: when macOS takes a swap (frame_submits) and when XnuDisplay then names its frame, seen every 100 us */
-static struct { unsigned long swaps, gaps, named; uint64_t longest, wait, wait_longest; } pace;
+/* --stats: the swaps macOS makes (frame_submits), and the frames XnuDisplay names, each a surface other than the last, seen
+ * every 100 us; late: named more than GAP_US after the one before */
+static struct { unsigned long swaps, frames, late; uint64_t longest; } pace;
 static pthread_mutex_t pace_lock = PTHREAD_MUTEX_INITIALIZER;
 #define GAP_US 12500   /* a frame and a half at 120 Hz */
 
 static void *pace_main(void *arg)
 {
     uint32_t submits = ctl->frame_submits, id = ctl->frame_id;
-    uint64_t swapped = 0;
-    int waiting = 0;
+    uint64_t named = 0;
     (void)arg;
     for (;; usleep(100)) {
         uint32_t s = ctl->frame_submits, seq = __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE), i = ctl->frame_id;
         uint64_t now = now_us();
         pthread_mutex_lock(&pace_lock);
-        if (s != submits) {
-            uint64_t gap = now - swapped;
-            pace.swaps += s - submits;
-            if (swapped && gap < 500000) {   /* longer: nothing moved on the screen */
-                pace.gaps += gap > GAP_US;
+        pace.swaps += s - submits;
+        submits = s;
+        if (!(seq & 1) && i != id) {
+            uint64_t gap = now - named;
+            pace.frames++;
+            if (named && gap < 500000) {   /* longer: nothing moved on the screen */
+                pace.late += gap > GAP_US;
                 if (gap > pace.longest)
                     pace.longest = gap;
             }
-            submits = s;
-            swapped = now;
-            waiting = 1;
-        }
-        if (waiting && !(seq & 1) && i != id) {
-            uint64_t took = now - swapped;
-            pace.named++;
-            pace.wait += took;
-            if (took > pace.wait_longest)
-                pace.wait_longest = took;
-            waiting = 0;
-        }
-        if (!(seq & 1))
             id = i;
+            named = now;
+        }
         pthread_mutex_unlock(&pace_lock);
     }
     return NULL;
 }
 
-/* What tells one frame named from another. XnuDisplay also names the one on screen again on ticks without a swap: the same
- * surface with no swap taken since is the same frame. */
-struct named { uint32_t seq, id, submits; };
+/* What tells one frame named from another: its surface, as WindowServer draws into another one each time. The name alone does
+ * not: XnuDisplay names the frame on screen again on ticks without one. Nor do the swaps: the pointer's are among them. */
+struct named { uint32_t seq, id; };
 
 static struct named named_now(void)
 {
     struct named n = {.seq = __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE)};
     n.id = ctl->frame_id;
-    n.submits = ctl->frame_submits;
     return n;
 }
 
 static int is_new(struct named n, struct named shown)
 {
-    return !(n.seq & 1) && n.seq != shown.seq && (n.id != shown.id || n.submits != shown.submits);
+    return !(n.seq & 1) && n.id != shown.id;
 }
 
 static void *present_main(void *arg)
@@ -673,13 +663,11 @@ static void *present_main(void *arg)
             if (t3 - since >= (uint64_t)stats_s * 1000000) {
                 double secs = (t3 - since) / 1e6, count = shown;
                 pthread_mutex_lock(&pace_lock);
-                double finished = pace.named ? pace.named : 1;
-                fprintf(stderr, "xnu-vt: %.1f s: %lu frames shown (%.1f/s), %lu of them again, %.1f ms the longest between two; macOS: %lu swaps "
-                        "(%.1f/s), %lu more than %.1f ms after the last, %.1f ms the longest, a frame finished %.2f ms after its swap "
-                        "(%.2f the longest); a frame's ms: %.2f for an image, %.2f held for a new one, %.2f waiting for its name, "
+                fprintf(stderr, "xnu-vt: %.1f s: %lu frames shown (%.1f/s), %lu of them again, %.1f ms the longest between two; macOS: %lu frames "
+                        "(%.1f/s), %lu more than %.1f ms after the last, %.1f ms the longest, %lu swaps with the pointer's; a frame's ms: %.2f for an image, %.2f held for a new one, %.2f waiting for its name, "
                         "%.2f copying, %.2f presenting (%.2f in vkQueuePresentKHR, %.2f waiting for the arrow's pass)\n",
-                        secs, shown, count / secs, again, longest / 1e3, pace.swaps, pace.swaps / secs, pace.gaps, GAP_US / 1e3,
-                        pace.longest / 1e3, pace.wait / finished / 1e3, pace.wait_longest / 1e3, t_image / count / 1e3, t_hold / count / 1e3,
+                        secs, shown, count / secs, again, longest / 1e3, pace.frames, pace.frames / secs, pace.late,
+                        GAP_US / 1e3, pace.longest / 1e3, pace.swaps, t_image / count / 1e3, t_hold / count / 1e3,
                         t_wait / count / 1e3, t_copy / count / 1e3, t_present / count / 1e3, vkp_present_us / count / 1e3, vkp_fence_us / count / 1e3);
                 pthread_mutex_unlock(&pace_lock);
                 stats_reset = 1;
