@@ -134,6 +134,10 @@ status() {
   for f in mac.img mac.conf host/fw/xnu/kc.bin host/fw/xnu/trustcache-mac.bin; do
     if [ -s "$V/$f" ]; then line 0 "$V/$f"; else line 1 "$V/$f"; fi
   done
+  # xnu.ko refuses a collection of another version of their interface
+  if [ -e "$H/fw/xnu/kc.abi" ]; then
+    [ "$(cat "$H/fw/xnu/kc.abi")" = "$(abi)" ] || line 1 "a kc.bin for this checkout's xnu.ko (interface version $(abi); it is $(cat "$H/fw/xnu/kc.abi")): xnulinux setup"
+  elif [ -s "$H/fw/xnu/kc.bin" ]; then echo "  note     kc.bin was linked by hand: this checkout's xnu.ko loads one of interface version $(abi) only"; fi
   if [ -x "$H/drm/xnudrmd" ]; then line 0 "the GPU bridge"; else line 1 "the GPU bridge (without it the hosted system draws on its CPUs)"; fi
   if grep -qE '(^| )(cma=[^ ]*@|mem=6G)' /proc/cmdline; then line 0 "this boot has memory set aside"; else line 1 "memory set aside in this boot: xnulinux boot, and a reboot"; fi
   if [ -d /sys/module/xnu ]; then echo "  running"; else echo "  not running"; fi
@@ -145,7 +149,7 @@ case ${1:-} in
   status) status ;;
   boot) shift; exec sudo ${ARGS:+ARGS="$ARGS"} bash "$D/host/boot-once.sh" "$@" ;;
   start)
-    keep=CPU_LIST,CPUS,RAM_MB,RESERVE_MB,BOOTARGS,DISK,GPU,BALLOON,MODEL,SOC_NAME,PRODUCT_NAME,NOTCH,FB_MS,FB_MAX
+    keep=CPU_LIST,CPUS,RAM_MB,RESERVE_MB,BOOTARGS,DISK,GPU,MODEL,SOC_NAME,PRODUCT_NAME,NOTCH,FB_MS,FB_MAX
     exec sudo --preserve-env=$keep bash "$H/run.sh" ;;
   stop) exec sudo bash "$H/stop.sh" ;;
   view) shift; exec "$H/view.sh" "$@" ;;
