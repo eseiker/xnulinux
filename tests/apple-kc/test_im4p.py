@@ -128,22 +128,23 @@ class Im4p(unittest.TestCase):
     def tearDown(self):
         self.dir.cleanup()
 
-    def run_im4p(self, src, *more, path=None):
-        env = dict(self.env, PATH=f'{path}{os.pathsep}{self.env["PATH"]}') if path else self.env
+    def run_im4p(self, src, *more, path=None, alone=False):
+        """path: a directory before the rest of PATH, or (alone) instead of it."""
+        env = dict(self.env, PATH=str(path) if alone else f'{path}{os.pathsep}{self.env["PATH"]}') if path else self.env
         return subprocess.run([sys.executable, str(IM4P), str(src), str(self.out), *more], capture_output=True, text=True, env=env)
 
     def file(self, name, blob):
         (self.d / name).write_bytes(blob)
         return self.d / name
 
-    def unpacks(self, src, kernel, *more, path=None):
-        p = self.run_im4p(src, *more, path=path)
+    def unpacks(self, src, kernel, *more, path=None, alone=False):
+        p = self.run_im4p(src, *more, path=path, alone=alone)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.out.read_bytes(), kernel)
 
-    def refused(self, src, why, *more, path=None):
+    def refused(self, src, why, *more, path=None, alone=False):
         self.out.unlink(missing_ok=True)
-        p = self.run_im4p(src, *more, path=path)
+        p = self.run_im4p(src, *more, path=path, alone=alone)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn(why, p.stderr)
         self.assertNotIn('Traceback', p.stderr)
@@ -218,6 +219,20 @@ class Im4p(unittest.TestCase):
         self.unpacks(self.file('lzfse.img4', img4(im4p(body, len(BIG)))), BIG)
         self.refused(self.file('cut.im4p', im4p(body, len(BIG))[:len(body) // 2]), 'cut short')
         self.refused(self.file('early.im4p', im4p(body[:len(body) // 2], len(BIG))), 'damaged?')   # DER whole, stream not
+
+    def test_macos_compression_tool(self):
+        """On a Mac without lzfse, what the system has unpacks it."""
+        tool = shutil.which('compression_tool')
+        if not tool:
+            self.skipTest('no compression_tool: not macOS')
+        plain, packed = self.file('kernel', BIG), self.d / 'kernel.lzfse'
+        subprocess.run([tool, '-encode', '-a', 'lzfse', '-i', str(plain), '-o', str(packed)], check=True)
+        only = self.d / 'only'
+        only.mkdir()
+        (only / 'compression_tool').symlink_to(tool)
+        body = packed.read_bytes()
+        self.unpacks(self.file('mac.im4p', im4p(body, len(BIG))), BIG, path=only, alone=True)
+        self.refused(self.file('mac-early.im4p', im4p(body[:len(body) // 2], len(BIG))), 'damaged?', path=only, alone=True)
 
     def serve(self, blob, mode=None):
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Ranges)
