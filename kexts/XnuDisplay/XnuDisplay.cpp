@@ -1962,11 +1962,18 @@ bool XnuDisplay::createDisplayAttributes()
             break;
         failed = "the properties";
         setProperty("IOMFBUUID", "44726F69-6456-4D00-0000-000000000001");
-        if (OSDictionary *prefs = OSDictionary::withCapacity(0)) {   // paravirtualized for WindowServer (see the class registration)
+        // trial of the notch, xnudisplay-notch=: 0 (as without a notch) external; 1 the built-in display; 2 the built-in display and
+        // not a paravirtualized one
+        unsigned trial = 0;
+        PE_parse_boot_argn("xnudisplay-notch", &trial, sizeof(trial));
+        if (!notchedPanel())
+            trial = 0;
+        IOLog("XnuDisplay: notch %u, trial %u\n", notchedPanel(), trial);
+        if (OSDictionary *prefs = trial == 2 ? nullptr : OSDictionary::withCapacity(0)) {   // paravirtualized for WindowServer (see the class registration)
             setProperty("ParavirtDisplayPrefs", prefs);
             prefs->release();
         }
-        setProperty("external", !notchedPanel());
+        setProperty("external", trial == 0);
         setProperty("primary", 0ULL, 32);   // AppleParavirtDisplay's display index
         done = setProperty("DisplayAttributes", attributes) && setProperty("Transport", transport) &&
             setProperty("ColorElements", colors) && setProperty("TimingElements", timings) &&
