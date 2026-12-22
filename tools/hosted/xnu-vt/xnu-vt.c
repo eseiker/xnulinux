@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* The hosted macOS on a Linux virtual terminal: while its VT is the active one it has the output and the host's keyboards
- * and pointers (XnuInput's input_in). Runs as root; Ctrl-Alt-F<n> leaves for VT n.
+ * and pointers (XnuInput's input_in). Runs as root; Ctrl-Alt-F<n> leaves for VT n, with the keys that are Ctrl and Alt on
+ * the desktop too.
  *
  *     xnu-vt --tty /dev/tty8 [--output kms|gpu] [--mode native|native@2|WIDTHxHEIGHT[@2]] [--card /dev/dri/card0]
  *            [--input /var/tmp/xnu-input]
@@ -620,6 +621,37 @@ static int function_key(const struct dev *v, int code)
     return code >= KEY_F1 && code <= KEY_F10 ? code - KEY_F1 + 1 : code == KEY_F11 ? 11 : code == KEY_F12 ? 12 : 0;
 }
 
+/* What hid_apple makes of a modifier on the desktop: its three swaps, one after the other. */
+static int desktop_key(int code)
+{
+    int fn = atoi(swaps[0].desktop), opt = atoi(swaps[1].desktop), ctrl = atoi(swaps[2].desktop);
+    if (fn)
+        code = code == KEY_FN ? KEY_LEFTCTRL : code == KEY_LEFTCTRL ? KEY_FN : code;
+    if (opt)
+        code = code == KEY_LEFTALT ? KEY_LEFTMETA : code == KEY_LEFTMETA ? KEY_LEFTALT : code;
+    if (opt && opt != 2)
+        code = code == KEY_RIGHTALT ? KEY_RIGHTMETA : code == KEY_RIGHTMETA ? KEY_RIGHTALT : code;
+    if (ctrl)
+        code = code == KEY_LEFTCTRL ? KEY_LEFTMETA : code == KEY_LEFTMETA ? KEY_LEFTCTRL :
+            code == KEY_RIGHTCTRL ? KEY_RIGHTMETA : code == KEY_RIGHTMETA ? KEY_RIGHTCTRL : code;
+    return code;
+}
+
+/* Whether the keys held are Ctrl and Alt, as they are printed or (`desktop`) as the desktop has them. */
+static int ctrl_alt(int desktop)
+{
+    static const int modifiers[] = {KEY_FN, KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTALT, KEY_RIGHTALT, KEY_LEFTMETA, KEY_RIGHTMETA};
+    int ctrl = 0, alt = 0;
+    for (size_t i = 0; i < sizeof modifiers / sizeof modifiers[0]; i++) {
+        if (!BIT(held, modifiers[i]))
+            continue;
+        int code = desktop ? desktop_key(modifiers[i]) : modifiers[i];
+        ctrl |= code == KEY_LEFTCTRL || code == KEY_RIGHTCTRL;
+        alt |= code == KEY_LEFTALT || code == KEY_RIGHTALT;
+    }
+    return ctrl && alt;
+}
+
 static int read_device(struct dev *v)
 {
     struct input_event ev[64];
@@ -636,10 +668,9 @@ static int read_device(struct dev *v)
             } else if (v->touchpad) {
                 touchpad_event(v, e);
             } else if (e->type == EV_KEY && e->value != 2) {   /* the hosted system repeats keys itself */
-                int ctrl = BIT(held, KEY_LEFTCTRL) || BIT(held, KEY_RIGHTCTRL), alt = BIT(held, KEY_LEFTALT) || BIT(held, KEY_RIGHTALT);
                 int fn = function_key(v, e->code);
                 v->scan = 0;
-                if (e->value && ctrl && alt && fn) {
+                if (e->value && fn && (ctrl_alt(0) || (swaps_off && ctrl_alt(1)))) {
                     if (fn != vt_num && ioctl(tty, VT_ACTIVATE, fn))
                         die("VT_ACTIVATE %d: %s", fn, strerror(errno));
                     continue;
