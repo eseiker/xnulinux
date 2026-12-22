@@ -47,7 +47,7 @@ jobs:
           printf '#!/bin/bash\n[ "$*" != PAGESIZE ] || { echo 16384; exit; }\nexec /usr/bin/getconf "$@"\n' > /opt/stand-in/getconf
           printf '#!/bin/bash\nprintf "Avail\\n 90G\\n"\n' > /opt/stand-in/df
           chmod +x /opt/stand-in/*; printf 'apple,j414s\0apple,t6020\0' > /tmp/dt/compatible
-          echo 'Defaults !secure_path' > /etc/sudoers.d/stand-in; chmod 440 /etc/sudoers.d/stand-in
+          echo 'Defaults secure_path="/opt/stand-in:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"' > /etc/sudoers.d/stand-in; chmod 440 /etc/sudoers.d/stand-in
           echo "the kernel: $(cat /tmp/running)"
       - name: xnulinux setup, twice
         run: |
