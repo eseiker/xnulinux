@@ -63,7 +63,7 @@ struct rec { uint16_t type, code; int32_t value; } __attribute__((packed));
 struct dev {
     int fd; char name[24]; int abs_min[2], abs_max[2], hires[2];
     int touchpad, res[2], last[2], have[2], fingers, button, most, pressed;
-    double scroll[2], touch, travel;
+    double touch, travel;
 };
 
 static int tty = -1, drm = -1, input = -1, old_kbmode = K_UNICODE, vt_num;
@@ -267,13 +267,20 @@ static void gpu_hold(void)
  * second, one in five has no new position where a pad reports 95 times, and the window stands still in it however well
  * it is drawn. So the positions sent on are the devices' path as it was PATH_BEHIND_US ago, every
  * PATH_TICK_US: between two reports on the line between them, and a little past the last one, by at most half the time
- * between it and the one before, where the next is late. A button's press and release go at the reported position itself. */
+ * between it and the one before, where the next is late. A button's press and release go at the reported position itself.
+ *
+ * Two fingers' scrolling goes the same way: an application scrolls by what came since its last frame, and a pad's
+ * reports every 8 ms are one in most frames of 120 a second, two or none in others. */
 #define PATH_TICK_US 2000
 #define PATH_BEHIND_US 5000
 #define PATH_REST_US 25000   /* no report for so long: the pointer rests where the last one had it */
 static double rx, ry;   /* where the devices have the pointer; px, py: where it was sent */
-static struct { uint64_t t; double x, y; } path[3];   /* the last reports, the newest last */
-static int path_fd = -1, path_on, moved, smooth = 1;
+static struct path {
+    struct { uint64_t t; double x, y; } at[3];   /* the last reports, the newest last */
+    int on, ended;   /* ended: no report comes after the last, there is nothing past it */
+} way, scroll;       /* the pointer's; the scrolling's, in wheel units of 120 a notch */
+static double sx, sy, sent_x, sent_y;   /* all that was scrolled, and what of it was sent */
+static int path_fd = -1, moved, scrolled, smooth = 1;
 /* Ctrl-Alt-G: the pointer goes to and fro by itself for GLIDE_US, evenly, whatever the devices report: a window held
  * meanwhile that does not move evenly is not drawn or shown evenly. In the first half its position is sent every
  * PATH_TICK_US, in the second every PAD_TICK_US, as often as a pad reports. What the window did is measured in the frames
@@ -314,8 +321,11 @@ static void pointer(void)
     pthread_mutex_unlock(&pace_lock);
 }
 
+/* Ticks every `every_us` while the pointer or the scrolling is on its way. */
 static void path_timer(int every_us)
 {
+    if (!glide_end && !way.on && !scroll.on)
+        every_us = 0;
     struct itimerspec t = {{0, every_us * 1000}, {0, every_us * 1000}};
     if (timerfd_settime(path_fd, 0, &t, NULL))
         die("the pointer's timer: %s", strerror(errno));
@@ -326,10 +336,58 @@ static void path_rest(void)
 {
     px = rx;
     py = ry;
-    path_on = 0;
+    way.on = 0;
     if (!glide_end)
-        path_timer(0);
+        path_timer(PATH_TICK_US);
     pointer();
+}
+
+/* A report at `t` has the path at x, y; it came from x0, y0 where it was at rest. */
+static void path_add(struct path *p, uint64_t t, double x0, double y0, double x, double y)
+{
+    int on = p->on;
+    if (!on)   /* from rest: the way to the first report takes as long as one between two */
+        for (int i = 0; i < 3; i++) {
+            p->at[i].t = t - 10000 * (3 - i);
+            p->at[i].x = x0;
+            p->at[i].y = y0;
+        }
+    if (t > p->at[2].t) {
+        p->at[0] = p->at[1];
+        p->at[1] = p->at[2];
+    }
+    p->at[2].t = t;
+    p->at[2].x = x;
+    p->at[2].y = y;
+    p->on = 1;
+    p->ended = 0;
+    if (!on && !glide_end)
+        path_timer(PATH_TICK_US);
+}
+
+/* Where the path was PATH_BEHIND_US before `now`; the step it is on, from at[] of what this returns to the next. */
+static int path_then(const struct path *p, uint64_t now, double *x, double *y)
+{
+    uint64_t then = now - PATH_BEHIND_US;
+    int i = then < p->at[1].t ? 0 : 1;
+    double span = p->at[i + 1].t - p->at[i].t, most = p->ended ? 1 : 1 + (span / 2 < 8000 ? span / 2 : 8000) / span;
+    double f = ((double)then - (double)p->at[i].t) / span;
+    f = f < 0 ? 0 : f > most ? most : f;
+    *x = p->at[i].x + (p->at[i + 1].x - p->at[i].x) * f;
+    *y = p->at[i].y + (p->at[i + 1].y - p->at[i].y) * f;
+    return i;
+}
+
+/* Scrolls on to x, y. In whole pixels: XnuInput has 3 units a pixel, and macOS takes a part of one for all of it. */
+static void scroll_to(double x, double y)
+{
+    int dx = (int)((x - sent_x) / 3) * 3, dy = (int)((y - sent_y) / 3) * 3;
+    if (dx)
+        put(EV_REL, REL_HWHEEL_HI_RES, dx);
+    if (dy)
+        put(EV_REL, REL_WHEEL_HI_RES, dy);
+    sent_x += dx;
+    sent_y += dy;
 }
 
 static void move_to(int axis, double to)
@@ -344,6 +402,7 @@ static void move_to(int axis, double to)
 /* A device's report ends, made at `t`. */
 static void path_report(uint64_t t)
 {
+    static double scroll_was[2];
     if (moved) {
         pthread_mutex_lock(&pace_lock);
         uint64_t gap = t - last_report;
@@ -360,24 +419,15 @@ static void path_report(uint64_t t)
     if (clicked || (moved && !smooth)) {
         path_rest();
     } else if (moved) {
-        if (!path_on)   /* from rest: the way to the first report takes as long as one between two */
-            for (int i = 0; i < 3; i++) {
-                path[i].t = t - 10000 * (3 - i);
-                path[i].x = px;
-                path[i].y = py;
-            }
-        if (t > path[2].t) {
-            path[0] = path[1];
-            path[1] = path[2];
-        }
-        path[2].t = t;
-        path[2].x = rx;
-        path[2].y = ry;
-        if (!path_on)
-            path_timer(PATH_TICK_US);
-        path_on = 1;
+        path_add(&way, t, px, py, rx, ry);
     }
-    clicked = moved = 0;
+    if (scrolled && smooth)
+        path_add(&scroll, t, scroll_was[0], scroll_was[1], sx, sy);
+    else if (scrolled)
+        scroll_to(sx, sy);
+    scroll_was[0] = sx;
+    scroll_was[1] = sy;
+    clicked = moved = scrolled = 0;
 }
 
 /* How far the picture around the pointer went from one frame to the next: the shift with the least difference. */
@@ -483,18 +533,29 @@ static void path_tick(void)
         last_report = now;
         pthread_mutex_unlock(&pace_lock);
         path_rest();
-    } else if (path_on && now - path[2].t > PATH_REST_US) {
+    } else if (way.on && now - way.at[2].t > PATH_REST_US) {
         path_rest();
-    } else if (path_on) {
-        uint64_t then = now - PATH_BEHIND_US;
-        int i = then < path[1].t ? 0 : 1;
-        double span = path[i + 1].t - path[i].t, most = 1 + (span / 2 < 8000 ? span / 2 : 8000) / span;
-        double f = ((double)then - (double)path[i].t) / span;
-        f = f < 0 ? 0 : f > most ? most : f;
-        double x = path[i].x + (path[i + 1].x - path[i].x) * f, y = path[i].y + (path[i + 1].y - path[i].y) * f;
+    } else if (way.on) {
+        double x, y;
+        path_then(&way, now, &x, &y);
         px = x < 0 ? 0 : x > width - 1 ? width - 1 : x;
         py = y < 0 ? 0 : y > height - 1 ? height - 1 : y;
         pointer();
+    }
+    if (scroll.on) {
+        double x, y;
+        int i = path_then(&scroll, now, &x, &y);
+        /* gone a little too far past a late report's place, it waits there and does not scroll back */
+        if ((x - sent_x) * (scroll.at[i + 1].x - scroll.at[i].x) <= 0)
+            x = sent_x;
+        if ((y - sent_y) * (scroll.at[i + 1].y - scroll.at[i].y) <= 0)
+            y = sent_y;
+        scroll_to(x, y);
+        if (now - scroll.at[2].t > (scroll.ended ? PATH_BEHIND_US : PATH_REST_US)) {
+            scroll.on = 0;
+            if (!glide_end)
+                path_timer(PATH_TICK_US);
+        }
     }
 }
 
@@ -601,7 +662,7 @@ static void touchpad_event(struct dev *v, const struct input_event *e)
             v->fingers = f;
             v->most = f > v->most ? f : v->most;
             v->have[0] = v->have[1] = 0;   /* the emulated position jumps to another finger when their number changes */
-            v->scroll[0] = v->scroll[1] = 0;
+            scroll.ended = 1;
         } else if (e->code == BTN_TOUCH && e->value) {
             v->touch = e->input_event_sec + e->input_event_usec / 1e6;
             v->most = v->fingers;
@@ -616,6 +677,7 @@ static void touchpad_event(struct dev *v, const struct input_event *e)
                 put(EV_KEY, BTN_RIGHT, 0);
             }
             v->fingers = 0;
+            scroll.ended = 1;
             v->most = 0;
             v->have[0] = v->have[1] = 0;
         } else if (e->code == BTN_LEFT && e->value != 2 && scale) {
@@ -650,12 +712,8 @@ static void touchpad_event(struct dev *v, const struct input_event *e)
         move_to(a, (a ? ry : rx) + pixels * (double)cell / scale);
     } else if (v->fingers == 2) {
         /* fingers moving down show what is above, as a MacBook's pad does with natural scrolling */
-        v->scroll[a] += mm * PAD_SCROLL * 3;
-        int units = (int)v->scroll[a];
-        if (units) {
-            v->scroll[a] -= units;
-            put(EV_REL, a ? REL_WHEEL_HI_RES : REL_HWHEEL_HI_RES, a ? units : -units);
-        }
+        *(a ? &sy : &sx) += (a ? mm : -mm) * PAD_SCROLL * 3;
+        scrolled = 1;
     }
 }
 
@@ -684,7 +742,7 @@ static int read_device(struct dev *v)
                         glide();
                     } else if (e->value && e->code == KEY_R) {
                         smooth = !smooth;
-                        fprintf(stderr, "xnu-vt: %s\n", smooth ? "the pointer's path between its reports" : "the pointer's reports as they come");
+                        fprintf(stderr, "xnu-vt: %s\n", smooth ? "the path between a pointer's reports" : "a pointer's reports as they come");
                     }
                     continue;
                 }
@@ -753,7 +811,7 @@ static void resize(int w, int h)
     }
     rx = px;
     ry = py;
-    path_on = 0;
+    way.on = scroll.on = 0;
     glide_end = 0;
     tracking = 0;   /* (the presenting thread waits meanwhile) */
     path_timer(0);
@@ -1137,7 +1195,7 @@ static void release(void)
         pthread_mutex_unlock(&gpu_lock);
     }
     glide_end = 0;
-    path_on = 0;
+    way.on = scroll.on = 0;
     path_timer(0);
     release_keys();
     grab_devices(0);

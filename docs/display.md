@@ -62,6 +62,7 @@ grabbed): the MacBook's pad refuses an open that comes after the compositor clos
 
 The pointer's positions go to XnuInput every 2 ms on the path between the devices' reports, 5 ms behind it: a pad that
 reports less often than the display is refreshed left a dragged window standing still in the frames without a report.
+Scrolling with two fingers goes the same way, in whole pixels.
 Two keys tell uneven input from uneven drawing: Ctrl-Alt-G moves the pointer to and fro by itself, evenly, for ten
 seconds (hold a window by its title bar meanwhile), and Ctrl-Alt-R sends the reports as they come, and again smoothed.
 After Ctrl-Alt-G with `--output gpu`, `xnu-vt` says how many pixels the window went in each frame shown, from the frames
