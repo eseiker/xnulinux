@@ -1180,13 +1180,13 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		walk_log("xnu: XNU table walk for the Mach-O header", diag_va[1], tte);
 		walk_log("xnu: XNU table walk for boot args", diag_va[2], tte);
 		walk_log("xnu: XNU table walk for the cpu_tte page", a1, tte);
-		int n = 0, last = -1;
+		int n = 0;
 		for (int i = XNU_L1_FIRST; i <= XNU_L1_LAST; i++) {
 			if (!(tte[i] & 1)) continue;
 			if (window_l1[i] && &window_l1[i] != window_slot) { logkv("xnu: L1 slot in use by Linux, refusing:", i); return 1; }
-			window_l1[i] = tte[i]; window_owned[i] = 1; n++; last = i;
+			/* through fki: the table can be read-only to a plain store (fki.h); each write ends in a TLB flush */
+			fki_window_set(&window_l1[i], tte[i]); window_owned[i] = 1; n++;
 		}
-		if (last >= 0) fki_window_set(&window_l1[last], tte[last]);	/* barrier + TLB flush */
 		logkv("xnu: XNU L1 entries installed", n);
 		/* Touch XNU memory through XNU's own tables now (Linux context: a fault here is a readable oops). */
 		logkv("xnu: probe text word", *(volatile unsigned int *)diag_va[0]);
@@ -1817,14 +1817,14 @@ static int fb_mode_asked(unsigned int v[3])
  * counter odd while the rows are written. fb_mode is taken when read twice running: a write to it is not atomic. */
 struct fb_tail { u64_t seq; unsigned int width, height; };
 static void *fb_thread;
+static void *fb_file;	/* fb_dump, opened by xnu_init: a kernel thread's root need not be the loading process's */
 static int fb_fn(void *arg)
 {
-	void *f = fki_file_open(fb_dump, 1, 0);
+	void *f = fb_file;
 	volatile struct fb_ctl *ctl = (volatile struct fb_ctl *)((unsigned char *)img.region.va + fb_off - FB_CTL_SIZE);
 	struct fb_tail tail = { 0, 0, 0 };
 	unsigned int seen[3] = { 0, 0, 0 }, beat = ctl->present_beat, quiet_ms = 500;
 	(void)arg;
-	if (!f) { logs("xnu: cannot open fb_dump (create the file first)"); return 0; }
 	while (!fki_thread_should_stop()) {
 		unsigned int asked[3], width, height;
 
@@ -1862,7 +1862,6 @@ static int fb_fn(void *arg)
 		tail.seq++;
 		fki_file_pwrite(f, &tail, sizeof(tail), FB_SIZE);
 	}
-	fki_file_close(f);
 	return 0;
 }
 
@@ -2446,7 +2445,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			monitor_cpu = host_cpu;
 		if (xnu_dbg && monitor_cpu >= 0)
 			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
-		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va)
+		if (fb_off && fb_file && fb_dump_ms > 0 && img.region.va)
 			fb_thread = fki_thread_start(fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
 	}
 	{
@@ -2484,7 +2483,8 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		 * XNU's user half starts as Linux's TTBR0. Its TCR stays Linux's (T0SZ 16, 4-level): an XNU user pmap's
 		 * hardware root (hw_ttep) is an L0 table, by itself with 4 KiB pages and, with 16 KiB ones, a table whose
 		 * first entry points at the pmap's L1 (ttep). (With T0SZ 17 for the latter, XNU's own, the hardware took that
-		 * L0 table for the L1 one: every user address faulted again after vm_fault had resolved it.)
+		 * L0 table for the L1 one: every user address faulted again after vm_fault had resolved it.) Linux with 16 KiB
+		 * pages and a 47-bit VA has T0SZ 17 itself, so XNU's world sets 16 and does not take Linux's.
 		 */
 		unsigned long long tcr, ttbr0;
 		__asm__ volatile("mrs %0, tcr_el1" : "=r"(tcr));
@@ -2495,7 +2495,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		 * pmap's cached table walk (the exec'd child's stack L2) served the parent: a translation fault that repeats
 		 * after vm_fault. The world switch drops the local TLB both ways, so the two ASID spaces never mix.
 		 */
-		xnu_W.xnu_tcr = tcr & ~(1ULL << 22);
+		xnu_W.xnu_tcr = (tcr & ~((1ULL << 22) | 0x3fULL)) | 16;	/* A1 off; T0SZ 16 */
 		xnu_W.xnu_ttbr0 = ttbr0;
 	}
 	a_cpu_entry = macho_sym(&img, "_linux64_cpu_entry");
@@ -2558,9 +2558,32 @@ static int run_m2a(void)
  */
 #define XNU_WINDOW_BASE (img.vmlow & ~(L2_SIZE - 1))	/* on a block's boundary (2 MiB, or 32 MiB), at or below the image's vmlow */
 
+/*
+ * The kernel's translation granule (linux64_page_shift, read from the file before the image is placed) must be the
+ * host's: XNU's tables are walked by the hardware under the host's TTBR1. Its link address alone does not tell, a
+ * 16 KB kernel's range being inside a 4 KB host's window.
+ */
+static int xnu_granule(void)
+{
+	u32_t shift;
+
+	if (macho_file_u32(&img, "_linux64_page_shift", &shift)) {
+		logs("xnu: _linux64_page_shift missing (a kernel from before LINUX64_ABI_VERSION 11?)");
+		return -22;
+	}
+	if (shift != pg_shift) {
+		logkv("xnu: the kernel's translation granule (shift)", shift);
+		logkv("xnu: is not the host's", pg_shift);
+		return -95;
+	}
+	return 0;
+}
+
 static int run_m2b(void)
 {
 	u64_t image_size = img.vmhigh - img.vmlow;
+	int gerr = xnu_granule();
+	if (gerr) return gerr;
 	if (img.vmlow < XNU_VA_LO || img.vmhigh > XNU_VA_HI) {
 		logkv("xnu: the kernel is not linked in this host's window (a collection built for another page size?), at", img.vmlow);
 		return -22;
@@ -2675,9 +2698,7 @@ static void xnu_cleanup(void)
 		}
 	}
 	if (window_l1) {
-		int last = -1;
-		for (int i = 0; i < (int)TBL_ENTRIES; i++) if (window_owned[i]) { window_l1[i] = 0; window_owned[i] = 0; last = i; }
-		if (last >= 0) fki_window_set(&window_l1[last], 0);
+		for (int i = 0; i < (int)TBL_ENTRIES; i++) if (window_owned[i]) { fki_window_set(&window_l1[i], 0); window_owned[i] = 0; }
 		window_l1 = 0;
 		window_slot = 0;
 	}
@@ -2707,6 +2728,7 @@ static void xnu_cleanup(void)
 	fki_shm_withdraw();	/* before XNU's memory goes: no process of the host maps it any more */
 	if (console_open) { fki_chan_close(CONSOLE_CHAN); console_open = 0; }
 	if (in_file) { fki_file_close(in_file); in_file = 0; }
+	if (fb_file) { fki_file_close(fb_file); fb_file = 0; }
 }
 
 static int __init xnu_init(void)
@@ -2715,8 +2737,11 @@ static int __init xnu_init(void)
 	u64_t extra;
 	int err;
 
-	if (fki_version() != FKI_VERSION)
+	if (fki_version() != FKI_VERSION) {	/* a fki.ko of another build: rmmod fki, and load this build's */
+		logkv("xnu: fki.ko's FKI version", fki_version());
+		logkv("xnu: FKI version xnu.ko was built for", FKI_VERSION);
 		return -22;
+	}
 	pg_shift = fki_page_shift();
 	if (pg_shift != 12 && pg_shift != 14) { logkv("xnu: no kernel for this host's page size (its shift)", pg_shift); return -22; }
 	if (pg_shift == 14 && !vm16k) { logs("xnu: vm16k=0 (4 KB VM pages) on a host with 16 KB pages: its kernel has none"); return -22; }
@@ -2760,6 +2785,10 @@ static int __init xnu_init(void)
 		in_file = fki_file_open(input_in, 0, &sz);
 		in_off = sz & ~7ULL;	/* only what is written after the load */
 		if (!in_file) logs("xnu: cannot open input_in");
+	}
+	if (fb_dump && fb_dump_ms > 0) {	/* here, as the other files: the thread that writes it runs with the kernel's root */
+		fb_file = fki_file_open(fb_dump, 1, 0);
+		if (!fb_file) logs("xnu: cannot open fb_dump (create the file first)");
 	}
 	if (disk) {
 		dk_file = fki_file_open(disk, 1, &dk_size);
