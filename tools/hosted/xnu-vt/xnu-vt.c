@@ -85,6 +85,7 @@ struct fb_ctl {
 };
 #define FB_CTL_MAGIC 0x4d424658u
 #define FB_CTL_SIZE 0x40000
+#define HOLD_US 4500   /* and copying and presenting take up to 2.5 ms, of a frame's 8.3 at 120 Hz */
 #define FB_CTL_RANGES ((FB_CTL_SIZE - 128) / 16)
 static volatile struct fb_ctl *ctl;
 static uint64_t fb_pa;   /* where ctl is */
@@ -524,13 +525,73 @@ static uint64_t now_us(void)
     return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
 }
 
+/* --stats: when macOS takes a swap (frame_submits) and when XnuDisplay then names its frame, seen every 100 us */
+static struct { unsigned long swaps, gaps, named; uint64_t longest, wait, wait_longest; } pace;
+static pthread_mutex_t pace_lock = PTHREAD_MUTEX_INITIALIZER;
+#define GAP_US 12500   /* a frame and a half at 120 Hz */
+
+static void *pace_main(void *arg)
+{
+    uint32_t submits = ctl->frame_submits, id = ctl->frame_id;
+    uint64_t swapped = 0;
+    int waiting = 0;
+    (void)arg;
+    for (;; usleep(100)) {
+        uint32_t s = ctl->frame_submits, seq = __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE), i = ctl->frame_id;
+        uint64_t now = now_us();
+        pthread_mutex_lock(&pace_lock);
+        if (s != submits) {
+            uint64_t gap = now - swapped;
+            pace.swaps += s - submits;
+            if (swapped && gap < 500000) {   /* longer: nothing moved on the screen */
+                pace.gaps += gap > GAP_US;
+                if (gap > pace.longest)
+                    pace.longest = gap;
+            }
+            submits = s;
+            swapped = now;
+            waiting = 1;
+        }
+        if (waiting && !(seq & 1) && i != id) {
+            uint64_t took = now - swapped;
+            pace.named++;
+            pace.wait += took;
+            if (took > pace.wait_longest)
+                pace.wait_longest = took;
+            waiting = 0;
+        }
+        if (!(seq & 1))
+            id = i;
+        pthread_mutex_unlock(&pace_lock);
+    }
+    return NULL;
+}
+
+/* What tells one frame named from another. XnuDisplay also names the one on screen again on ticks without a swap: the same
+ * surface with no swap taken since is the same frame. */
+struct named { uint32_t seq, id, submits; };
+
+static struct named named_now(void)
+{
+    struct named n = {.seq = __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE)};
+    n.id = ctl->frame_id;
+    n.submits = ctl->frame_submits;
+    return n;
+}
+
+static int is_new(struct named n, struct named shown)
+{
+    return !(n.seq & 1) && n.seq != shown.seq && (n.id != shown.id || n.submits != shown.submits);
+}
+
 static void *present_main(void *arg)
 {
     static const char *rows[ARROW_H + 1];
     /* --stats: microseconds in the window, by where they went */
-    uint64_t since = 0, last = 0, longest = 0, t_image = 0, t_wait = 0, t_copy = 0, t_present = 0;
-    unsigned long shown = 0, again = 0, missed = 0;   /* again: the frame shown was the one before; missed: named, never shown */
-    uint32_t first_seq = 0, last_seq = 0;
+    uint64_t since = 0, last = 0, longest = 0, t_image = 0, t_hold = 0, t_wait = 0, t_copy = 0, t_present = 0;
+    unsigned long shown = 0, again = 0;   /* again: no new frame came in time, the one before was shown */
+    struct named last_named = {0};
+    uint64_t last_new = 0;
     (void)arg;
     for (int i = 0; i < ARROW_H; i++)
         rows[i] = arrow[i];
@@ -550,9 +611,11 @@ static void *present_main(void *arg)
         if (stats_reset) {
             stats_reset = 0;
             since = t0;
-            last = longest = t_image = t_wait = t_copy = t_present = shown = 0;
-            vkp_present_us = vkp_fence_us = again = missed = 0;
-            first_seq = last_seq = ctl->frame_seq & ~1u;
+            last = longest = t_image = t_hold = t_wait = t_copy = t_present = shown = 0;
+            vkp_present_us = vkp_fence_us = again = 0;
+            pthread_mutex_lock(&pace_lock);
+            memset(&pace, 0, sizeof pace);
+            pthread_mutex_unlock(&pace_lock);
         }
         vkp_frame_begin();
         uint64_t t1 = now_us(), copying = 0;
@@ -561,26 +624,36 @@ static void *present_main(void *arg)
          * until no swap was under way as well (frame_submits == frame_serial) missed the vertical sync, as at 120 frames
          * a second one nearly always is. The framebuffer dump is drawn over where it is: that one is copied again when it
          * changed meanwhile, and after 12 ms shown as it is. */
-        uint32_t seq;
+        /* The image came at a vertical sync, and the one drawn now is shown a sync or two later. macOS's frames come at a
+         * rate of its own: one that is late by less than HOLD_US is waited for, where taking the last one again showed
+         * that twice and then dropped one of the two that came in the next frame's time. Not on a still screen. */
+        struct named n;
+        while (t1 - last_new < 100000 && !is_new(named_now(), last_named) && now_us() - t1 < HOLD_US)
+            usleep(100);
+        uint64_t t_held = now_us();
         for (int tries = 0;; tries++) {
             int final = tries >= 40;
-            seq = __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE);
-            if (!final && (seq & 1)) {
+            n = named_now();
+            if (!final && (n.seq & 1)) {
                 waits++;
                 usleep(300);
                 continue;
             }
-            if (!frame_view(&v, seq, rows) && !final)
+            if (!frame_view(&v, n.seq, rows) && !final)
                 continue;
             uint64_t c = now_us();
             vkp_frame_copy(&v);
             copying += now_us() - c;
             if (final)
                 forced++;
-            if (final || v.source || __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE) == seq)
+            if (final || v.source || __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE) == n.seq)
                 break;
             recopies++;
         }
+        int fresh = is_new(n, last_named);
+        if (fresh)
+            last_new = t1;
+        last_named = n;
         uint64_t t2 = now_us();
         vkp_frame_end(&v);
         ctl->present_beat = ctl->present_beat + 1;
@@ -589,27 +662,26 @@ static void *present_main(void *arg)
             uint64_t t3 = now_us();
             t_image += t1 - t0;
             t_copy += copying;
-            t_wait += t2 - t1 - copying;
+            t_hold += t_held - t1;
+            t_wait += t2 - t_held - copying;
             t_present += t3 - t2;
             if (last && t3 - last > longest)
                 longest = t3 - last;
             last = t3;
             shown++;
-            uint32_t newer = ((seq & ~1u) - last_seq) / 2;
-            if (!newer)
-                again++;
-            else
-                missed += newer - 1;
-            last_seq = seq & ~1u;
+            again += !fresh;
             if (t3 - since >= (uint64_t)stats_s * 1000000) {
-                double secs = (t3 - since) / 1e6, n = shown;
-                uint32_t swaps = ((ctl->frame_seq & ~1u) - first_seq) / 2;
-                fprintf(stderr, "xnu-vt: %.1f s: %lu frames shown (%.1f/s), %u swapped by macOS (%.1f/s), %lu shown again, "
-                        "%lu never shown, %.1f ms the longest between two; "
-                        "a frame's ms: %.2f for an image, %.2f waiting for one, %.2f copying, %.2f presenting "
-                        "(%.2f in vkQueuePresentKHR, %.2f waiting for the arrow's pass)\n",
-                        secs, shown, n / secs, swaps, swaps / secs, again, missed, longest / 1e3, t_image / n / 1e3, t_wait / n / 1e3,
-                        t_copy / n / 1e3, t_present / n / 1e3, vkp_present_us / n / 1e3, vkp_fence_us / n / 1e3);
+                double secs = (t3 - since) / 1e6, count = shown;
+                pthread_mutex_lock(&pace_lock);
+                double finished = pace.named ? pace.named : 1;
+                fprintf(stderr, "xnu-vt: %.1f s: %lu frames shown (%.1f/s), %lu of them again, %.1f ms the longest between two; macOS: %lu swaps "
+                        "(%.1f/s), %lu more than %.1f ms after the last, %.1f ms the longest, a frame finished %.2f ms after its swap "
+                        "(%.2f the longest); a frame's ms: %.2f for an image, %.2f held for a new one, %.2f waiting for its name, "
+                        "%.2f copying, %.2f presenting (%.2f in vkQueuePresentKHR, %.2f waiting for the arrow's pass)\n",
+                        secs, shown, count / secs, again, longest / 1e3, pace.swaps, pace.swaps / secs, pace.gaps, GAP_US / 1e3,
+                        pace.longest / 1e3, pace.wait / finished / 1e3, pace.wait_longest / 1e3, t_image / count / 1e3, t_hold / count / 1e3,
+                        t_wait / count / 1e3, t_copy / count / 1e3, t_present / count / 1e3, vkp_present_us / count / 1e3, vkp_fence_us / count / 1e3);
+                pthread_mutex_unlock(&pace_lock);
                 stats_reset = 1;
             }
         }
@@ -858,6 +930,8 @@ int main(int argc, char **argv)
         vkp_source(0, (void *)ctl, surfaces[0].dmabuf, FB_CTL_SIZE + room);
         if (pthread_create(&thread, NULL, present_main, NULL))
             die("no presenting thread");
+        if (stats_s && pthread_create(&thread, NULL, pace_main, NULL))
+            die("no thread for --stats");
     }
 
     tty = open(ttypath, O_RDWR | O_NOCTTY | O_CLOEXEC);
