@@ -3129,8 +3129,14 @@ static id xcmDev_newTexture(id self, SEL, MTLTextureDescriptor *desc) {
     return t ? [[XcmTexture alloc] initWithHandle:t device:self descriptor:desc] : nil;
 }
 // The buffer over a surface's pages, kept for a second after its last use: a window server makes a texture of the same
-// surface again and again, and each import is a round trip to the host.
-struct XcmSurfaceBacking { XcmBuffer *buffer; IOSurfaceRef surface; uint8_t *root; size_t size; uint64_t used; bool mapped; uint64_t offset; };
+// surface again and again, and each import is a round trip to the host. With it the textures made over it, by plane and
+// form: every request of one form gets the same texture, so its uses are one image's. metal2vulkan tracks two images over
+// the same pages apart: a read through one after a write through the other waited for nothing (black, half-drawn areas in
+// windows).
+struct XcmSurfaceBacking {
+    XcmBuffer *buffer; IOSurfaceRef surface; uint8_t *root; size_t size; uint64_t used; bool mapped; uint64_t offset;
+    NSMutableDictionary<NSString *, XcmTexture *> *textures;
+};
 static const uint64_t kSurfaceBackingKeepNs = 1000000000ull;
 static std::mutex gSurfaceBackingLock;
 static std::unordered_map<uint32_t, XcmSurfaceBacking> gSurfaceBackings;
@@ -3217,7 +3223,7 @@ static XcmBuffer *xcmSurfaceBacking(id self, IOSurfaceRef surface, uint8_t *root
     }
     XcmBuffer *buffer = [[XcmBuffer alloc] initWithHandle:bh device:self options:MTLResourceStorageModeShared];
     CFRetain(surface);
-    gSurfaceBackings[IOSurfaceGetID(surface)] = { buffer, surface, root, size, now, mapped, mapped ? *offset : 0 };
+    gSurfaceBackings[IOSurfaceGetID(surface)] = { buffer, surface, root, size, now, mapped, mapped ? *offset : 0, [NSMutableDictionary dictionary] };
     if (!gSurfaceBackingSweep) {
         gSurfaceBackingSweep = true;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)kSurfaceBackingKeepNs), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ xcmSweepSurfaceBackings(); });
@@ -3261,6 +3267,22 @@ static XcmTexture *xcmNewTextureOverIOSurface(id self, MTLTextureDescriptor *des
     uint64_t offset = (uint64_t)(base - root);
     XcmBuffer *backing = xcmSurfaceBacking(self, surface, root, (alloc + page - 1) & ~(page - 1), &offset);
     if (!backing) return nil;
+    MTLTextureSwizzleChannels sw = desc.swizzle;
+    NSString *form = [NSString stringWithFormat:@"%lu/%lu/%lu/%lux%lux%lu/%lu/%lu/%lu/%lu/%u.%u.%u.%u",
+        (unsigned long)plane, (unsigned long)desc.pixelFormat, (unsigned long)desc.textureType,
+        (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.depth, (unsigned long)desc.mipmapLevelCount,
+        (unsigned long)desc.arrayLength, (unsigned long)desc.sampleCount, (unsigned long)desc.usage,
+        sw.red, sw.green, sw.blue, sw.alpha];
+    uint32_t sid = IOSurfaceGetID(surface);
+    // the surface's textures, where its backing is still this one (another thread may have replaced it meanwhile)
+    auto textures = [&]() -> NSMutableDictionary<NSString *, XcmTexture *> * {
+        auto it = gSurfaceBackings.find(sid);
+        return it != gSurfaceBackings.end() && it->second.buffer == backing ? it->second.textures : nil;
+    };
+    {
+        std::lock_guard<std::mutex> lk(gSurfaceBackingLock);
+        if (XcmTexture *same = textures()[form]) return same;
+    }
     Xm2vBuffer *bh = backing->_handle;
     MTLTextureDescriptor *copy = [desc copy];
     copy.storageMode = MTLStorageModeShared;
@@ -3269,7 +3291,12 @@ static XcmTexture *xcmNewTextureOverIOSurface(id self, MTLTextureDescriptor *des
     Xm2vTexture *t = xm2v_buffer_new_texture_with_iosurface_plane(bh, &td, offset, bpr, planes > 1);
     if (!t) {
         if (!root) os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: no texture over the mapped pages of surface %u: %{public}s", IOSurfaceGetID(surface), xm2v_last_error() ?: "?");
-        if (xcmTraceOn()) fprintf(stderr, "XCM newTextureIOSurface: not over the surface's pages: %s\n", xm2v_last_error() ?: "?");
+        // Copied in and out at each use from here on: a render target of the display's size costs milliseconds a frame.
+        static std::atomic<int> sNotOverLogs{0};
+        if (sNotOverLogs.fetch_add(1, std::memory_order_relaxed) < 20)
+            fprintf(stderr, "XCM newTextureIOSurface: not over the surface's pages (fmt=%lu %lux%lu bpr=%zu usage=0x%lx): %s\n",
+                    (unsigned long)desc.pixelFormat, (unsigned long)desc.width, (unsigned long)desc.height, bpr,
+                    (unsigned long)desc.usage, xm2v_last_error() ?: "?");
         return nil;
     }
     XcmTexture *tex = [[XcmTexture alloc] initWithHandle:t device:self descriptor:copy];
@@ -3279,6 +3306,10 @@ static XcmTexture *xcmNewTextureOverIOSurface(id self, MTLTextureDescriptor *des
     tex->_iosurface = surface;
     tex->_iosurfacePlane = plane;
     tex->_iosurfaceInPlace = YES;
+    std::lock_guard<std::mutex> lk(gSurfaceBackingLock);
+    NSMutableDictionary<NSString *, XcmTexture *> *kept = textures();
+    if (XcmTexture *same = kept[form]) return same;   // another thread made it meanwhile: the first is every user's
+    kept[form] = tex;
     return tex;
 }
 

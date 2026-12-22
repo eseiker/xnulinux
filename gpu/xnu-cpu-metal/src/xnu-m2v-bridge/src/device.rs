@@ -57,6 +57,7 @@ pub extern "C" fn xm2v_device_open_direct(
                 continue;
             }
             let mut options = DeviceOptions::default();
+            options.linear_bytes_kept = honeykrisp(&name);
             if let Some(dir) = cstr_opt(cache_dir) {
                 options.pipeline_cache_dir = Some(PathBuf::from(dir));
                 // XNU_CPU_METAL_CACHE_MAX_MB: the blob's bound, at least 16 MiB
@@ -69,6 +70,13 @@ pub extern "C" fn xm2v_device_open_direct(
         }
         Err(if refused.is_empty() { "no Vulkan device".into() } else { refused.join("; ") })
     })
+}
+
+/// Whether `name` is an Apple GPU's as Mesa's Honeykrisp names it ("Apple M2 Pro (G14S B1)"), alone or within Venus's
+/// name for it. Its barriers read no image layout, its attachment writes reach texels alone, and its linear images take
+/// any pitch of a multiple of 16 bytes, where its own is of 128: an IOSurface's, of 64, is often another.
+fn honeykrisp(name: &str) -> bool {
+    name.contains("Apple M") && name.contains(" (G")
 }
 
 #[no_mangle]
