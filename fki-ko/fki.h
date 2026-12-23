@@ -106,7 +106,7 @@ void fki_contig_free(struct fki_region *r);
  * -EBUSY: Linux cannot give up that much; -ENOSPC: the carve-out is smaller than min.
  *
  * r is the foreign kernel's own from then on: each has its memory, whatever others there are. fki_mem_close() gives all of
- * it back to Linux, when no host service holds a page of it any more.
+ * it back to Linux, and waits for nobody: a page a host service still holds is Linux's once that lets go of it.
  */
 int fki_mem_open(unsigned long head, unsigned long min, unsigned long want, unsigned long max, struct fki_region *r);
 void fki_mem_close(struct fki_region *r);

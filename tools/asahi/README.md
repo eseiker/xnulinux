@@ -125,7 +125,9 @@ remove` takes both away. On a bootc system and with systemd-boot it does the sam
   least: with less the hosted system does not start, and `run.sh` says so. What Linux keeps for now XNU counts as lent.
 - **While it runs** the two share the memory (`balloon.sh`, "Memory lent back to Linux" below). A page Linux cannot move is
   asked for again every 30 seconds.
-- **When it ends** Linux has all of it again.
+- **When it ends** Linux has all of it again. A program that still shows a frame of the hosted system's (`view.sh`) keeps that
+  frame's memory until it lets go of it, and the end does not wait for it: Linux has the rest at once, a next start works, and
+  only `fki.ko` cannot be unloaded meanwhile (`stop.sh` says so).
 
 What is outside `movablecore=` is all there is for Linux's kernel, its drivers and the GPU's buffers:
 `ARGS=movablecore=60% xnulinux boot` where a quarter is too little. A `cma=` area, as an earlier version of these scripts

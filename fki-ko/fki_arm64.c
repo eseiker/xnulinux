@@ -556,12 +556,14 @@ int fki_foreign_held(unsigned long pa)
 	return held;
 }
 
-static bool fki_pages_held(unsigned long pfn, unsigned long end)
+/* How many of the pages from pfn to end the host holds. */
+static unsigned long fki_pages_held(unsigned long pfn, unsigned long end)
 {
+	unsigned long n = 0;
+
 	for (; pfn <= end; pfn++)
-		if (page_count(pfn_to_page(pfn)) > 1)
-			return true;
-	return false;
+		n += page_count(pfn_to_page(pfn)) > 1;
+	return n;
 }
 
 static void *fki_carve_map(void)
@@ -719,23 +721,30 @@ static void fki_mem_fill(struct fki_mem *m, unsigned long want, unsigned long pi
 	}
 }
 
-/* The pages that are the foreign kernel's back to Linux: those a host service still holds when it lets go of them. */
+/*
+ * The pages that are the foreign kernel's back to Linux. One the host still holds (a program that shows the foreign kernel's
+ * last frame, a driver's pin) may stay so for as long as that program likes, and nothing here waits for it: fki's own
+ * reference goes, and whoever lets go of the last one frees the page, as with any page of Linux's. Nobody new can get hold
+ * of one, the range being off fki_mems. (free_contig_range() warns of such pages before 7.4.)
+ */
 static void fki_mem_release(struct fki_mem *m)
 {
-	unsigned long i, to;
-	unsigned int n = 0;
+	unsigned long i, to, pfn, held, late = 0;
 
 	for (i = 0; (i = find_next_bit(m->held, m->n, i)) < m->n; i = to) {
 		to = find_next_zero_bit(m->held, m->n, i);
 		to = min(to, i + FKI_CHUNK);
-		while (fki_pages_held(m->first + i, m->first + to - 1)) {
-			if (n++ % 100 == 0)
-				pr_warn("fki: the host still holds pages of a foreign kernel's memory; waiting for them\n");
-			msleep(100);
-		}
-		p_free_contig(m->first + i, to - i);
+		held = fki_pages_held(m->first + i, m->first + to - 1);
+		if (!held)
+			p_free_contig(m->first + i, to - i);
+		for (pfn = m->first + i; held && pfn < m->first + to; pfn++)
+			put_page(pfn_to_page(pfn));
+		late += held;
 		cond_resched();
 	}
+	if (late)
+		pr_info("fki: the host still holds %lu KiB of the memory of a foreign kernel that is gone: Linux has it back once it is let go\n",
+			late << (PAGE_SHIFT - 10));
 }
 
 static int fki_mem_from_linux(struct fki_mem *m, unsigned long head, unsigned long min, unsigned long want, unsigned long max)

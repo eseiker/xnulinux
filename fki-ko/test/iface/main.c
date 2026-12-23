@@ -1001,8 +1001,8 @@ static fki_u64 take_some(struct fki_region *r, fki_u64 len)
 
 /*
  * A range of 160 MiB: 96 of them or some more handed over at the start, more taken and given back, a second foreign kernel's
- * beside it, all of it Linux's again at the end; then with a page in it that Linux cannot move, which costs what is around it
- * until it is free. In a zone of movable pages (movablecore=) all of this is certain. Elsewhere Linux gives a pageblock up
+ * beside it, all of it Linux's again at the end, a page the host still held once that is let go; then with a page in it that
+ * Linux cannot move, which costs what is around it until it is free. In a zone of movable pages (movablecore=) all of this is certain. Elsewhere Linux gives a pageblock up
  * whole or not at all, only whole ones can be given to it, and it may put something there that it cannot move.
  */
 static void t_pages(void)
@@ -1069,7 +1069,26 @@ static void t_pages(void)
 	if (!err)
 		fki_mem_close(&d);
 	CHECK(!memchr_inv(c.va, 0xa5, 8 * m) && fki_param("held_mb") == mb, "that one gone: the first one's memory is as it was (held_mb: %ld)", fki_param("held_mb"));
+
+	/* the host keeps a page of it past the end, as a program does that shows the last frame */
+	pg = phys_to_page(base + 40 * m);
+	get_page(pg);
+	memset(page_address(pg), 0x3c, PAGE_SIZE);
 	fki_mem_close(&c);
+	CHECK(fki_param("held_mb") == 0 && page_count(pg) == 1, "closed, with a page of it held by the host: held_mb is %ld, the page has %d reference",
+	      fki_param("held_mb"), page_count(pg));
+	hole = ALIGN_DOWN(page_to_phys(pg), around);
+	err = fki_mem_open(8 * m, 64 * m, 160 * m, 160 * m, &c);
+	r[0] = err ? err : fki_mem_held(&c, hole, &len);
+	r[1] = err ? err : mem_call(&c, hole, around, 1);
+	CHECK(!err && c.pa == base && !r[0] && len >= around && r[1] == -EBUSY && !memchr_inv(page_address(pg), 0x3c, PAGE_SIZE),
+	      "the next foreign kernel starts = %d, without the %lu MiB around that page (asked for: %ld), which is as it was", err, around >> 20, r[1]);
+	put_page(pg);
+	if (!err) {
+		r[2] = mem_call(&c, hole, around, 1);
+		CHECK(r[2] ? r[2] == -EBUSY && !movable : !memchr_inv(phys_to_virt(hole), 0, around), "the page let go of: Linux has it, and gives it up = %ld", r[2]);
+		fki_mem_close(&c);
+	}
 	CHECK(fki_param("held_mb") == 0, "closed: held_mb is %ld", fki_param("held_mb"));
 
 	pg = page_in(base + 64 * m, base + 96 * m);
