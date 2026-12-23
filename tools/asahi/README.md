@@ -201,7 +201,7 @@ in the hosted console `ifconfig en0 inet 192.168.77.2 netmask 255.255.255.0 up`,
 
     sudo GPU=auto bash ~/xnuvm/host/run.sh       # or without GPU=auto
     ~/xnuvm/host/view.sh                         # the screen, keyboard and pointer: as the user, no root
-    sudo bash ~/xnuvm/host/stop.sh               # sync in the hosted system, xnu.ko and fki.ko out
+    sudo bash ~/xnuvm/host/stop.sh               # sync in the hosted system, xnudrmd, xnu-vt, xnu.ko and fki.ko out
 
 `run.sh` takes `CPU_LIST` (every CPU, the fastest first; XNU's CPUs give theirs back to Linux while idle, and the
 Blizzard ones are XNU's efficiency cores; `CPU_LIST=6,7` for two Firestorm cores only), `CPUS` (`CPU_LIST`'s count), `RAM_MB`, `RAM_MIN_MB`, `BOOTARGS`, `SLEEP` ("Sleep" below), `FB_MS` (33: how often the
