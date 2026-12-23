@@ -25,6 +25,10 @@ void fki_gate_left(void);
 void fki_gate_quiet(bool quiet);
 bool fki_gate_pause(void);
 
+/* A foreign kernel that does not give its CPUs back (fki_guard.c) */
+void fki_guard_poll(void);
+unsigned long fki_guard_out(void);
+
 int fki_cpu_map(int cpu);
 void fki_kick_linux_cpu(int cpu);	/* fki_kick_cpu, by Linux's number of the CPU */
 int fki_hostcall_init(void);

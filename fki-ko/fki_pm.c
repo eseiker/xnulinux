@@ -18,6 +18,7 @@
  */
 #include "fki.h"
 #include "fki_internal.h"
+#include "fki_at.h"
 #include <linux/delay.h>
 #include <linux/freezer.h>
 #include <linux/irqflags.h>
@@ -38,12 +39,12 @@
 #define FKI_GATE_LIMIT_MS 3000
 
 enum { GATE_OPEN, GATE_CLOSING, GATE_SHUT, GATE_OPENING };	/* OPENING: the foreign kernel is told of its sleep first */
-enum { AT_NONE, AT_FOREIGN, AT_LINUX, AT_QUIET };	/* where a CPU's foreign kernel is; AT_QUIET: it can stay there */
 
 static int fki_gate;
 static DEFINE_SPINLOCK(fki_gate_lock);	/* fki_gate's changes, and a CPU's leave to go in while it is not open */
 static DECLARE_WAIT_QUEUE_HEAD(fki_gate_wait);
-static DEFINE_PER_CPU(int, fki_at);
+DEFINE_PER_CPU(int, fki_at);
+DEFINE_PER_CPU(unsigned long, fki_in);
 static void (*fki_slept_fn)(fki_u64 from, fki_u64 to);
 static fki_u64 fki_slept_from;		/* fki_slept: the counter when the gate was shut, not told yet */
 static bool fki_slept;
@@ -97,6 +98,8 @@ static noinline void fki_gate_slow(void)
 /* This CPU goes into the foreign kernel (interrupts and preemption off, and what Linux left in the FP registers forgotten) */
 void fki_gate_in(void)
 {
+	fki_guard_poll();
+	__this_cpu_inc(fki_in);
 	__this_cpu_write(fki_at, AT_FOREIGN);
 	smp_mb();	/* pairs with fki_gate_close: it sees this CPU in, or this CPU sees the gate */
 	if (unlikely(READ_ONCE(fki_gate) != GATE_OPEN))

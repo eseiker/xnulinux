@@ -4,14 +4,18 @@
  */
 #include "fki.h"
 #include "fki_internal.h"
+#include "fki_at.h"
 #include <linux/efi.h>
 #include <linux/gfp.h>
+#include <linux/hardirq.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/irqflags.h>
 #include <linux/kprobes.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/panic.h>
+#include <linux/percpu.h>
 #include <linux/pgtable.h>
 #include <linux/preempt.h>
 #include <linux/printk.h>
@@ -76,6 +80,9 @@ static struct mm_struct *p_init_mm;
 static pgd_t *p_swapper_pg_dir;
 static pud_alloc_fn p_pud_alloc;
 static void (*p_set_swapper_pgd)(pgd_t *pgdp, pgd_t pgd);	/* writes swapper_pg_dir, read-only, through the fixmap */
+static void (*p_ct_nmi_exit)(void);	/* fki_lost_leave */
+static struct nmi_ctx __percpu *p_nmi_contexts;
+static atomic_t *p_panic_cpu;
 static int (*p_efi_mem_type)(unsigned long);	/* the firmware's memory map: is the carve-out RAM at all */
 
 static int fki_resolve(void)
@@ -111,6 +118,9 @@ static int fki_resolve(void)
 	p_pud_alloc = (pud_alloc_fn)lookup("__pud_alloc");
 	p_set_swapper_pgd = (void *)lookup("set_swapper_pgd");
 	p_efi_mem_type = (void *)lookup("efi_mem_type");
+	p_ct_nmi_exit = (void *)lookup("ct_nmi_exit");
+	p_nmi_contexts = (void __percpu *)lookup("nmi_contexts");
+	p_panic_cpu = (void *)lookup("panic_cpu");
 	return p_set_memory_x && p_set_memory_nx ? 0 : -ENOENT;
 }
 
@@ -239,7 +249,8 @@ static int fki_fault_pre(struct kprobe *p, struct pt_regs *kregs)
 
 	if (!h || user_mode(regs))
 		return 0;
-	if ((far < fki_fault_lo || far >= fki_fault_hi) &&
+	/* (a CPU in the foreign kernel: whatever address it was, a wild one as well) */
+	if (!fki_foreign_here() && (far < fki_fault_lo || far >= fki_fault_hi) &&
 	    (instruction_pointer(regs) < fki_fault_lo || instruction_pointer(regs) >= fki_fault_hi))
 		return 0;
 	if (h(far, esr, regs))
@@ -273,7 +284,7 @@ static int fki_die_pre(struct kprobe *p, struct pt_regs *kregs)
 
 	if (!h || !regs || user_mode(regs))
 		return 0;
-	if (instruction_pointer(regs) < fki_fault_lo || instruction_pointer(regs) >= fki_fault_hi)
+	if (!fki_foreign_here() && (instruction_pointer(regs) < fki_fault_lo || instruction_pointer(regs) >= fki_fault_hi))
 		return 0;
 	if (h(0, esr, regs))
 		return 0;
@@ -281,6 +292,94 @@ static int fki_die_pre(struct kprobe *p, struct pt_regs *kregs)
 	return 1;
 }
 NOKPROBE_SYMBOL(fki_die_pre);
+
+/*
+ * The exceptions Linux only knows to panic over: one its entry code finds no stack for (the foreign kernel's stack has
+ * run out, or its stack pointer is not one: panic_bad_stack), and one it has no handler for (panic, from
+ * __panic_unhandled). Taken from the foreign kernel's own code they are no failure of Linux's: the CPU leaves the foreign
+ * kernel (fki_guard_out). Nothing returns from either function, so it leaves from here, on whatever stack this is, with
+ * what the exception's entry counted taken back.
+ */
+static DEFINE_PER_CPU(unsigned long, fki_lost_to);
+
+static void __noreturn fki_lost_leave(void)
+{
+	unsigned long to = __this_cpu_read(fki_lost_to);
+
+	if (p_ct_nmi_exit)
+		p_ct_nmi_exit();	/* both entries tell RCU so, before 6.x's as an exception, then as an NMI */
+	if (in_nmi()) {		/* __nmi_exit(), whose per-CPU count is not exported (TGE was set before the exception, and is) */
+		__preempt_count_sub(NMI_OFFSET + HARDIRQ_OFFSET);
+		if (is_kernel_in_hyp_mode() && p_nmi_contexts)
+			this_cpu_ptr(p_nmi_contexts)->cnt--;
+		lockdep_on();
+	}
+	asm volatile("mov x16, %0; br x16" : : "r" (to) : "x16");	/* (x16: the target's bti c takes it) */
+	unreachable();
+}
+NOKPROBE_SYMBOL(fki_lost_leave);
+
+static int fki_lost(struct pt_regs *kregs, const struct pt_regs *regs, unsigned long esr, unsigned long far)
+{
+	unsigned long to = fki_guard_out();
+
+	if (!to)
+		return 0;
+	if (regs)
+		pr_alert("fki: the foreign kernel has no stack for an exception on CPU %d: pc %#llx sp %#llx far %#lx esr %#lx\n",
+			 smp_processor_id(), regs->pc, regs->sp, far, esr);
+	else
+		pr_alert("fki: that exception (above) was the foreign kernel's, on CPU %d\n", smp_processor_id());
+	__this_cpu_write(fki_lost_to, to);
+	instruction_pointer_set(kregs, (unsigned long)fki_lost_leave);
+	return 1;
+}
+NOKPROBE_SYMBOL(fki_lost);
+
+static int fki_bad_stack_pre(struct kprobe *p, struct pt_regs *kregs)
+{
+	return fki_lost(kregs, (struct pt_regs *)kregs->regs[0], kregs->regs[1], kregs->regs[2]);
+}
+NOKPROBE_SYMBOL(fki_bad_stack_pre);
+
+static int fki_panic_pre(struct kprobe *p, struct pt_regs *kregs)
+{
+	/* (nmi_panic has taken panic_cpu before it calls panic: that is an SError or worse, and the machine's) */
+	if (!in_nmi() || !p_panic_cpu || atomic_read(p_panic_cpu) != PANIC_CPU_INVALID)
+		return 0;
+	return fki_lost(kregs, NULL, 0, 0);
+}
+NOKPROBE_SYMBOL(fki_panic_pre);
+
+static struct kprobe fki_lost_kp[2];
+static bool fki_lost_registered[2];
+
+static void fki_lost_probe(void)
+{
+	static const struct { const char *name; kprobe_pre_handler_t pre; } probe[2] = {
+		{ "panic_bad_stack", fki_bad_stack_pre }, { "panic", fki_panic_pre },
+	};
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		memset(&fki_lost_kp[i], 0, sizeof(fki_lost_kp[i]));
+		fki_lost_kp[i].symbol_name = probe[i].name;
+		fki_lost_kp[i].pre_handler = probe[i].pre;
+		fki_lost_registered[i] = register_kprobe(&fki_lost_kp[i]) == 0;
+		if (!fki_lost_registered[i])
+			pr_warn("fki: no probe of %s(): a foreign kernel that ends there takes Linux with it\n", probe[i].name);
+	}
+}
+
+static void fki_lost_unprobe(void)
+{
+	int i;
+
+	for (i = 0; i < 2; i++)
+		if (fki_lost_registered[i])
+			unregister_kprobe(&fki_lost_kp[i]);
+}
+
 static struct kprobe fki_die_kp = { .symbol_name = "die", .pre_handler = fki_die_pre };
 static int fki_die_registered;
 
@@ -290,6 +389,7 @@ int fki_fault_register(unsigned long lo, unsigned long hi, int (*handler)(unsign
 
 	if (fki_fault_registered)
 		return -EBUSY;
+	fki_resolve();		/* (what is not there: fki_lost_leave and fki_panic_pre do without) */
 	fki_fault_lo = lo;
 	fki_fault_hi = hi;
 	WRITE_ONCE(fki_fault_handler, handler);
@@ -302,6 +402,7 @@ int fki_fault_register(unsigned long lo, unsigned long hi, int (*handler)(unsign
 	fki_die_registered = register_kprobe(&fki_die_kp) == 0;	/* best effort */
 	if (!fki_die_registered)
 		pr_warn("fki: no die() probe: foreign non-abort exceptions oops\n");
+	fki_lost_probe();
 	return 0;
 }
 EXPORT_SYMBOL(fki_fault_register);
@@ -311,6 +412,7 @@ void fki_fault_unregister(void)
 	if (!fki_fault_registered)
 		return;
 	unregister_kprobe(&fki_fault_kp);
+	fki_lost_unprobe();
 	if (fki_die_registered) {
 		unregister_kprobe(&fki_die_kp);
 		fki_die_registered = 0;

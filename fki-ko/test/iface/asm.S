@@ -60,3 +60,81 @@ ifacetest_undef_insn:
 	mov	x0, x1
 	ret
 	.size	ifacetest_undef, . - ifacetest_undef
+
+/*
+ * The guard's foreign kernel (t=guard): code on a page and a stack of its own, which ends in no orderly way.
+ * void ifacetest_run(void *code, void *sp, const struct fki_pac_keys *keys): fki_enter(), then code with sp as it is given.
+ * ifacetest_out: out of there from any point, with nothing in the registers, as xnu_world_fault_abort (xnu-ko/world.S);
+ * ifacetest_run then returns. One save area for each CPU, by MPIDR's Aff0 (QEMU's virt has up to 8 there).
+ */
+.macro SAVE_AREA reg
+	mrs	\reg, mpidr_el1
+	and	\reg, \reg, #0xf
+	lsl	\reg, \reg, #9
+	adrp	x10, ifacetest_saved
+	add	x10, x10, :lo12:ifacetest_saved
+	add	\reg, \reg, x10
+.endm
+	.globl	ifacetest_run
+	.type	ifacetest_run, %function
+ifacetest_run:
+	hint	#34
+	SAVE_AREA x9
+	stp	x19, x20, [x9, #0]
+	stp	x21, x22, [x9, #16]
+	stp	x23, x24, [x9, #32]
+	stp	x25, x26, [x9, #48]
+	stp	x27, x28, [x9, #64]
+	stp	x29, x30, [x9, #80]
+	mov	x10, sp
+	stp	x10, x18, [x9, #96]
+	mrs	x10, vbar_el1
+	mrs	x11, sp_el0
+	stp	x10, x11, [x9, #112]
+	mrs	x10, sctlr_el1
+	str	x10, [x9, #128]
+	mov	x19, x0
+	mov	x20, x1
+	mov	x0, x2
+	add	x1, x9, #160		/* Linux's keys */
+	bl	fki_enter
+	SAVE_AREA x9
+	str	x0, [x9, #136]
+	msr	daifset, #0xf
+	mov	sp, x20
+	br	x19
+	.size	ifacetest_run, . - ifacetest_run
+
+	.globl	ifacetest_out
+	.type	ifacetest_out, %function
+ifacetest_out:
+	hint	#34
+	msr	daifset, #0xf
+	msr	spsel, #1
+	SAVE_AREA x9
+	ldp	x10, x11, [x9, #112]
+	msr	vbar_el1, x10
+	msr	sp_el0, x11
+	ldr	x10, [x9, #128]
+	msr	sctlr_el1, x10
+	isb
+	ldp	x10, x18, [x9, #96]
+	mov	sp, x10
+	ldr	x0, [x9, #136]
+	add	x1, x9, #160
+	bl	fki_leave
+	SAVE_AREA x9
+	ldp	x19, x20, [x9, #0]
+	ldp	x21, x22, [x9, #16]
+	ldp	x23, x24, [x9, #32]
+	ldp	x25, x26, [x9, #48]
+	ldp	x27, x28, [x9, #64]
+	ldp	x29, x30, [x9, #80]
+	ret
+	.size	ifacetest_out, . - ifacetest_out
+
+	.bss
+	.balign 16
+ifacetest_saved:
+	.skip	16 * 512
+	.previous

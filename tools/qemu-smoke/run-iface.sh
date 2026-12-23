@@ -8,7 +8,7 @@
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd); P=$(cd "$D/../.." && pwd)
 K=$(cd "$1" && pwd); W=$2
-GROUPS_RUN=(enter cpus mem window fault undef)
+GROUPS_RUN=(enter cpus mem window fault undef guard)
 RESV_RUN=("t=mem resv=128" "t=lend resv=160" "t=lend resv=160 leave=1")	# with fki.ko reserve_mb=160, each on a fresh load
 rm -rf "$W"; mkdir -p "$W/iface/fki-ko" "$W/root/dev" "$W/root/proc"
 cp -r "$P/fki-ko" "$W/"

@@ -10,6 +10,7 @@
 #include <linux/delay.h>
 #include <linux/etherdevice.h>
 #include <linux/fs.h>
+#include <linux/hardirq.h>
 #include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/mm.h>
@@ -18,6 +19,7 @@
 #include <linux/skbuff.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
+#include <asm/cacheflush.h>
 #include <asm/cpufeature.h>
 #include <asm/cputype.h>
 #include <asm/esr.h>
@@ -50,6 +52,8 @@ module_param(hc, int, 0);
 module_param(secs, uint, 0);
 module_param(hold, uint, 0);
 module_param(go, int, 0644);
+static int noguard;			/* guard: n, only the n-th wrong and without the guard: what Linux does by itself */
+module_param(noguard, int, 0);
 module_param_array(cpus, int, &cpus_n, 0);
 
 static int bad;
@@ -1357,11 +1361,175 @@ out:
 		vfree(sleepers[i].stack);
 }
 
+/* ---- a foreign kernel that goes wrong ---- */
+
+/*
+ * What a foreign CPU does wrong, as instructions on a page the guard's cut() can write over. The CPU comes out either
+ * because the guard finds it (cut) or by the exception it takes (out: from an exception Linux would panic over;
+ * neither: through the handler of fki_fault_register), and Linux goes on as if nothing had been. The loops are of two
+ * branches: one that jumps to itself QEMU's TCG goes on running after its instructions have changed (seen with 8.2: the
+ * translated block is chained to itself; not with -d nochain).
+ */
+struct wrong { const char *what; int cut, out; u32 code[8]; };
+static const struct wrong wrongs[] = {
+	{ "spins", 1, 0, { 0x14000001, 0x17ffffff } },					/* b .+4; b .-4 */
+	{ "waits for an event that does not come", 1, 0, { 0xd503205f, 0x14000001, 0x17fffffe } },	/* wfe; b .+4; b .-8 */
+	{ "spins with its own exception vectors", 1, 0, { 0x10000000, 0xd518c000, 0xd5033fdf, 0x14000001, 0x17ffffff } },	/* adr x0, .; msr vbar_el1, x0; isb; b .+4; b .-4 */
+	{ "uses up its stack", 0, 1, { 0xa9bf7bfd, 0x17ffffff } },			/* stp x29, x30, [sp, #-16]!; b .-4 */
+	{ "has no stack", 0, 1, { 0xd2820100, 0x9100001f, 0xf94007e0, 0x14000000 } },	/* mov x0, #0x1008; mov sp, x0; ldr x0, [sp, #8]; b . */
+	{ "returns to an illegal state", 0, 1,		/* SPSR_EL1.IL: mrs x0, currentel; orr #0x3c0, #1, #0x100000; msr spsr_el1, x0; adr x0, .; msr elr_el1, x0; eret */
+	  { 0xd5384240, 0xb27a0c00, 0xb2400000, 0xb26c0000, 0xd5184000, 0x10000000, 0xd5184020, 0xd69f03e0 } },
+	{ "jumps to an address that is none", 0, 0, { 0xd2c82820, 0xf2882800, 0xd61f0000 } },	/* x0 = 0x414100004140; br x0 */
+	{ "runs an undefined instruction", 0, 0, { 0 } },
+};
+void ifacetest_run(void *code, void *sp, const struct fki_pac_keys *keys);
+void ifacetest_out(void);
+static struct fki_region gcode;
+static struct { int cuts, outs, faults; } gd;
+
+static void g_code_flush(void)
+{
+	unsigned long a, va = (unsigned long)gcode.va;
+
+	for (a = va; a < va + gcode.size; a += 16)	/* (the smallest line there is) */
+		asm volatile("dc cvau, %0" : : "r" (a) : "memory");
+	fki_icache_flush(va, gcode.size);
+}
+
+/* Everything into a loop of the first two instructions, the way out behind them, the loop there (as xnu.ko's cut_text) */
+static void g_cut(void)
+{
+	u32 *p = gcode.va;
+	int i;
+
+	gd.cuts++;
+	WRITE_ONCE(p[0], 0x14000001);			/* b .+4 */
+	for (i = 1; i < gcode.size / 4; i++)
+		WRITE_ONCE(p[i], 0x14000000 | (-i & 0x3ffffff));	/* b p */
+	g_code_flush();
+	sev();
+	p[2] = 0x58000050;		/* ldr x16, .+8 */
+	p[3] = 0xd61f0200;		/* br x16 */
+	*(u64 *)&p[4] = (u64)ifacetest_out;
+	g_code_flush();
+	WRITE_ONCE(p[0], 0x14000002);			/* b .+8 */
+	g_code_flush();
+}
+
+static unsigned long g_out(void) { gd.outs++; return (unsigned long)ifacetest_out; }
+static const struct fki_guard_ops g_ops = { .cut = g_cut, .out = g_out };
+
+static int g_fault(unsigned long far, unsigned long esr, void *regs)
+{
+	gd.faults++;
+	fki_regs_set_pc(regs, (unsigned long)ifacetest_out);
+	return 0;
+}
+
+struct g_cpu { void *stack, *top; int cpu; unsigned long back; s64 ms; int ok; };
+
+/* the page's code at off, on this CPU, until it is thrown out; whether this CPU is Linux's again as it was */
+static void g_run(struct g_cpu *g, unsigned long off)
+{
+	u64 vbar = read_sysreg(vbar_el1), sctlr = read_sysreg(sctlr_el1), key = read_sysreg_s(SYS_APIAKEYLO_EL1);
+	struct task_struct *task = current;
+	int pre = preempt_count();
+	ktime_t t0 = ktime_get();
+
+	ifacetest_run(gcode.va + off, g->top, &foreign);
+	g->ms = ktime_ms_delta(ktime_get(), t0);
+	g->ok = !irqs_disabled() && preempt_count() == pre && !in_nmi() && current == task && read_sysreg(vbar_el1) == vbar &&
+		read_sysreg(sctlr_el1) == sctlr && read_sysreg_s(SYS_APIAKEYLO_EL1) == key;
+	WRITE_ONCE(g->back, 1);
+}
+
+static int g_other_fn(void *arg)
+{
+	g_run(arg, 1024);
+	while (!fki_thread_should_stop())
+		fki_msleep(1);
+	return 0;
+}
+
+static long polite_fn(void *p)			/* 3 s inside with a call every 100 ms or so */
+{
+	u64 f = fki_counter_frequency(), end = fki_counter() + 3 * f, next;
+
+	while (fki_counter() < end) {
+		for (next = fki_counter() + f / 10; fki_counter() < next; )
+			cpu_relax();
+		fki_yield();
+	}
+	return 0;
+}
+
+static void t_guard(void)
+{
+	static struct g_cpu g[2];
+	int i, err, again;
+	void *th;
+
+	err = fki_bind_cpu(0);
+	if (!err)
+		err = fki_region_alloc(PAGE_SIZE, &gcode);
+	for (i = 0; i < 2 && !err; i++) {
+		g[i].stack = vzalloc(4 * THREAD_SIZE);
+		if (!g[i].stack)
+			err = -ENOMEM;
+		else	/* (the stack is the lower half of its block; below it is a guard, as below XNU's) */
+			g[i].top = PTR_ALIGN(g[i].stack, 2 * THREAD_SIZE) + THREAD_SIZE;
+	}
+	if (!err)
+		err = fki_fault_register(0, PAGE_SIZE, g_fault);
+	CHECK(!err, "what the test needs: %d", err);
+	if (err)
+		return;
+	for (i = 0; i < ARRAY_SIZE(wrongs); i++) {
+		const struct wrong *w = &wrongs[i];
+
+		memset(&gd, 0, sizeof(gd));
+		g[0].back = g[1].back = 0;
+		memset(gcode.va, 0, gcode.size);
+		memcpy(gcode.va, w->code, sizeof(w->code));
+		memcpy(gcode.va + 1024, wrongs[1].code, 12);		/* the other CPU: waits for what the first one holds */
+		g_code_flush();
+		if (noguard && i != noguard - 1)
+			continue;
+		if (!noguard) {
+			err = fki_guard_start(2, 1000, &g_ops);
+			again = fki_guard_start(2, 1000, &g_ops);
+			if (err || again != -EBUSY)
+				CHECK(0, "fki_guard_start() = %d, a second one = %d", err, again);
+		}
+		th = w->cut ? fki_thread_start(g_other_fn, &g[1], 1, "ifacetest-cpu") : NULL;
+		g_run(&g[0], 0);
+		if (th)
+			until(&g[1].back, 1000);
+		CHECK(g[0].ok && (!th || (g[1].back && g[1].ok)), "a foreign CPU that %s: back after %lld ms, Linux's state %s%s",
+		      w->what, g[0].ms, g[0].ok ? "as it was" : "CHANGED", !th ? "" : !g[1].back ? "; the other foreign CPU is NOT back" :
+		      g[1].ok ? "; the other foreign CPU too" : "; the other foreign CPU's CHANGED");
+		CHECK(gd.cuts == w->cut && gd.outs == w->out && gd.faults == (!w->cut && !w->out), "  by cut() %d, out() %d, the fault handler %d times",
+		      gd.cuts, gd.outs, gd.faults);
+		if (th)
+			fki_thread_stop(th);
+		fki_guard_stop();
+	}
+	fki_fault_unregister();
+	memset(&gd, 0, sizeof(gd));
+	err = fki_guard_start(2, 1000, &g_ops);
+	in_foreign(polite_fn, NULL, NULL);
+	CHECK(!err && !gd.cuts, "a foreign CPU that is inside for 3 s and calls every 100 ms, the limit 1 s: %s", gd.cuts ? "CUT OFF" : "left alone");
+	fki_guard_stop();
+	for (i = 0; i < 2; i++)
+		vfree(g[i].stack);
+	fki_region_free(&gcode);
+}
+
 static const struct { const char *name; void (*fn)(void); } tests[] = {
 	{ "enter", t_enter }, { "clock", t_clock }, { "idle", t_idle }, { "cpus", t_cpus }, { "net", t_net }, { "netwake", t_netwake },
 	{ "chan", t_chan }, { "shm", t_shm },
 	{ "file", t_file }, { "blob", t_blob }, { "mem", t_mem }, { "lend", t_lend }, { "carve", t_carve }, { "fault", t_fault }, { "undef", t_undef }, { "window", t_window }, { "fp", t_fp },
-	{ "suspend", t_suspend },
+	{ "suspend", t_suspend }, { "guard", t_guard },
 };
 
 static int __init ifacetest_init(void)

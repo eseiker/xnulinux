@@ -190,6 +190,34 @@ void fki_yield(void);
  */
 int fki_suspend_register(void (*slept)(fki_u64 from, fki_u64 to));
 void fki_suspend_unregister(void);
+/*
+ * A foreign kernel that goes wrong, and Linux goes on. The foreign kernel's CPUs run with interrupts masked, so nothing of
+ * Linux's interrupts one that spins, and Linux soon waits for it as a whole. From fki_guard_start() on they are watched (a
+ * thread on the foreign kernel's CPU number cpu, best one the foreign kernel does not have, and each foreign CPU as it
+ * goes in): one that is in the foreign kernel for ms milliseconds without a call of fki's that lets Linux run is lost.
+ * Then the run is over as a whole, since that CPU may hold what the others wait for:
+ *
+ * cut() is called, once. After it every CPU that executes the foreign kernel's code leaves it, at its next instruction,
+ * whatever that is: it changes the code itself. Interrupts are off and any CPU may be in the foreign kernel meanwhile;
+ * it calls nothing of fki's that lets Linux run.
+ *
+ * out() is asked by an exception from which Linux could only panic (the foreign kernel's stack ran out or is no stack,
+ * or the exception is one Linux has no handler for), with the foreign kernel's keys loaded: the address where this CPU
+ * goes on, out of the foreign kernel, without a stack or a register it can rely on; or 0 when it was not the foreign
+ * kernel's code that ran, and Linux panics. Only while a handler is registered (fki_fault_register).
+ *
+ * A memory error of the foreign kernel's in Linux's own memory is not undone by any of this.
+ *
+ * fki_guard_limit() changes ms, 0 for no watching: short, when the run is to end anyway. fki_guard_stop() after the last
+ * fki_leave(), from ordinary Linux context. fki_guard_start: 0, -EBUSY (one is there already), -ENOMEM (no thread).
+ */
+struct fki_guard_ops {
+	void (*cut)(void);
+	unsigned long (*out)(void);
+};
+int fki_guard_start(int cpu, unsigned int ms, const struct fki_guard_ops *ops);
+void fki_guard_limit(unsigned int ms);
+void fki_guard_stop(void);
 /* The host's wall clock (UTC): seconds and nanoseconds since 1970. */
 void fki_realtime(fki_u64 *sec, fki_u64 *nsec);
 /*
