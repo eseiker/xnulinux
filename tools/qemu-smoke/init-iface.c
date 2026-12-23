@@ -62,11 +62,15 @@ static void suspended(const char *args, int times, int hostcalls, int refused)
 void _start(void)
 {
 	static const char *groups[] = { GROUPS, 0 };
+	const unsigned long last = 1UL << 3;
 	long r;
 
 	init_console();
 	sc(SYS_mkdirat, AT_FDCWD, (long)"/sys", 0755, 0, 0);
 	sc(SYS_mount, (long)"sysfs", (long)"/sys", (long)"sysfs", 0, 0);
+	/* on the one CPU t=suspend leaves to Linux: on one that the foreign kernel holds (hold=1) no sleep here would end */
+	r = sc(SYS_sched_setaffinity, 0, sizeof(last), (long)&last, 0, 0);
+	report("sched_setaffinity to CPU 3", r < 0 ? r : 0);
 	r = load("/fki.ko", "");
 	report("fki.ko", r);
 	for (int i = 0; groups[i] && r == 0; i++)

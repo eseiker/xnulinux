@@ -11,6 +11,7 @@
 #include <linux/etherdevice.h>
 #include <linux/fs.h>
 #include <linux/hardirq.h>
+#include <linux/iopoll.h>
 #include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/mm.h>
@@ -18,6 +19,7 @@
 #include <linux/netdevice.h>
 #include <linux/skbuff.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/vmalloc.h>
 #include <asm/cacheflush.h>
 #include <asm/cpufeature.h>
@@ -43,7 +45,7 @@ module_param(send, ulong, 0);
 module_param(rounds, ulong, 0);
 module_param(want, long, 0);
 static int reg = 1, hc;			/* suspend: 0, no fki_suspend_register(); 1, the first CPU makes host calls */
-static unsigned int secs = 60, hold;	/* suspend: how long at most; 1, the last CPU stays inside until go is 0 */
+static unsigned int secs = 60, hold;	/* suspend: how long at most; 1, the last CPU stays inside for it, until go is 0 */
 static int go = 1;			/* suspend: 2 once the foreign kernel runs (holds); 0 written to it ends the run */
 module_param(reg, int, 0);
 module_param(hc, int, 0);
@@ -1274,11 +1276,25 @@ static void t_window(void)
  * A foreign kernel on up to three CPUs, the first of them this task (a process's, as xnu.ko's first is: the freezer has to
  * take it), idling, yielding and computing, while someone else suspends the host (tools/qemu-smoke/init-iface.c). For
  * every sleep: slept() is told once, with no CPU inside, and no CPU gets back inside after it before it was told.
+ * With hold the last one stays inside once Linux tells of the suspend, before fki is told, and fki has to refuse it. Not
+ * earlier: what Linux does before that (its sync) may be put on the CPU that is held, and wait for it.
  */
 #define SLEEPERS 3
 static struct sleeper { int cpu, inside, late; unsigned long calls, after; long hc_err; u64 last; void *stack, *top; } sleepers[SLEEPERS];
 static struct { int n, inside, irqs_on, order; u64 ms; } told;
-static int sleepers_n, sleepers_go;
+static int sleepers_n, sleepers_go, hold_now, holds;
+
+static int hold_event(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	int in;
+
+	if (event == PM_SUSPEND_PREPARE) {
+		WRITE_ONCE(hold_now, 1);
+		read_poll_timeout(READ_ONCE, in, in, 100, USEC_PER_SEC, false, holds);
+	}
+	return NOTIFY_OK;
+}
+static struct notifier_block hold_nb = { .notifier_call = hold_event, .priority = 1 };	/* fki's is 0 */
 
 static void slept_fn(fki_u64 from, fki_u64 to)
 {
@@ -1305,12 +1321,14 @@ static long sleeper_loop(void *p)
 		bool call = hc && !s->cpu;
 		u64 now;
 
-		if (s->cpu == sleepers_n - 1 && s->calls == 100) {
+		if (s->cpu == sleepers_n - 1 && s->calls == 100)
 			cmpxchg(&go, 1, 2);
-			while (hold && READ_ONCE(go) && READ_ONCE(sleepers_go))
-				cpu_relax();
-		} else if (s->calls % 3 == 0)
+		else if (s->calls % 3 == 0)
 			udelay(300);
+		while (s->cpu == sleepers_n - 1 && READ_ONCE(hold_now) && READ_ONCE(go) && fki_counter() - s->last < 30 * f) {
+			WRITE_ONCE(holds, 1);
+			cpu_relax();
+		}
 		WRITE_ONCE(s->inside, 0);
 		smp_mb();
 		if (call) {
@@ -1382,6 +1400,10 @@ static void t_suspend(void)
 		err = fki_suspend_register(slept_fn);
 		CHECK(!err && fki_suspend_register(slept_fn) == -EBUSY, "fki_suspend_register() = %d, and a second one is refused", err);
 	}
+	if (hold) {
+		err = register_pm_notifier(&hold_nb);
+		CHECK(!err, "register_pm_notifier() = %d", err);
+	}
 	sleepers_go = 1;
 	for (i = 1; i < sleepers_n; i++)
 		th[i] = fki_thread_start(sleeper_fn, &sleepers[i], i, "ifacetest-cpu");
@@ -1392,8 +1414,11 @@ static void t_suspend(void)
 	fki_thread_stop(end);
 	for (i = 1; i < sleepers_n; i++)
 		fki_thread_stop(th[i]);
+	if (hold)
+		unregister_pm_notifier(&hold_nb);
 	if (reg)
 		fki_suspend_unregister();
+	CHECK(holds == hold, "a CPU that stayed inside for the suspend: %d", holds);
 	CHECK(told.n == want, "told of %d sleeps (to be %ld), %llu ms of the counter in all", told.n, want, told.ms);
 	CHECK(!told.inside && !told.irqs_on && !told.order, "as it was told: %d CPUs inside, %d times with interrupts on, %d times a sleep that ends before it begins",
 	      told.inside, told.irqs_on, told.order);
