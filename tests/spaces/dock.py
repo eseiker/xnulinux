@@ -55,9 +55,10 @@ def swipe(to):
 
 def moved():
     """How far the desktop shown is to the left, in desktops: by the gap between two desktops' menu bars, black, 64 points."""
-    with tempfile.NamedTemporaryFile(suffix='.bmp') as f:
-        subprocess.run(['screencapture', '-x', '-t', 'bmp', f.name], check=True)
-        d = f.read()
+    with tempfile.TemporaryDirectory() as t:
+        subprocess.run(['screencapture', '-x', '-t', 'bmp', f'{t}/screen.bmp'], check=True)
+        with open(f'{t}/screen.bmp', 'rb') as f:
+            d = f.read()
     start, = struct.unpack('<I', d[10:14])
     w, h, _, bits = struct.unpack('<iiHH', d[18:30])
     n = bits // 8
