@@ -1,0 +1,24 @@
+name: spaces-probe
+on: push
+permissions: {contents: read}
+jobs:
+  probe:
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: sw_vers; whoami; launchctl managername; csrutil status; defaults read -g com.apple.swipescrolldirection || true
+      - run: |
+          clang -fobjc-arc -O2 -Wall -Wextra -Werror -Wno-unused-parameter -framework AppKit -framework ApplicationServices xnu-spaces.m -o xnu-spaces
+          clang -fobjc-arc -framework AppKit notify.m -o notify
+      - run: |
+          mkdir -p shots; ./notify > shots/notify.txt 2>&1 &
+          sleep 2; screencapture -x shots/0.png
+          open -a "Mission Control"; sleep 2; screencapture -x shots/mc.png
+          osascript addspace.applescript > shots/dock.txt 2>&1 || true; head -60 shots/dock.txt
+          for i in 1 2; do osascript -e 'tell application "System Events" to tell process "Dock" to click (first button of group "Spaces Bar" of group 1 of group "Mission Control")' || true; sleep 1; done
+          screencapture -x shots/mc2.png; osascript -e 'tell application "System Events" to key code 53'; sleep 2
+          python3 probe.py; cat shots/notify.txt
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: shots, path: shots}
