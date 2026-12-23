@@ -69,6 +69,18 @@ def moved():
 
 ADD = """
 ObjC.import('AppKit');
+const events = Application('System Events'), dock = events.processes.byName('Dock');
+function until(what, condition) {
+    for (let i = 0; i < 100; i++) {
+        try { if (condition()) return; } catch (e) { /* no Dock yet */ }
+        delay(0.2);
+    }
+    throw new Error(`${what}: not within 20 seconds`);
+}
+until('the Dock', () => dock.lists.length > 0);
+$.NSWorkspace.sharedWorkspace.openURL($.NSURL.fileURLWithPath('/System/Applications/Mission Control.app'));
+until('Mission Control', () => dock.groups.byName('Mission Control').exists());
+delay(2);	// its animation: nothing says when it is over
 const {width, height} = $.NSScreen.mainScreen.frame.size;
 for (let desktop = 0; desktop < 3; desktop++) {
     for (const type of [$.kCGEventMouseMoved, $.kCGEventLeftMouseDown, $.kCGEventLeftMouseUp]) {
@@ -77,13 +89,11 @@ for (let desktop = 0; desktop < 3; desktop++) {
     }
     delay(2);
 }
-Application('System Events').keyCode(53);
+events.keyCode(53);
 """	# the + at the right end of Mission Control's row, three times, for two desktops more at least; and Escape
 
 
 def add_desktops():
-    subprocess.run(['/System/Applications/Mission Control.app/Contents/MacOS/Mission Control'], check=True)
-    time.sleep(2)	# its animation: nothing says when it is over
     subprocess.run(['osascript', '-l', 'JavaScript', '-e', ADD], check=True, stdout=subprocess.DEVNULL)
 
 

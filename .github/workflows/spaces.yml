@@ -15,6 +15,7 @@ permissions:
   contents: read
 jobs:
   xnu-spaces:
+    strategy: {fail-fast: false, matrix: {n: [1, 2, 3, 4]}}
     runs-on: xcode-27 # the image with macOS 27
     timeout-minutes: 15
     steps:
@@ -39,5 +40,5 @@ jobs:
         run: tar -czf xnu-spaces.tgz -C tools/hosted xnu-spaces/xnu-spaces xnu-spaces/install.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: xnu-spaces
+          name: xnu-spaces-${{ matrix.n }}
           path: xnu-spaces.tgz
