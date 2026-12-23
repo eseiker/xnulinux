@@ -5,9 +5,9 @@
 # and boot entry, and which modules tools/asahi/host/modules.sh takes.
 . "$(dirname "$0")/lib.sh"
 [ "$(uname -s)" = Linux ] || { echo "skipped: a Linux host's scripts (GNU tar and df)"; exit 0; }
-sandbox_repo tools/asahi tools/dkms xnu-patches/include
-P=$T/repo; X=$P/tools/asahi/xnulinux; export XNUVM=$T/xnuvm DT=$T/dt; H=$XNUVM/host
-mkdir -p "$DT" "$T/usr"; printf 'apple,j414s\0apple,t6020\0' > "$DT/compatible"
+sandbox_repo tools/asahi tools/dkms tools/bootc xnu-patches/include
+P=$T/repo; X=$P/tools/asahi/xnulinux; export XNUVM=$T/xnuvm DT=$T/dt CMDLINE=$T/cmdline OSTREE=$T/none VARMOD=$T/varmod LOADER_INFO=$T/loader-info; H=$XNUVM/host
+mkdir -p "$DT" "$T/usr"; echo "root=x ro" > "$CMDLINE"; printf 'apple,j414s\0apple,t6020\0' > "$DT/compatible"
 echo 7.3.4+16k > "$T/kernel"; echo "7.3.4+16k 7.4.1+16k" > "$T/dkms-has"
 stub uname <<'EOF'
 case $1 in -r) cat "$T/kernel" ;; -m) echo aarch64 ;; -s) echo Linux ;; esac
@@ -18,7 +18,7 @@ printf 'Avail\n 90G\n'
 EOF
 stub id <<< 'echo 0'
 stub sudo <<'EOF'
-case $1 in ln|--preserve-env*) ;; *) exec "$@" ;; esac
+case $1 in ln|--preserve-env*) ;; *) exec env "$@" ;; esac
 EOF
 stub rpm <<'EOF'
 case $1 in -qf) echo kernel-16k-core-7.3.4-0.hs100.el10.aarch64 ;; -q) exit 1 ;; esac
@@ -26,6 +26,7 @@ EOF
 stub dnf <<< ':'
 stub pkg-config <<< ':'
 stub make <<< ':'
+stub ldd <<< ':'
 stub install <<< 'touch "${!#}"; chmod +x "${!#}"'
 # modinfo [-k KERNEL] -n NAME: DKMS's; -F vermagic FILE: what the file says, its own first line or DKMS's kernel
 stub modinfo <<'EOF'
@@ -64,7 +65,7 @@ setup --kit "$T/kit-16k"; s=$?
 check 'run again with the right kit, it goes on' [ $s = 0 ]
 check '... the disk as it was, with its holes' eval 'cmp "$T/d/mac.img" "$XNUVM/mac.img" && [ "$(du -k "$XNUVM/mac.img" | cut -f1)" -lt 9000 ]'
 check '... the trust cache and the collection where run.sh reads them' eval '[ "$(cat "$H/fw/xnu/trustcache-mac.bin")" = trust ] && [ "$(cat "$H/fw/xnu/kc.bin")" = "kc of apple" ]'
-check '... the headers of the running kernel, and DKMS, asked of dnf' called '^dnf install -y kernel-16k-devel-7.3.4-0.hs100.el10.aarch64 dkms '
+check '... the headers of the running kernel, and DKMS, asked of dnf' called '^dnf install -y kernel-16k-devel-7.3.4-0.hs100.el10.aarch64 dkms gcc '
 check '... the modules through DKMS, the scripts linked' eval 'called "^dkms-install$" && [ "$(readlink "$H/run.sh")" = "$P/tools/asahi/host/run.sh" ]'
 echo mine > "$H/fw/xnu/kc.bin"; echo files >> "$XNUVM/mac.img"; before=$(cksum < "$XNUVM/mac.img")
 setup; s=$?
@@ -88,6 +89,9 @@ echo 7.4.1+16k > "$T/kernel"; find_modules "$H" > "$T/out"
 check '... after a kernel update: DKMS'"'"'s for the new one, both of them' eval '[ "$FKI_KO" = /lib/modules/7.4.1+16k/extra/fki.ko.xz ] && [ "$XNU_KO" = /lib/modules/7.4.1+16k/extra/xnu.ko.xz ] && says "not used"'
 echo 7.5.0+16k > "$T/kernel"; find_modules "$H" > "$T/out" 2>&1; s=$?
 check '... for a kernel that has none: says how to build them' eval '[ $s != 0 ] && says tools/dkms/install.sh'
+
+mkdir -p "$VARMOD/7.5.0+16k"; echo '7.5.0+16k SMP' | tee "$VARMOD/7.5.0+16k/fki.ko" > "$VARMOD/7.5.0+16k/xnu.ko"; find_modules "$H" > "$T/out"
+check '... built into /var/lib/xnulinux (tools/bootc): those' [ "$FKI_KO $XNU_KO" = "$VARMOD/7.5.0+16k/fki.ko $VARMOD/7.5.0+16k/xnu.ko" ]
 
 # load_fki: what is loaded is a directory with fki.ko's parameters; insmod gives it the reservation it is asked for, from
 # the attempt on that $T/gets says
@@ -168,4 +172,33 @@ check '... and taken away again' eval 'called "^grubby --update-kernel=ALL --rem
 check '... the unit too' eval 'called "^systemctl disable -q xnulinux-fki.service" && [ ! -e "$UNIT" ] && [ ! -e "$NM/xnulinux.conf" ]'
 ARGS="mem=6G nokaslr" /bin/bash "$B" always > "$T/out" 2>&1; s=$?
 check 'mem= in place of cma=: no fki.ko at boot' eval '[ $s = 0 ] && [ ! -e "$UNIT" ]'
+rm "$ALWAYS"
+
+# ... on a bootc system, whose boot entries are bootc's
+echo "composefs=abc rw" > "$CMDLINE"; : > "$T/calls"; /bin/bash "$B" > "$T/out" 2>&1; s=$?
+check 'an image'"'"'s boot entries are left alone, and the arguments said' eval '[ $s != 0 ] && says "yourself: cma=23G@0x10180000000 nokaslr" && not called "^grub"'
+printf '\6\0\0\0' > "$LOADER_INFO"; printf 'psboot-stub 0.1' | sed 's/./&\x00/g' >> "$LOADER_INFO"
+boot() { : > "$T/calls"; /bin/bash "$B" "$@" > "$T/out" 2>&1; }
+boot; s=$?; check 'psboot without psbootctl: says so' eval '[ $s != 0 ] && says "PSBOOTCTL="'
+stub psbootctl <<< ':'
+mkdir -p "$VARMOD/7.3.4+16k"; : > "$VARMOD/7.3.4+16k/fki.ko"
+boot; s=$?; check 'psboot: the next boot only' eval '[ $s = 0 ] && called "^psbootctl once cma=23G@0x10180000000 nokaslr$" && not called "^grub" && not called "^psbootctl config"'
+check '... fki.ko from /var/lib/xnulinux, once that is mounted and has one for the kernel' eval 'grep -q "^ExecStart=.*insmod $VARMOD/%v/fki.ko reserve_mb=23296$" "$UNIT" && grep -qx "RequiresMountsFor=$VARMOD" "$UNIT" && grep -qx "ConditionPathExists=$VARMOD/%v/fki.ko" "$UNIT" && not grep -q local-fs-pre "$UNIT"'
+boot always; check '... always: psboot'"'"'s own configuration' eval 'called "^psbootctl config set cma=23G@0x10180000000 nokaslr$" && [ -e "$ALWAYS" ]'
+CMA_PERCENT=50 boot always; check '... another size: in place of the one before' eval 'called "^psbootctl config unset cma nokaslr$" && called "^psbootctl config set cma=15G@"'
+boot remove; check '... and taken away again' eval 'called "^psbootctl once$" && called "^psbootctl config unset cma nokaslr$" && [ ! -e "$ALWAYS" ] && [ ! -e "$UNIT" ] && not called "^grub"'
+
+# ---- setup there: nothing is installed, and what compiles is a container
+mkdir -p "$T/etc/yum.repos.d"; export HOST_ETC=$T/etc HOME=$T/home; echo 'ID=centos VERSION_ID=10' > "$HOST_ETC/os-release"
+echo 'echo "bootc-install $KDIR" >> "$T/calls"' > "$P/tools/bootc/install.sh"
+stub modinfo <<< 'exit 1'; stub test <<< 'exit 1'
+KDIR=$T/k16 setup; s=$?
+check 'setup on an image without podman: says so' eval '[ $s != 0 ] && says "image lacks .*podman"'
+stub podman <<< ':'
+KDIR=$T/k16 setup; s=$?
+check 'setup on an image: no dnf, no DKMS, the modules through tools/bootc' eval '[ $s = 0 ] && not called "^dnf|^dkms-install" && called "^bootc-install $T/k16$"'
+check '... the GPU bridge in a container of the same distribution' eval 'called "^podman run .*-v $XNUVM:$XNUVM -v $P:$P .*quay.io/centos/centos:stream10 " && called "libepoxy-devel .*/build-gpu.sh"'
+check '... the command in the user'"'"'s directory where /usr/local is read-only' [ "$(readlink "$HOME/.local/bin/xnulinux")" = "$X" ]
+stub ldd <<< 'echo "	libepoxy.so.0 => not found"'; setup; s=$?
+check '... a library the image lacks is named' eval '[ $s != 0 ] && says "libepoxy.so.0"'
 finish

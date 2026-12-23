@@ -45,6 +45,25 @@ come with it, as `kernel-16k-devel` does once it is installed. `xnu.ko` is built
 distributed. After a `git pull` that changes the modules, `setup` or `install.sh` again: a source that does not build leaves the old
 modules in place. `sudo bash tools/dkms/install.sh remove` takes them away.
 
+**On a system whose /usr is an image's (bootc).** The same commands; what differs is where things go, as nothing can be
+installed there:
+
+- `fki.ko` and `xnu.ko` are in `/var/lib/xnulinux/modules/<kernel>`, not DKMS's (`tools/bootc/install.sh`, which can be used
+  alone). When an update of the image brings another kernel, a systemd unit (`xnulinux-modules.service`) builds them for it at
+  its first boot, with the network; `xnulinux status` says when they are there. They are not to be built into the image:
+  `xnu.ko` is not passed on.
+- What compiles is a podman container of the same distribution (`tools/bootc/container.sh`), with this system's repositories
+  for the kernel's headers. For a kernel they no longer have: `KDIR=<unpacked kernel-16k-devel>/usr/src/kernels/$(uname -r)`
+  before `setup` or `install.sh`.
+- The image has to have podman, python3 and the libraries the GPU bridge and `xnu-vt` load (`setup` names those that are
+  missing), and for `xnulinux view` python3-gobject and gtk4. The command is in `~/.local/bin` where `/usr/local` is read-only.
+- `xnulinux boot` needs [psboot](https://github.com/psboot-dev/psboot) as the boot loader there. bootc's boot entries
+  stay as they are: psboot adds the arguments to the entry it boots, for the next boot (`psbootctl once`) or for every one
+  (`boot always`: `psbootctl config set`, in `psboot/config` on the ESP), whatever deployment that is. With another boot
+  loader it says the arguments, to be added by hand.
+
+This has run in CI only (`.github/workflows/bootc.yml`: real containers and kernels, a stand-in for the host).
+
 ## Running it on the host by hand: Fedora Asahi Remix 44
 
 How the pieces are put in place and used on that machine, with the hosted system on Fedora itself (no guest at run
@@ -93,7 +112,7 @@ The scripts of `host/` are linked into it, and find the rest by where they are:
 
 | in `~/xnuvm/host` | |
 |---|---|
-| `fki.ko`, `xnu.ko` | built for the running kernel; where they are not there or are another kernel's, `run.sh` takes DKMS's |
+| `fki.ko`, `xnu.ko` | built for the running kernel; where they are not there or are another kernel's, `run.sh` takes the installed ones |
 | `fw/xnu/kc.bin`, `fw/xnu/trustcache-mac.bin` | read through the kernel's firmware path, which `run.sh` sets and `stop.sh` gives back |
 | `drm/xnudrmd` | the GPU bridge: where it and a render node are there, `run.sh` starts it (`GPU=auto`; `GPU=off` without) ("The Mac's GPU" below) |
 | `run/` | the run's files: `input` (keys and pointer), `fb.raw` (a link to the screen in `/dev/shm`), the keystore, logs |
@@ -103,7 +122,8 @@ The scripts of `host/` are linked into it, and find the rest by where they are:
 The hosted system's memory is one piece of RAM that Linux gives up, and which piece decides whether the Mac's GPU is
 there. `sudo bash ~/xnuvm/host/boot-once.sh` adds a boot entry beside the default one and makes it the next boot,
 once; `boot-once.sh always` puts the same arguments on every kernel, the ones installed later too; `boot-once.sh remove`
-takes both away. A reboot without it is the usual Fedora. With DKMS's `fki.ko` (`tools/dkms/install.sh`) it also makes a
+takes both away. A reboot without it is the usual Fedora. With psboot in place of GRUB it uses `psbootctl` ("On a system
+whose /usr is an image's" above). With an installed `fki.ko` (`tools/dkms/install.sh`, `tools/bootc/install.sh`) it also makes a
 systemd unit, `xnulinux-fki.service`, which loads `fki.ko` early in a boot with these arguments and in no other.
 
 | the boot's command line | the hosted system gets | the Mac's GPU in Fedora |

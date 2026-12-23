@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Setting the hosted system up on a Linux whose /usr is an image's (tools/asahi/xnulinux setup, tools/bootc), with podman's
+# containers, packages and compilers as they are: CentOS's, with the Hyperscale SIG's Asahi kernels. The host is a
+# stand-in, Ubuntu's, whose command line says composefs and whose repositories are CentOS's: nothing is installed on it.
+name: bootc
+on:
+  push:
+    paths: [.github/workflows/bootc.yml, tools/bootc/**, tools/dkms/source.sh, tools/dkms/Kbuild, tools/asahi/xnulinux, tools/asahi/build-gpu.sh, tools/asahi/host/modules.sh, tools/asahi/host/boot-once.sh, tools/dgx-spark/gpu/build-virglrenderer.sh, fki-ko/**, xnu-ko/**]
+  pull_request:
+    paths: [.github/workflows/bootc.yml, tools/bootc/**, tools/dkms/source.sh, tools/dkms/Kbuild, tools/asahi/xnulinux, tools/asahi/build-gpu.sh, tools/asahi/host/modules.sh, tools/asahi/host/boot-once.sh, tools/dgx-spark/gpu/build-virglrenderer.sh, fki-ko/**, xnu-ko/**]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  setup:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    env: { CMDLINE: /tmp/host/cmdline, HOST_ETC: /tmp/host/etc, DT: /tmp/host/dt, XNUVM: /tmp/xnuvm }
+    steps:
+      - uses: actions/checkout@v4
+      - name: The host
+        run: |
+          mkdir -p /tmp/host/dt /tmp/host/etc/yum.repos.d /tmp/host/bin
+          echo 'root=UUID=x composefs=abc rw' > $CMDLINE
+          printf 'ID="centos"\nVERSION_ID="10"\n' > $HOST_ETC/os-release
+          printf '[asahi]\nname=CentOS Hyperscale Asahi\nbaseurl=https://mirror.stream.centos.org/SIGs/10-stream/hyperscale/aarch64/packages-asahi/\ngpgcheck=0\n' > $HOST_ETC/yum.repos.d/asahi.repo
+          printf 'apple,j414s\0apple,t6020\0' > $DT/compatible
+          podman run --rm -v $HOST_ETC/yum.repos.d:/r:ro quay.io/centos/centos:stream10 bash -c "cp /r/* /etc/yum.repos.d/ &&
+            dnf -q --showduplicates --disablerepo='*' --enablerepo=asahi repoquery --qf '%{version}-%{release}.%{arch}+16k\n' kernel-16k-devel" | sort -V | uniq | tail -2 > /tmp/host/kernels
+          cat /tmp/host/kernels; [ "$(wc -l < /tmp/host/kernels)" = 2 ]
+          head -1 /tmp/host/kernels > /tmp/host/running
+          printf '#!/bin/bash\n[ "$*" != -r ] || { cat /tmp/host/running; exit; }\nexec /usr/bin/uname "$@"\n' > /tmp/host/bin/uname
+          printf '#!/bin/bash\n[ "$*" != PAGESIZE ] || { echo 16384; exit; }\nexec /usr/bin/getconf "$@"\n' > /tmp/host/bin/getconf
+          chmod +x /tmp/host/bin/*
+          printf 'Defaults secure_path="/tmp/host/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin"\nDefaults env_keep += "CMDLINE HOST_ETC"\n' | sudo tee /etc/sudoers.d/stand-in
+          # (what the bridge and xnu-vt load, as an image with a desktop has it)
+          sudo apt-get update -qq; sudo apt-get install -y -qq libepoxy0 libdrm2 libvulkan1 libgbm1
+          mkdir -p $XNUVM/host/fw/xnu; for f in mac.img mac.conf host/fw/xnu/kc.bin host/fw/xnu/trustcache-mac.bin; do echo stand-in > $XNUVM/$f; done
+      - name: xnulinux setup, twice
+        run: |
+          export PATH=/tmp/host/bin:$PATH
+          tools/asahi/xnulinux setup
+          tools/asahi/xnulinux setup > /tmp/again; grep "are there" /tmp/again
+      - name: What it left
+        run: |
+          export PATH=/tmp/host/bin:$PATH; K=$(uname -r)
+          xnulinux status | tee /tmp/status || true
+          grep -F "ok       fki.ko and xnu.ko for this kernel, $K" /tmp/status
+          grep "ok       the GPU bridge" /tmp/status; grep "ok       xnu-vt" /tmp/status
+          modinfo /var/lib/xnulinux/modules/$K/{fki,xnu}.ko
+          [ "$(modinfo -F depends /var/lib/xnulinux/modules/$K/xnu.ko)" = fki ]
+          ! dpkg -l dkms 2>/dev/null | grep '^ii'
+      - name: An update of the image brings another kernel, the unit its modules
+        run: |
+          tail -1 /tmp/host/kernels > /tmp/host/running; K=$(cat /tmp/host/running)
+          sudo mkdir -p /etc/systemd/system/xnulinux-modules.service.d
+          printf '[Service]\nEnvironment=PATH=/tmp/host/bin:/usr/sbin:/usr/bin HOST_ETC=%s\nPrivateTmp=no\n' $HOST_ETC | sudo tee /etc/systemd/system/xnulinux-modules.service.d/stand-in.conf
+          systemd-analyze verify /etc/systemd/system/xnulinux-modules.service
+          sudo systemctl daemon-reload; systemctl is-enabled xnulinux-modules.service
+          sudo systemctl start xnulinux-modules.service || { journalctl -u xnulinux-modules.service --no-pager | tail -40; exit 1; }
+          modinfo -F vermagic /var/lib/xnulinux/modules/$K/xnu.ko | grep -F "$K "
+          [ "$(ls /var/lib/xnulinux/modules | wc -l)" = 2 ]
+      - name: fki.ko's unit, with psboot as the boot loader
+        run: |
+          printf '\6\0\0\0' > /tmp/host/loader; printf 'psboot-stub' | sed 's/./&\x00/g' >> /tmp/host/loader
+          printf '#!/bin/bash\necho "$*" >> /tmp/host/psbootctl.calls\n' > /tmp/host/bin/psbootctl; chmod +x /tmp/host/bin/psbootctl
+          sudo ARGS='cma=6G@0x10180000000 nokaslr' LOADER_INFO=/tmp/host/loader bash tools/asahi/host/boot-once.sh
+          grep -x 'once cma=6G@0x10180000000 nokaslr' /tmp/host/psbootctl.calls
+          cat /etc/systemd/system/xnulinux-fki.service; systemd-analyze verify /etc/systemd/system/xnulinux-fki.service
+      - name: Remove
+        run: sudo bash tools/bootc/install.sh remove && [ -z "$(sudo ls /var/lib/xnulinux)" ]

@@ -5,9 +5,10 @@
 #   xnulinux setup [--from DIR] [--kit FILE|DIR]
 #                      everything the hosted system needs on this Linux; what is there already stays as it is, so it can
 #                      be run again after a stop or `git pull`. DIR: what tools/asahi/mac/prepare.sh made on the Mac (the
-#                      first time). The kit: apple-kc-kit-16k.tar.gz (or that unpacked) in place of the release's
+#                      first time). The kit: apple-kc-kit-16k.tar.gz (or that unpacked) in place of the release's.
+#                      On an image's Linux (bootc) it installs no package and compiles in a container (tools/bootc)
 #   xnulinux boot      the next boot, that one only, with the hosted system's memory set aside; `boot always`: every one;
-#                      `boot remove`: none (host/boot-once.sh)
+#                      `boot remove`: none (host/boot-once.sh: with GRUB, or with psboot)
 #   xnulinux start     start it (host/run.sh: its variables too, as CPU_LIST=6,7 xnulinux start), stop: end it
 #   xnulinux view      its screen in a window (host/view.sh); vt: on a virtual terminal of its own (tools/hosted/xnu-vt)
 #   xnulinux status    what is there, for this kernel and the next boot's, and what is missing
@@ -17,6 +18,10 @@ D=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); R=$(cd "$D/../.." && pwd)
 V=${XNUVM:-$HOME/xnuvm}; H=$V/host
 RELEASES=https://github.com/${XNULINUX_REPO:-AFK-surf/xnulinux}/releases/latest/download
 DT=${DT:-/proc/device-tree}	# (another tree: tests/scripts)
+. "$D/host/modules.sh"; . "$R/tools/bootc/container.sh"
+# what the GPU bridge and xnu-vt are compiled with
+BUILD=(gcc gcc-c++ make patch tar python3 python3-mako python3-pyyaml meson ninja-build pkgconf-pkg-config libdrm-devel libepoxy-devel
+  vulkan-headers vulkan-loader-devel)
 die() { echo "xnulinux: $*" >&2; exit 1; }
 step() { printf '\n== %s\n' "$*"; }
 json() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))' "$1" "$2"; }
@@ -25,11 +30,17 @@ abi() { awk '$2 == "LINUX64_ABI_VERSION" { print $3 }' "$R/xnu-patches/include/l
 check_host() {
   [ "$(uname -m)" = aarch64 ] && tr '\0' '\n' < "$DT/compatible" 2>/dev/null | grep -q '^apple,' || die "this is for Linux on a Mac with Apple silicon"
   [ "$(getconf PAGESIZE)" = 16384 ] || die "this kernel's pages are $(getconf PAGESIZE) bytes: Asahi's 16K kernel is wanted"
-  command -v dnf > /dev/null || die "no dnf: setup knows Fedora's and CentOS's packages (README.md has the steps)"
+  image_host || command -v dnf > /dev/null || die "no dnf: setup knows Fedora's and CentOS's packages (README.md has the steps)"
 }
 
 packages() {
   local k devel want=()
+  if image_host; then	# nothing can be installed: compilers are a container's, and the rest is the image's
+    for k in podman python3 curl tar; do command -v $k > /dev/null || want+=($k); done
+    [ ${#want[@]} = 0 ] || die "this system's image lacks ${want[*]}: they have to go into it"
+    python3 -c 'import gi; gi.require_version("Gtk", "4.0")' 2>/dev/null || echo "note: the image lacks python3-gobject and gtk4, which xnulinux view needs (vt does not)"
+    return
+  fi
   # the headers of the kernel this is: kernel-16k-core-VERSION's are kernel-16k-devel-VERSION. With that package here, a
   # kernel update brings its own headers, and DKMS builds the modules for it
   k=$(rpm -qf "/lib/modules/$(uname -r)/vmlinuz" 2>/dev/null) || k=$(rpm -qf "/boot/vmlinuz-$(uname -r)") || die "no package has the running kernel $(uname -r): install its headers yourself"
@@ -39,8 +50,7 @@ packages() {
     dnf -q list --available dkms > /dev/null 2>&1 || die "no dkms in this system's repositories: on CentOS and RHEL it is EPEL's (sudo dnf install epel-release, and CRB: sudo dnf config-manager --set-enabled crb)"
     want+=(dkms)
   fi
-  want+=(gcc gcc-c++ make patch tar python3 python3-mako python3-pyyaml meson ninja-build pkgconf-pkg-config libdrm-devel libepoxy-devel
-    vulkan-headers vulkan-loader-devel python3-gobject gtk4)
+  want+=("${BUILD[@]}" python3-gobject gtk4)
   rpm -q "${want[@]}" > /dev/null || sudo dnf install -y "${want[@]}"
 }
 
@@ -82,14 +92,12 @@ collection() {	# collection [KIT]: the kernel collection, linked here from the k
   abi > "$H/fw/xnu/kc.abi"
 }
 
-gpu() {	# the GPU bridge and xnu-vt
-  local p=$H/virgl/prefix
-  if [ ! -e "$p/lib64/libvirglrenderer.so" ]; then PREFIX=$p W=$V/build/virglrenderer bash "$R/tools/dgx-spark/gpu/build-virglrenderer.sh"; fi
-  mkdir -p "$H/drm"
-  local -x PKG_CONFIG_PATH=$p/lib64/pkgconfig
-  make -B -C "$R/gpu/xnu-drm" xnudrmd LDLIBS="$(pkg-config --libs virglrenderer) -Wl,-rpath,$p/lib64"
-  install -m 755 "$R/gpu/xnu-drm/xnudrmd" "$H/drm/xnudrmd"
-  make -C "$R/tools/hosted/xnu-vt"	# (it stays there, where run.sh takes it for view's frames)
+gpu() {	# the GPU bridge and xnu-vt, and whether what they are linked with is here
+  if image_host; then in_container -v "$V:$V" -v "$R:$R" -- "${BUILD[*]}" "bash '$D/build-gpu.sh' '$H' '$V/build'"
+  else bash "$D/build-gpu.sh" "$H" "$V/build"; fi
+  local lacks
+  lacks=$(ldd "$H/drm/xnudrmd" "$R/tools/hosted/xnu-vt/xnu-vt" | awk '/not found/ { print $1 }' | sort -u | xargs)
+  [ -z "$lacks" ] || die "the GPU bridge and xnu-vt are built, and this system lacks what they load: $lacks (packages libepoxy, libdrm, vulkan-loader, mesa-libgbm)"
 }
 
 setup() {
@@ -106,12 +114,14 @@ setup() {
   step "packages"; packages
   mkdir -p "$H/fw/xnu"; ln -sfn "$D"/host/*.sh "$H/"
   if [ -n "$from" ]; then step "the disk, from $from"; import "$from"; fi
-  step "fki.ko and xnu.ko, for this kernel and the ones after it"; sudo bash "$R/tools/dkms/install.sh"
+  step "fki.ko and xnu.ko, for this kernel and the ones after it"; if image_host; then sudo ${KDIR:+KDIR="$KDIR"} bash "$R/tools/bootc/install.sh"; else sudo bash "$R/tools/dkms/install.sh"; fi
   # linked again where this checkout's xnu.ko speaks to another kernel than the one that is there was made with (one linked
   # by hand has no kc.abi, and stays)
   if [ -n "$kit" ] || [ ! -s "$H/fw/xnu/kc.bin" ] || { [ -e "$H/fw/xnu/kc.abi" ] && [ "$(cat "$H/fw/xnu/kc.abi")" != "$(abi)" ]; }; then step "the kernel collection"; collection "$kit"; fi
   step "the GPU bridge and xnu-vt"; gpu
-  sudo ln -sfn "$D/xnulinux" /usr/local/bin/xnulinux
+  # (an image's /usr/local can be read-only, for root too)
+  if image_host && ! sudo test -w /usr/local/bin; then mkdir -p "$HOME/.local/bin"; ln -sfn "$D/xnulinux" "$HOME/.local/bin/xnulinux"
+  else sudo ln -sfn "$D/xnulinux" /usr/local/bin/xnulinux; fi
   step "done"; status || true
   cat <<'NEXT'
 
@@ -124,7 +134,7 @@ NEXT
 status() {
   local bad=0 k next f
   line() { if [ "$1" = 0 ]; then printf '  ok       %s\n' "$2"; else printf '  missing  %s\n' "$2"; bad=1; fi; }
-  has() { modinfo -k "$1" -n fki > /dev/null 2>&1 && modinfo -k "$1" -n xnu > /dev/null 2>&1; }
+  has() { installed fki "$1" > /dev/null && installed xnu "$1" > /dev/null; }
   k=$(uname -r)
   has "$k" && f=0 || f=1; line $f "fki.ko and xnu.ko for this kernel, $k"
   for next in /lib/modules/*/modules.dep; do
@@ -149,7 +159,8 @@ status() {
 case ${1:-} in
   setup) shift; setup "$@" ;;
   status) status ;;
-  boot) shift; exec sudo ${ARGS:+ARGS="$ARGS"} ${CMA_PERCENT:+CMA_PERCENT="$CMA_PERCENT"} bash "$D/host/boot-once.sh" "$@" ;;
+  boot) shift; p=$(type -P psbootctl || true)	# (sudo's PATH may be another)
+    exec sudo ${p:+PSBOOTCTL="$p"} ${ARGS:+ARGS="$ARGS"} ${CMA_PERCENT:+CMA_PERCENT="$CMA_PERCENT"} bash "$D/host/boot-once.sh" "$@" ;;
   start)
     keep=CPU_LIST,CPUS,RAM_MB,RAM_MIN_MB,RESERVE_MB,BALLOON,BOOTARGS,DISK,GPU,MODEL,SOC_NAME,PRODUCT_NAME,NOTCH,FB_MS,FB_MAX
     exec sudo --preserve-env=$keep bash "$H/run.sh" ;;
@@ -157,5 +168,5 @@ case ${1:-} in
   view) shift; exec "$H/view.sh" "$@" ;;
   vt) shift
     exec sudo "$R/tools/hosted/xnu-vt/xnu-vt" --tty /dev/tty8 --card /dev/dri/by-path/platform-soc:display-subsystem-card --output gpu --mode native@2 --input "$H/run/input" "$@" ;;
-  *) sed -n '3,18p' "$0" | cut -c3- >&2; exit 2 ;;
+  *) sed -n '3,19p' "$0" | cut -c3- >&2; exit 2 ;;
 esac

@@ -27,16 +27,8 @@ K=$(uname -r)
 [ -e "$MODULES/$K/build/Makefile" ] || {
   echo "no headers of the running kernel ($MODULES/$K/build). Fedora, CentOS: dnf install its kernel-devel package (kernel-16k-devel-${K%+16k} for a +16k one); Ubuntu: apt install linux-headers-$K" >&2; exit 1; }
 
-# the package's source: the two modules' own files and the one header they take from xnu-patches/. Its version is its
-# contents' hash: a checkout is not a release, and one with changes of its own gets a version too
 S=$(mktemp -d); trap 'rm -rf "$S"' EXIT
-mkdir -p "$S/fki-ko" "$S/xnu-ko" "$S/xnu-patches/include" "$S/LICENSES"
-cp "$R"/fki-ko/{Makefile,*.c,*.h} "$S/fki-ko/"
-cp "$R"/xnu-ko/{Makefile,*.c,*.h,*.S} "$S/xnu-ko/"
-cp "$R/xnu-patches/include/linux64_abi.h" "$S/xnu-patches/include/"
-cp "$R"/LICENSES/{GPL-2.0-only,APSL-2.0}.txt "$S/LICENSES/"
-cp "$R/tools/dkms/Kbuild" "$R/tools/dkms/dkms.conf" "$S/"
-V=0.$(cd "$S" && find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-12)
+. "$R/tools/dkms/source.sh"; module_source "$R" "$S"
 sed -i "s/@VERSION@/$V/" "$S/dkms.conf"
 OLD=$(versions | grep -vxF "$V" || true)
 if ! versions | grep -qxF "$V"; then

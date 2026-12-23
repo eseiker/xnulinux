@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Sourced by run.sh: find_modules DIRECTORY sets FKI_KO and XNU_KO to the two modules to load on the running kernel, both
-# from one place: the directory's own fki.ko and xnu.ko (built by hand there) where they are for this kernel, else those
-# DKMS built for it (tools/dkms/install.sh). Status 1, with what to do, where neither has them.
+# from one place: the directory's own fki.ko and xnu.ko (built by hand there) where they are for this kernel, else the
+# installed ones. Status 1, with what to do, where neither has them.
+# installed NAME KERNEL: the path of the installed one: tools/bootc/install.sh's, or DKMS's (tools/dkms/install.sh).
 # load_fki CPUS PARAMETERS: fki.ko, that FKI_KO, loaded with them.
-SYSMOD=${SYSMOD:-/sys/module} SYSVM=${SYSVM:-/proc/sys/vm}	# (other directories: tests/scripts)
+SYSMOD=${SYSMOD:-/sys/module} SYSVM=${SYSVM:-/proc/sys/vm} VARMOD=${VARMOD:-/var/lib/xnulinux/modules}	# (other directories: tests/scripts)
 built_for() { [ "$(modinfo -F vermagic "$1" 2>/dev/null | cut -d' ' -f1)" = "$(uname -r)" ]; }
+installed() { if [ -e "$VARMOD/$2/$1.ko" ]; then echo "$VARMOD/$2/$1.ko"; else modinfo -k "$2" -n "$1" 2>/dev/null; fi; }
 find_modules() {
   local k; k=$(uname -r)
   if [ -e "$1/fki.ko" ] && [ -e "$1/xnu.ko" ]; then
@@ -12,8 +14,8 @@ find_modules() {
     if built_for "$FKI_KO" && built_for "$XNU_KO"; then echo "modules: $1/{fki,xnu}.ko, built by hand"; return 0; fi
     echo "modules: $1/{fki,xnu}.ko are not built for $k: not used"
   fi
-  FKI_KO=$(modinfo -n fki 2>/dev/null) && XNU_KO=$(modinfo -n xnu 2>/dev/null) && built_for "$FKI_KO" && built_for "$XNU_KO" ||
-    { echo "no fki.ko and xnu.ko for $k: sudo bash tools/dkms/install.sh builds them (and for every kernel after it)" >&2; return 1; }
+  FKI_KO=$(installed fki "$k") && XNU_KO=$(installed xnu "$k") && built_for "$FKI_KO" && built_for "$XNU_KO" ||
+    { echo "no fki.ko and xnu.ko for $k: sudo bash tools/dkms/install.sh builds them, and for every kernel after it (tools/bootc/install.sh where /usr is an image's)" >&2; return 1; }
   echo "modules: $FKI_KO, $XNU_KO"
 }
 
