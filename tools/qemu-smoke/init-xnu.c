@@ -97,12 +97,14 @@ static long lent_mb(void)	/* < 0: xnu.ko is not there yet */
 static long wait_lent(long from, long to)		/* 0: from MiB to to MiB are the host's */
 {
 	const long tenth[2] = { 0, 100000000 };
-	long v = lent_mb();
+	long v = lent_mb(), took = 0;
 
 	for (int i = 0; i < 600 * 10 && (v < from || v > to); i++) {
+		took = i + 1;
 		sc(SYS_nanosleep, (long)tenth, 0, 0, 0, 0);
 		v = lent_mb();
 	}
+	report("SLIP tenths", took); report("SLIP MiB", v);
 	return v < from || v > to;
 }
 

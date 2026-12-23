@@ -57,7 +57,7 @@ bad=0
 for el in 1 2; do
   virt=off; [ $el = 2 ] && virt=on
   log="$W/el$el.log"
-  timeout 1500 qemu-system-aarch64 -M virt,virtualization=$virt,gic-version=3 -cpu max,pauth-impdef=on -smp 4 -m 8G \
+  timeout 240 qemu-system-aarch64 -M virt,virtualization=$virt,gic-version=3 -cpu max,pauth-impdef=on -smp 4 -m 8G \
     -nographic -no-reboot -kernel "$K/arch/arm64/boot/Image" -initrd "$W/initramfs.cpio" \
     -append "console=ttyAMA0 loglevel=7 rdinit=/init ${linux_args[el - 1]} panic=1 arm64.nolva arm64.nomops" < /dev/null |
     tr -d '\r' > "$log" || true
@@ -74,6 +74,7 @@ for el in 1 2; do
     if grep -qF "EL0HELLO: $l" "$log"; then echo "EL$el $CPUS CPU(s): $l"; else echo "EL$el $CPUS CPU(s): MISSING: $l"; bad=1; fi
   done
   if [ $MEMORY = linux ]; then
+    grep -aE 'SLIP' "$log" | sed "s/^/  EL$el /"
     # XNU started with less than its range, was handed the rest, and all of it is Linux's after the run
     grep -q "linux64: .* pages are the host's until it hands them over" "$log" || { echo "EL$el: XNU did not start with pages of its memory missing"; bad=1; }
     grep -q "^INIT: /sys/module/fki/parameters/held_mb = 0\$" "$log" || { echo "EL$el: Linux did not have all its memory back after the run"; bad=1; }
