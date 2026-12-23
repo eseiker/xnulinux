@@ -106,6 +106,29 @@ it gets each new one at the desktop's own refresh, and while it is not seen (ano
 `--mode` asks for a display mode as `xnu-vt`'s does; `native` is the size of the full-screen window in the monitor's
 pixels, so that macOS's are not scaled.
 
+### One row of workspaces
+
+With the window full screen on a workspace of its own, GNOME's three-finger swipe goes from Linux to it and on. Two more
+pieces make the hosted system's desktops (Spaces) part of that row, `Linux 1, Linux 2, macOS 1, macOS 2, Linux 3`: a swipe
+moves between macOS's desktops, following the fingers, and goes on to Linux's workspaces from the first and the last one.
+
+- `tools/hosted/xnu-spaces`, a program in the hosted system's session, says which desktop is shown and makes the swipes
+  there, over `/dev/xnuchan1`. Build it on a macOS with Xcode's tools (`build-darwin.sh`; the `spaces` workflow has it
+  built), then as root in the hosted system `install.sh`, with the user logged in. macOS asks that user to allow it to
+  control the computer (System Settings, Privacy & Security, Accessibility): it posts events. A new build asks again.
+- `tools/gnome/spaces@xnulinux.org`, a GNOME Shell extension (49 and 50 are tested), as the desktop's user:
+
+      cp -r tools/gnome/spaces@xnulinux.org ~/.local/share/gnome-shell/extensions/    # then log out and in
+      gnome-extensions enable spaces@xnulinux.org
+
+`xnu-view.py --spaces /dev/xnu-chan1` is between the two (`tools/asahi/host/view.sh` passes it): the channel is the
+window's, and the extension speaks to the window on the session bus, `org.xnulinux.View.Spaces`. The device is for one
+process, and root's until `run.sh` gives it to the user. Without the window, xnu-spaces or its permission, a swipe is
+GNOME's alone, as before.
+
+No kext takes part. The swipe is the private event a trackpad's driver gives the Dock, made for macOS 27 and tried on
+27.0.1 (`xnu-spaces.m` says what it is made of): an update of macOS can end it.
+
 ## Both
 
 With NVIDIA's driver both outputs need `nvidia-drm` loaded with `modeset=1`. The hosted pointer's image is a layer of

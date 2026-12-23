@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The GNOME extension (tools/gnome) in the Shells it names: CentOS Stream 10's and Fedora's. It uses parts of the Shell
+# that are not an interface, so a new Shell is tried here before its number goes into metadata.json.
+name: gnome
+on:
+  push:
+    paths: [.github/workflows/gnome.yml, 'tools/gnome/**', 'tests/gnome/**', tools/hosted/xnu-view.py]
+  pull_request:
+    paths: [.github/workflows/gnome.yml, 'tools/gnome/**', 'tests/gnome/**', tools/hosted/xnu-view.py]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+permissions:
+  contents: read
+jobs:
+  swipe:
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['quay.io/centos/centos:stream10', 'registry.fedoraproject.org/fedora:43', 'registry.fedoraproject.org/fedora:44']
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: GNOME Shell, GTK and PyGObject
+        run: |
+          dnf -y -q install --setopt=install_weak_deps=False gnome-shell gtk4 python3-gobject dbus-daemon mesa-dri-drivers
+          rpm -q gnome-shell mutter gtk4
+      - name: Swipes through both systems' desktops
+        run: dbus-run-session python3 tests/gnome/run.py

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """The hosted macOS in a window on the Linux desktop: its screen, and the keyboard and pointer while the window has them.
 
-    xnu-view.py --frames SOCKET [--input /var/tmp/xnu-input] [--window]
+    xnu-view.py --frames SOCKET [--input /var/tmp/xnu-input] [--spaces /dev/xnu-chan1] [--window]
                 [--mode native|native@2|WIDTHxHEIGHT[@2]]
 
 The screen comes from xnu-vt --serve (root, tools/hosted/xnu-vt), at the socket --frames: it puts a frame into memory this
@@ -18,6 +18,11 @@ Full screen unless --window; F11 changes it. On a desktop with workspaces the wi
 a workspace of its own and the desktop's shortcut for switching workspaces goes between the two systems. While the
 window has the keyboard the desktop's shortcuts are the hosted system's (the Super key is its Command key), except
 Super+Alt+Left and Super+Alt+Right, which give them back to the desktop: GNOME's shortcut to the next workspace.
+
+--spaces joins the hosted system's desktops (Spaces) to the desktop's workspaces, for a swipe that goes through both: at
+that device is the program in the hosted system that knows and moves them (tools/hosted/xnu-spaces, which has the lines
+they speak), and the desktop's end is on the session bus, org.xnulinux.View.Spaces, which the GNOME extension of
+tools/gnome uses. One process has the device at a time.
 """
 import argparse
 import os
@@ -31,7 +36,7 @@ gi.require_version('Gdk', '4.0')
 gi.require_version('Graphene', '1.0')
 gi.require_version('Gsk', '4.0')
 gi.require_version('Gtk', '4.0')
-from gi.repository import Gdk, GLib, Graphene, Gsk, Gtk  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Graphene, Gsk, Gtk  # noqa: E402
 
 EV_SYN, EV_KEY, EV_REL, EV_ABS = 0, 1, 2, 3
 BUTTONS = {1: 0x110, 2: 0x112, 3: 0x111}	# GDK's button numbers: left, middle, right
@@ -87,6 +92,78 @@ class Screen(Gtk.Widget):
         snapshot.append_scaled_texture(self.texture, Gsk.ScalingFilter.LINEAR, Graphene.Rect().init(x, y, self.w * scale, self.h * scale))
         if not self.asked:
             self.ask()
+
+
+class Spaces:
+    """The hosted system's desktops, between its xnu-spaces and the session bus. Count is 0 while it has said none."""
+
+    NAME, PATH = 'org.xnulinux.View.Spaces', '/org/xnulinux/view'
+    XML = f'''<node><interface name="{NAME}">
+      <property name="Index" type="i" access="read"/>
+      <property name="Count" type="i" access="read"/>
+      <method name="Begin"/>
+      <method name="Move"><arg type="d" name="progress" direction="in"/></method>
+      <method name="End"><arg type="i" name="target" direction="in"/><arg type="d" name="speed" direction="in"/></method>
+    </interface></node>'''
+
+    def __init__(self, bus, path):
+        self.bus, self.path = bus, path
+        self.index = self.count = 0
+        interface = Gio.DBusNodeInfo.new_for_xml(self.XML).interfaces[0]
+        bus.register_object(self.PATH, interface, self.call, lambda *a: self.properties()[a[4]])
+        self.open()
+
+    def open(self):
+        self.fd = os.open(self.path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOCTTY)
+        self.said = b''
+        GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, self.fd, GLib.IOCondition.IN | GLib.IOCondition.HUP, self.read)
+        self.say('hello')	# to an xnu-spaces that was there first; one that comes later speaks by itself
+
+    def say(self, line):
+        try:
+            os.write(self.fd, line.encode() + b'\n')
+        except BrokenPipeError:
+            pass	# no xnu-spaces there now
+
+    def read(self, fd, _):
+        try:
+            said = os.read(fd, 4096)
+        except BlockingIOError:
+            return True
+        if not said:	# the hosted end closed: this stream is over, and the next one wants the device opened again
+            os.close(fd)
+            self.set(0, 0)
+            self.open()
+            return False
+        *lines, self.said = (self.said + said).split(b'\n')
+        for line in lines:
+            match line.split():
+                case [b'spaces', index, count]:
+                    self.set(int(index), int(count))
+                case [b'denied']:
+                    print('xnu-view: macOS does not let xnu-spaces move its desktops yet: System Settings, Privacy & '
+                          'Security, Accessibility there', file=sys.stderr)
+                case _:
+                    print(f'xnu-view: not understood from xnu-spaces: {line}', file=sys.stderr)
+        return True
+
+    def properties(self):
+        return {'Index': GLib.Variant('i', self.index), 'Count': GLib.Variant('i', self.count)}
+
+    def set(self, index, count):
+        self.index, self.count = index, count
+        self.bus.emit_signal(None, self.PATH, 'org.freedesktop.DBus.Properties', 'PropertiesChanged',
+                             GLib.Variant('(sa{sv}as)', (self.NAME, self.properties(), [])))
+
+    def call(self, bus, sender, path, interface, method, args, invocation):
+        match method, args.unpack():
+            case 'Begin', _:
+                self.say('begin')
+            case 'Move', (progress,):
+                self.say(f'move {progress:.5f}')
+            case 'End', (target, speed):
+                self.say(f'end {target} {speed:.3f}')
+        invocation.return_value(None)
 
 
 class View(Gtk.ApplicationWindow):
@@ -212,6 +289,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('--frames', required=True)
     p.add_argument('--input', default='/var/tmp/xnu-input')
+    p.add_argument('--spaces')
     p.add_argument('--window', action='store_true')
     p.add_argument('--mode')
     a = p.parse_args()
@@ -221,6 +299,8 @@ def main():
         sys.exit(f'xnu-view: no {a.frames}: is xnu-vt --serve {a.frames} running, as root?')
     app = Gtk.Application(application_id='org.xnulinux.view')
     app.connect('activate', lambda app: View(app, a).present())
+    if a.spaces:
+        app.connect('startup', lambda app: setattr(app, 'spaces', Spaces(app.get_dbus_connection(), a.spaces)))
     return app.run([sys.argv[0]])
 
 

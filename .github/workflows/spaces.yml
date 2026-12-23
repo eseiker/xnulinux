@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# tools/hosted/xnu-spaces: built and tried with a macOS 27's own Dock, and kept as an artifact with its install.sh. The
+# runner's macOS moves on by itself: the test says whether a newer Dock still takes the swipe.
+name: spaces
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/spaces.yml, 'tools/hosted/xnu-spaces/**', 'tests/spaces/**']
+  pull_request:
+    paths: [.github/workflows/spaces.yml, 'tools/hosted/xnu-spaces/**', 'tests/spaces/**']
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+permissions:
+  contents: read
+jobs:
+  xnu-spaces:
+    runs-on: xcode-27 # the image with macOS 27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: sw_vers; bash tools/hosted/xnu-spaces/build-darwin.sh
+      - name: Swipes with the Dock
+        run: |
+          defaults write com.apple.universalaccess reduceMotion -bool false # the runner's desktops fade otherwise
+          killall Dock
+          python3 tests/spaces/dock.py tools/hosted/xnu-spaces/xnu-spaces
+      - name: install.sh, here without an /dev/xnuchan1
+        run: |
+          cd tools/hosted/xnu-spaces
+          sudo bash install.sh
+          launchctl print "gui/$(id -u)/org.xnulinux.spaces" | grep 'program ='
+          for i in $(seq 50); do grep -q '/dev/xnuchan1: No such file' /tmp/xnu-spaces.log && break; sleep 0.2; done
+          cat /tmp/xnu-spaces.log; grep -q '/dev/xnuchan1: No such file' /tmp/xnu-spaces.log
+          sudo bash install.sh remove
+          [ ! -e /Library/LaunchAgents/org.xnulinux.spaces.plist ]
+      - name: Pack
+        run: tar -czf xnu-spaces.tgz -C tools/hosted xnu-spaces/xnu-spaces xnu-spaces/install.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xnu-spaces
+          path: xnu-spaces.tgz

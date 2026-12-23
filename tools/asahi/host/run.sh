@@ -196,8 +196,8 @@ for try in 1 2 3; do
   sleep 5
 done
 echo "$LOG" | grep -E '^fki: (xnu|carve|[0-9])' | tail -25 | cut -c1-160
-# the hosted console and the screen, for the user who started this
-[ ! -e /dev/xnu-chan0 ] || chown "${SUDO_UID:-0}" /dev/xnu-chan0
+# the hosted console, the channel to xnu-spaces (view.sh's) and the screen, for the user who started this
+for c in /dev/xnu-chan0 /dev/xnu-chan1; do [ ! -e $c ] || chown "${SUDO_UID:-0}" $c; done
 chmod a+r "$FB" 2>/dev/null || true
 [ -d /sys/module/xnu ] || { echo "xnu.ko is not loaded: $(cat "$H/run/insmod.log")" >&2; exit 1; }
 # the frames for view.sh: it runs as the user, and they are in the hosted system's memory, which is root's
