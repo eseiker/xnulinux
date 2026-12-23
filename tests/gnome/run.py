@@ -65,8 +65,9 @@ def main():
             "[org/gnome/mutter]\ndynamic-workspaces=false\n[org/gnome/desktop/wm/preferences]\nnum-workspaces=3\n"
             "[org/gnome/desktop/peripherals/touchpad]\nnatural-scroll=true\n")
         # the Shell does not start without a system bus: one with nothing on it, and nothing it could start
-        (t / 'bus.conf').write_text(f'''<busconfig><listen>unix:path={t}/bus</listen>
-            <policy context="default"><allow user="*"/><allow own="*"/><allow send_type="method_call"/></policy></busconfig>''')
+        (t / 'bus.conf').write_text(f'''<busconfig><auth>EXTERNAL</auth><listen>unix:path={t}/bus</listen>
+            <policy context="default"><allow user="*"/><allow own="*"/>
+            <allow send_destination="*"/><allow receive_sender="*"/></policy></busconfig>''')
         bus = subprocess.Popen(['dbus-daemon', '--nofork', '--nopidfile', f'--config-file={t}/bus.conf'])
         env['DBUS_SYSTEM_BUS_ADDRESS'] = f'unix:path={t}/bus'
         while not (t / 'bus').exists() and bus.poll() is None:
