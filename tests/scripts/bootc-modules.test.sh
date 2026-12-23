@@ -46,6 +46,12 @@ rm "$T/bin/gcc"; mkdir "$T/tools"; for f in /bin/* /usr/bin/*; do case $f in */g
 PATH=$T/bin:$T/tools KDIR=$T/k16 inst; s=$?
 check 'headers that are here, and no compiler: a container with them, and no package of them' eval '[ $s = 0 ] && called "^podman run .*-v $T/k16:$T/k16:ro " && called " modules  make "'
 sed -i 's/centos/gentoo/' "$HOST_ETC/os-release"; echo 7.5.0+16k > "$T/kernel"; inst; s=$?
-check 'a distribution without a known image: says how to name one' eval '[ $s != 0 ] && says "BUILD_IMAGE="'
+check 'a distribution without a known image: says how to name one, and nothing of headers' eval '[ $s != 0 ] && says "BUILD_IMAGE=" && ! says KDIR='
+BUILD_IMAGE=example.com/gentoo:1 inst; s=$?
+check '... which it takes, and the unit after it' eval '[ $s = 0 ] && called "^podman run .* example.com/gentoo:1 " && grep -qx "Environment=BUILD_IMAGE=example.com/gentoo:1" "$UNITS/xnulinux-modules.service"'
+echo 'ID="almalinux" VERSION_ID="10"' > "$HOST_ETC/os-release"; echo 7.5.1+16k > "$T/kernel"; inst
+check 'AlmaLinux Kitten: its image' called '^podman run .* docker.io/library/almalinux:10-kitten '
+echo 'ID="almalinux" VERSION_ID="10.1"' > "$HOST_ETC/os-release"; echo 7.5.2+16k > "$T/kernel"; inst
+check 'AlmaLinux: its image' called '^podman run .* docker.io/library/almalinux:10 '
 inst remove; check 'remove' eval '[ -z "$(ls "$VAR")" ] && [ ! -e "$UNITS/xnulinux-modules.service" ] && called "^systemctl disable -q xnulinux-modules.service"'
 finish

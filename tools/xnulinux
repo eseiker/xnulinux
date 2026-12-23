@@ -125,7 +125,7 @@ setup() {
   step "packages"; packages
   mkdir -p "$H/fw/xnu"; ln -sfn "$D"/host/*.sh "$H/"
   if [ -n "$from" ]; then step "the disk, from $from"; import "$from"; fi
-  step "fki.ko and xnu.ko, for this kernel and the ones after it"; if image_host; then sudo ${KDIR:+KDIR="$KDIR"} bash "$R/tools/bootc/install.sh"; else sudo bash "$R/tools/dkms/install.sh"; fi
+  step "fki.ko and xnu.ko, for this kernel and the ones after it"; if image_host; then sudo ${KDIR:+KDIR="$KDIR"} ${BUILD_IMAGE:+BUILD_IMAGE="$BUILD_IMAGE"} bash "$R/tools/bootc/install.sh"; else sudo bash "$R/tools/dkms/install.sh"; fi
   # linked again where this checkout's xnu.ko speaks to another kernel than the one that is there was made with (one linked
   # by hand has no kc.abi, and stays)
   if [ -n "$kit" ] || [ ! -s "$H/fw/xnu/kc.bin" ] || { [ -e "$H/fw/xnu/kc.abi" ] && [ "$(cat "$H/fw/xnu/kc.abi")" != "$(abi)" ]; }; then step "the kernel collection"; collection "$kit"; fi

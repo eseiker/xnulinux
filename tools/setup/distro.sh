@@ -96,6 +96,8 @@ build_image() {
     case $ID in
       centos) echo "quay.io/centos/centos:stream${VERSION_ID%%.*}" ;;
       fedora|fedora-asahi-remix) echo "quay.io/fedora/fedora:$VERSION_ID" ;;
+      # (a release's version is 10.1, Kitten's is 10)
+      almalinux) case $VERSION_ID in *.*) echo "docker.io/library/almalinux:${VERSION_ID%%.*}" ;; *) echo "docker.io/library/almalinux:$VERSION_ID-kitten" ;; esac ;;
       debian|ubuntu) echo "docker.io/library/$ID:${VERSION_ID:-$VERSION_CODENAME}" ;;
       opensuse-tumbleweed) echo registry.opensuse.org/opensuse/tumbleweed:latest ;;
       *) echo "no container image is known for $ID ${VERSION_ID:-}: BUILD_IMAGE= one of the same distribution" >&2; exit 1 ;;

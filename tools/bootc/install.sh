@@ -9,6 +9,7 @@
 #   install.sh remove   all of it
 # The compiler and the kernel's headers are the image's where it has them, else a container's (tools/setup/distro.sh; the
 # headers are the package of the distribution that has them). KDIR: the headers' directory, for a kernel no repository has any more.
+# BUILD_IMAGE: another container image than the distribution's own, for the kernels after this one too.
 # xnu.ko is built on the machine that loads it and not handed on (docs/hosted-service.md), so it is not to go into an image.
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
@@ -30,6 +31,7 @@ build() {	# from $VAR/src, whose version is $VAR/src/version
     if command -v gcc > /dev/null && command -v make > /dev/null; then make -s -C "$kdir" M="$W" modules
     else in_container -v "$W:$W" -v "$kdir:$kdir:ro" -- modules "" "make -s -C '$kdir' M='$W' modules"; fi
   else
+    build_image > /dev/null || return 1
     # (the modules' directory with its link to them comes with the headers on some distributions, on others with the kernel)
     in_container -v "$W:$W" -- modules "$K" "for k in /usr/src/kernels/$K /usr/src/linux-headers-$K /lib/modules/$K/build; do
         [ ! -e \$k/Makefile ] || exec make -s -C \$k M='$W' modules; done; echo 'no headers of $K' >&2; exit 1" ||
@@ -74,6 +76,7 @@ After=network-online.target docker.service
 
 [Service]
 Type=oneshot
+${BUILD_IMAGE:+Environment=BUILD_IMAGE=$BUILD_IMAGE}
 ExecStart=/bin/bash $VAR/install.sh build
 TimeoutStartSec=30min
 
