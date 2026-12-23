@@ -30,17 +30,17 @@ def swipe(name, to, t, target, v, hold=0):
 pump(3); send('hello'); pump(1); print('state', state, 'agent', a.poll(), flush=True)
 if a.poll() is not None or not state or state[1] < 3: sys.exit('no state')
 shot('start')
-swipe('next-held', .5, .5, 1, 2, hold=1)
-swipe('next-held2', .5, .5, 1, 2, hold=1)
-swipe('prev', -.5, .5, -1, -2)
-swipe('stay', .3, .3, 0, 0)
-swipe('stay-back', .3, .3, 0, -1)
-for v in (0, .5, 1, 2, 4, 8):
-    swipe(f'flick-v{v}', .15, .15, 1, v)
-    swipe(f'back-v{v}', -1, .3, -1, -v)
-swipe('slow-0.4', .4, .4, 1, .3); swipe('b', -1, .3, -1, -3)
-swipe('slow-0.6', .6, .4, 1, 0); swipe('b', -1, .3, -1, -3)
-swipe('full', 1, .4, 1, 0); swipe('b', -1, .3, -1, -3)
-swipe('0.6 but stay', .6, .4, 0, 0)
-swipe('0.6 but stay', .6, .4, 0, -2)
+swipe('next-held', .25, .3, 1, 2, hold=1)
+swipe('next-held2', .5, .5, -1, -2, hold=1)
+def custom(name, lines, wait=1.5):
+    was = state
+    for l in lines: send(l); pump(1 / 60)
+    pump(wait); print(f'{name}: {was} -> {state}', flush=True)
+up = ['begin'] + ['move %f' % (i * .02) for i in range(1, 16)]
+def home():
+    while state[0] != 1: custom('home', ['begin', 'move %f' % (.2 if state[0] < 1 else -.2), 'end 1 %f' % (3 if state[0] < 1 else -3)])
+for name, l in (('v-4', up + ['end 0 -4']), ('v-30', up + ['end 0 -30']), ('cancel', up + ['cancel']), ('back to 0, end', up + ['move 0', 'end 0 0']),
+                ('back to 0, end v-1', up + ['move 0', 'end 0 -1']), ('back to 0.01, end', up + ['move .01', 'end 0 0']), ('back .1 v-1', up + ['move .2', 'move .1', 'end 0 -1']),
+                ('back below 0', up + ['move -.001', 'end 0 0']), ('back below 0 v', up + ['move -.001', 'end 0 -1'])):
+    home(); custom(name, l)
 a.kill()

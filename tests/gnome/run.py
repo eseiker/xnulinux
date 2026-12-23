@@ -64,6 +64,13 @@ def main():
             f"[org/gnome/shell]\nenabled-extensions=['{UUID}']\nwelcome-dialog-last-shown-version='999'\n"
             "[org/gnome/mutter]\ndynamic-workspaces=false\n[org/gnome/desktop/wm/preferences]\nnum-workspaces=3\n"
             "[org/gnome/desktop/peripherals/touchpad]\nnatural-scroll=true\n")
+        # the Shell does not start without a system bus: one with nothing on it, and nothing it could start
+        (t / 'bus.conf').write_text(f'''<busconfig><listen>unix:path={t}/bus</listen>
+            <policy context="default"><allow user="*"/><allow own="*"/><allow send_type="method_call"/></policy></busconfig>''')
+        bus = subprocess.Popen(['dbus-daemon', '--nofork', '--nopidfile', f'--config-file={t}/bus.conf'])
+        env['DBUS_SYSTEM_BUS_ADDRESS'] = f'unix:path={t}/bus'
+        while not (t / 'bus').exists() and bus.poll() is None:
+            select.select([], [], [], 0.1)
         server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         server.bind(str(t / 'frames'))
         server.listen()
@@ -73,9 +80,7 @@ def main():
         threading.Thread(target=spaces, args=(master, t / 'state', t / 'log'), daemon=True).start()
         shell = subprocess.Popen(['gnome-shell', '--headless', '--virtual-monitor', f'{W}x{H}', '--force-animations', '--no-x11',
                                   '--wayland-display', 'spaces-test', '--automation-script', str(REPO / 'tests/gnome/spaces.test.js')], env=env)
-        while not (t / 'run/spaces-test').exists():
-            if shell.poll() is not None:
-                sys.exit(f'gnome-shell ended: {shell.returncode}')
+        while not (t / 'run/spaces-test').exists() and shell.poll() is None:
             select.select([], [], [], 0.1)
         view = subprocess.Popen([sys.executable, str(REPO / 'tools/hosted/xnu-view.py'), '--frames', str(t / 'frames'),
                                  '--input', str(t / 'input'), '--spaces', os.ttyname(slave)],
@@ -87,6 +92,7 @@ def main():
             sys.exit('the Shell did not end within two minutes')
         finally:
             view.kill()
+            bus.kill()
         result = t / 'result'
         sys.exit(0 if result.exists() and result.read_text() == '0' else 1)
 

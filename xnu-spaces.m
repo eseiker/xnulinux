@@ -36,7 +36,7 @@ enum { fieldType = 55, fieldHIDType = 110, fieldMotion = 123, fieldProgress = 12
 enum { eventGesture = 29, eventDockControl = 30 };
 enum { hidVelocity = 9, hidDockSwipe = 23 };
 enum { motionHorizontal = 1, flavorDock = 3 };
-enum { phaseBegan = 1, phaseChanged = 2, phaseEnded = 4 };
+enum { phaseBegan = 1, phaseChanged = 2, phaseEnded = 4, phaseCancelled = 8 };
 
 // What field 4205 holds: IOHIDFamily's queue element, a dock swipe and, at the end of one, its velocity below it.
 // Numbers are 16.16.
@@ -165,6 +165,9 @@ static void command(const char *text)
     } else if (sscanf(text, "move %lf", &p) == 1 && swiping) {
         progress = p;
         post(phaseChanged, 0);
+    } else if (!strcmp(text, "cancel") && swiping) {
+        swiping = NO;
+        post(phaseCancelled, 0);
     } else if (sscanf(text, "end %d %lf", &target, &v) == 2 && swiping) {
         swiping = NO;
         post(phaseEnded, v);

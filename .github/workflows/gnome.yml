@@ -27,6 +27,4 @@ jobs:
           dnf -y -q install --setopt=install_weak_deps=False gnome-shell gtk4 python3-gobject dbus-daemon mesa-dri-drivers
           rpm -q gnome-shell mutter gtk4
       - name: Swipes through both systems' desktops
-        run: |
-          mkdir -p /run/dbus && dbus-daemon --system --fork	# the Shell does not start without a system bus
-          dbus-run-session python3 tests/gnome/run.py
+        run: dbus-run-session python3 tests/gnome/run.py
