@@ -1,0 +1,110 @@
+From: xnulinux
+Subject: [PATCH] idle memory kept for a time the program asks for
+
+keep_idle_memory(): the devices of a process keep the memory they hold idle for that time, where the
+runtime's own times are 250 ms for an idle allocation and a second for a quiet device. Through Venus an
+allocation is a host call of 20 to 48 ms on an M2 Pro that holds every other GPU request of the hosted
+system: WindowServer made a 64 MiB block of images as the menu bar clock changed each minute, an idle
+desktop committed nothing in between, and the block was freed and made again every minute, a stall
+each time. For a process that does not ask nothing changes: idle memory is memory of the host's
+that its kernel can neither move nor reclaim, and each process that draws has a device of its own.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index abdfc03..f10540e 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -115,7 +115,9 @@ pub use host_bytes::HostBytes;
+ pub use import::ImportHandle;
+ pub use indirect::{IndirectCommandBuffer, IndirectCommandBufferDescriptor, IndirectCommandType};
+ pub use instance::{Instance, PhysicalDevice};
+-pub use memory::{AllocationId, AllocationInfo, BlockId, BlockInfo, BlockMappings, MemoryClass};
++pub use memory::{
++    keep_idle_memory, AllocationId, AllocationInfo, BlockId, BlockInfo, BlockMappings, MemoryClass,
++};
+ /// `MTLLibrary`: the translator's, read from AIR or a metallib.
+ /// `MTLSamplerDescriptor`: the translator's.
+ pub use metal2vulkan::bind::SamplerDescriptor;
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 6dc0f15..88350fe 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -66,8 +66,32 @@ const BASE_ALIGN: u64 = 2 << 20;
+ /// reserve ([`State::whole`]) is not freed while the device is in use. A driver may hold a
+ /// submission made during a free for the rest of it:
+ /// [`Metrics::submissions_during_frees`](crate::Metrics::submissions_during_frees) counts them.
++///
++/// Longer in a program that asked for it ([`keep_idle_memory`], [`idle_age`]).
+ pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
+ 
++/// What [`keep_idle_memory`] asked for, in nanoseconds; 0: nothing.
++static KEPT_NANOS: AtomicU64 = AtomicU64::new(0);
++
++/// No Metal counterpart: every device of this process keeps the memory it holds idle for `time`
++/// at least, in use or quiet, where the runtime's own times are 250 ms and a second. For a program that
++/// makes the same memory again after longer pauses, over a driver whose allocations are slow:
++/// what is kept is memory no other program can have.
++pub fn keep_idle_memory(time: Duration) {
++    let nanos = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
++    KEPT_NANOS.store(nanos, Ordering::SeqCst);
++}
++
++/// The idle age of this process's devices: [`IDLE_AGE_NANOS`], or [`keep_idle_memory`]'s.
++fn idle_age() -> u64 {
++    KEPT_NANOS.load(Ordering::SeqCst).max(IDLE_AGE_NANOS)
++}
++
++/// The quiet time of this process's devices: [`QUIET_NANOS`], or [`keep_idle_memory`]'s.
++pub(crate) fn quiet_time() -> u64 {
++    KEPT_NANOS.load(Ordering::SeqCst).max(QUIET_NANOS)
++}
++
+ /// The idle events: what the device keeps idle is passed over, and due, once this many of the
+ /// device's events ([`Pool::event`]) have come since it went idle, as well as the idle age. The
+ /// events are the program's own calls that take memory or commit work: each take of a block of
+@@ -218,10 +242,10 @@ pub(crate) enum Due {
+ }
+ 
+ /// The idle rule's clock, the one clock for everything the runtime keeps idle: what became idle
+-/// at `since` and stayed idle is due at `now` once both [`IDLE_AGE_NANOS`] of host time and
++/// at `since` and stayed idle is due at `now` once both the idle age ([`idle_age`]) of host time and
+ /// [`IDLE_EVENTS`] of the device's events have passed since.
+ pub(crate) fn idle_due(since: Stamp, now: Stamp) -> Due {
+-    let at = since.at.saturating_add(IDLE_AGE_NANOS);
++    let at = since.at.saturating_add(idle_age());
+     let events = since.events.saturating_add(IDLE_EVENTS);
+     if now.at < at {
+         Due::At(at)
+@@ -3107,7 +3131,7 @@ pub(crate) fn run(core: Arc<Core>) {
+         let events = pool.events.load(Ordering::SeqCst);
+         let calm =
+             (pool.last_event.load(Ordering::SeqCst)).max(pool.last_end.load(Ordering::SeqCst));
+-        let quiet_at = (pool.in_flight() == 0).then(|| calm.saturating_add(QUIET_NANOS));
++        let quiet_at = (pool.in_flight() == 0).then(|| calm.saturating_add(quiet_time()));
+         let quiet = quiet_at.is_some_and(|at| clock >= at);
+         if quiet != pool.quiet.load(Ordering::SeqCst) {
+             pool.quiet.store(quiet, Ordering::SeqCst);
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 0a56026..5c4e83d 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -83,7 +83,7 @@ use crate::event::EventInner;
+ use crate::fault::{self, Timed};
+ use crate::fill;
+ use crate::handed::{self, Hand, Handed, HandedList, Owed};
+-use crate::memory::{Block, BlockId, Due, Pass, Wake, QUIET_NANOS};
++use crate::memory::{self, Block, BlockId, Due, Pass, Wake};
+ use crate::over::{self, Leans, PrivateOvers};
+ use crate::queue::QueueInner;
+ use crate::record::{self, Reach, Recorder};
+@@ -1736,8 +1736,8 @@ impl Work {
+             }
+             let due = match pass {
+                 Pass::At(now) => {
+-                    let due =
+-                        (region.empty_since.get_or_insert(now.at)).saturating_add(QUIET_NANOS);
++                    let due = (region.empty_since.get_or_insert(now.at))
++                        .saturating_add(memory::quiet_time());
+                     match now.at < due {
+                         true => Due::At(due),
+                         false => Due::Now,

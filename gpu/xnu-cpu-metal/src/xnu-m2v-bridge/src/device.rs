@@ -3,9 +3,10 @@
 
 use crate::core::{rt, DevCore, XDevice};
 use crate::{boxed, copy_str, cstr_opt, get, guard, release};
-use metal2vulkan_runtime::{Device, DeviceOptions, Instance, MAX_BUFFER_LENGTH};
+use metal2vulkan_runtime::{keep_idle_memory, Device, DeviceOptions, Instance, MAX_BUFFER_LENGTH};
 use std::ffi::{c_char, c_void, CStr};
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[no_mangle]
 pub extern "C" fn xm2v_device_open(
@@ -60,6 +61,11 @@ pub extern "C" fn xm2v_device_open_direct(
                 if let Some(mb) = std::env::var("XNU_CPU_METAL_CACHE_MAX_MB").ok().and_then(|v| v.parse::<u64>().ok()) {
                     options.pipeline_cache_cap = Some(mb.max(16) << 20);
                 }
+            }
+            // WindowServer draws the menu bar's clock each minute into images it lets go of in between, and making them
+            // again holds every process's GPU requests up. The other processes give back at once what they do not use.
+            if std::env::current_exe().is_ok_and(|exe| exe.ends_with("WindowServer")) {
+                keep_idle_memory(Duration::from_secs(90));
             }
             let dev = Device::new(&physical, options).map_err(|e| format!("{name}: device: {e}"))?;
             return Ok(boxed(XDevice(DevCore::new(instance.clone(), physical, dev, name)?)));
