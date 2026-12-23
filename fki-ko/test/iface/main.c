@@ -43,11 +43,13 @@ module_param(leave, ulong, 0);
 module_param(rounds, ulong, 0);
 module_param(want, long, 0);
 static int reg = 1, hc;			/* suspend: 0, no fki_suspend_register(); 1, the first CPU makes host calls */
-static unsigned int secs = 60, hold;	/* suspend: how long at most; ms the last CPU stays inside in one go, once */
+static unsigned int secs = 60, hold;	/* suspend: how long at most; 1, the last CPU stays inside until go is 0 */
+static int go = 1;			/* suspend: 2 once the foreign kernel runs (holds); 0 written to it ends the run */
 module_param(reg, int, 0);
 module_param(hc, int, 0);
 module_param(secs, uint, 0);
 module_param(hold, uint, 0);
+module_param(go, int, 0644);
 module_param_array(cpus, int, &cpus_n, 0);
 
 static int bad;
@@ -1255,9 +1257,11 @@ static long sleeper_loop(void *p)
 		bool call = hc && !s->cpu;
 		u64 now;
 
-		if (hold && s->cpu == sleepers_n - 1 && s->calls == 100)
-			mdelay(hold);
-		else if (s->calls % 3 == 0)
+		if (s->cpu == sleepers_n - 1 && s->calls == 100) {
+			cmpxchg(&go, 1, 2);
+			while (hold && READ_ONCE(go) && READ_ONCE(sleepers_go))
+				cpu_relax();
+		} else if (s->calls % 3 == 0)
 			udelay(300);
 		WRITE_ONCE(s->inside, 0);
 		smp_mb();
@@ -1298,11 +1302,11 @@ static int sleeper_fn(void *arg)
 	return 0;
 }
 
-static int sleep_end_fn(void *arg)	/* the end: all sleeps told and half a second more, or the time is over */
+static int sleep_end_fn(void *arg)	/* the end: all sleeps told, go written 0 or the time over, and half a second more */
 {
 	unsigned int ms;
 
-	for (ms = 0; ms < secs * 1000 && !(want && READ_ONCE(told.n) >= want); ms += 10)
+	for (ms = 0; ms < secs * 1000 && READ_ONCE(go) && !(want && READ_ONCE(told.n) >= want); ms += 10)
 		fki_msleep(10);
 	fki_msleep(500);
 	WRITE_ONCE(sleepers_go, 0);

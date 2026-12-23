@@ -20,7 +20,24 @@ static void service(void)
 	sc(93 /* exit */, 1, 0, 0, 0, 0);
 }
 
-static void suspended(const char *args, int times, int hostcalls)
+#define GO "/sys/module/ifacetest/parameters/go"
+static void wait_running(void)		/* until the module says that its foreign kernel runs */
+{
+	char c = 0;
+
+	while (c != '2') {
+		long fd = sc(SYS_openat, AT_FDCWD, (long)GO, 0, 0, 0);
+
+		if (fd >= 0) {
+			sc(SYS_read, fd, (long)&c, 1, 0, 0);
+			sc(SYS_close, fd, 0, 0, 0, 0);
+		}
+		pause_ms(20);
+	}
+}
+
+/* The module's foreign kernel, and Linux suspended so many times with it; refused: it is told to end after that */
+static void suspended(const char *args, int times, int hostcalls, int refused)
 {
 	long pid, svc = 0;
 
@@ -31,10 +48,11 @@ static void suspended(const char *args, int times, int hostcalls)
 		report(args, load("/ifacetest.ko", args));
 		sc(93, 0, 0, 0, 0, 0);
 	}
-	while (times--) {
-		pause_ms(1500);
+	wait_running();
+	while (times--)
 		report("suspend", sleep_once());
-	}
+	if (refused)
+		put(GO, "0");
 	sc(SYS_wait4, pid, 0, 0, 0, 0);
 	if (svc > 0) {
 		sc(129 /* kill */, svc, 9, 0, 0, 0);
@@ -56,10 +74,10 @@ void _start(void)
 		report(groups[i], load("/ifacetest.ko", groups[i]));	/* the test module never stays loaded */
 	if (r == 0) {
 		report("suspend with no foreign kernel", sleep_once());
-		suspended("t=suspend want=2", 2, 0);
-		suspended("t=suspend want=1 hc=1", 1, 1);
-		suspended("t=suspend reg=0 secs=4", 1, 0);
-		suspended("t=suspend hold=5000 secs=9", 1, 0);
+		suspended("t=suspend want=2", 2, 0, 0);
+		suspended("t=suspend want=1 hc=1", 1, 1, 0);
+		suspended("t=suspend reg=0", 1, 0, 1);
+		suspended("t=suspend hold=1", 1, 0, 1);
 	}
 	for (int i = 0; resv_groups[i] && r == 0; i++) {
 		report("fki.ko unloaded", unload("fki"));
