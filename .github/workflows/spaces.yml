@@ -26,6 +26,15 @@ jobs:
           defaults write com.apple.universalaccess reduceMotion -bool false # the runner's desktops fade otherwise
           killall Dock
           python3 tests/spaces/dock.py tools/hosted/xnu-spaces/xnu-spaces
+      - name: install.sh, here without an /dev/xnuchan1
+        run: |
+          cd tools/hosted/xnu-spaces
+          sudo bash install.sh
+          launchctl print "gui/$(id -u)/org.xnulinux.spaces" | grep 'program ='
+          for i in $(seq 50); do grep -q '/dev/xnuchan1: No such file' /tmp/xnu-spaces.log && break; sleep 0.2; done
+          cat /tmp/xnu-spaces.log; grep -q '/dev/xnuchan1: No such file' /tmp/xnu-spaces.log
+          sudo bash install.sh remove
+          [ ! -e /Library/LaunchAgents/org.xnulinux.spaces.plist ]
       - name: Pack
         run: tar -czf xnu-spaces.tgz -C tools/hosted xnu-spaces/xnu-spaces xnu-spaces/install.sh
       - uses: actions/upload-artifact@v4
