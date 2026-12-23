@@ -179,11 +179,15 @@ if [ "$GPU" = auto ]; then
   chown "${SUDO_UID:-0}" "$H/run/xnudrmd.log"
 fi
 ID=$(printf %s "$BOOT_UUID" | sha256sum | tr a-f A-F)
+# insmod is XNU's first CPU and never comes back to user space, so no cgroup it is in can be frozen. systemd freezes
+# user.slice before a sleep: with insmod in it that takes the whole minute it waits, and a systemd before 257.8 (EL 10's
+# too) then leaves the user's sessions frozen after the resume. So it runs in system.slice.
+SCOPE=(); [ ! -d /run/systemd/system ] || SCOPE=(systemd-run --quiet --scope --collect --slice=system.slice --description="xnulinux: the hosted system")
 for try in 1 2 3; do
   # Linux's memory: the page cache out first, which is less to move
   if [ -z "$CARVE" ]; then sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory; fi
   T0=$(date +%s)
-  setsid nohup insmod "$XNU_KO" mode=3 cpus="$CPUS" ram_mb="$RAM_MB" ram_min_mb="${RAM_MIN_MB:-0}" balloon_mb="$START_WITHOUT" image=xnu/kc.bin trustcache=xnu/trustcache-mac.bin \
+  setsid nohup "${SCOPE[@]}" insmod "$XNU_KO" mode=3 cpus="$CPUS" ram_mb="$RAM_MB" ram_min_mb="${RAM_MIN_MB:-0}" balloon_mb="$START_WITHOUT" image=xnu/kc.bin trustcache=xnu/trustcache-mac.bin \
     disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
     input_in="$H/run/input" fb_dump="$FB" fb_dump_ms="$FB_MS" fb_max_width="${FB_MAX%x*}" fb_max_height="${FB_MAX#*x}" keystore="$H/run/keystore.bin" bootargs="\"$BOOTARGS\"" \
     serial="XN${ID:0:10}" ecid="0x${ID:10:12}" ecpus="$ECPUS" suspend="$SUSPEND" \
