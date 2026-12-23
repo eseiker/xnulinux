@@ -69,16 +69,18 @@ def moved():
 ADD = """
 ObjC.import('AppKit');
 const {width, height} = $.NSScreen.mainScreen.frame.size;
-for (const type of [$.kCGEventMouseMoved, $.kCGEventLeftMouseDown, $.kCGEventLeftMouseUp]) {
-    $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, type, {x: width * 0.974, y: height * 0.133}, 0));
-    delay(type === $.kCGEventMouseMoved ? 1.5 : 0.2);	// the row opens under the pointer
+for (let desktop = 0; desktop < 3; desktop++) {
+    for (const type of [$.kCGEventMouseMoved, $.kCGEventLeftMouseDown, $.kCGEventLeftMouseUp]) {
+        $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, type, {x: width * 0.974, y: height * 0.133}, 0));
+        delay(0.15);
+    }
+    delay(2);
 }
-delay(1);
 Application('System Events').keyCode(53);
-"""	# the + at the right end of Mission Control's row, and Escape
+"""	# the + at the right end of Mission Control's row, three times, for two desktops more at least; and Escape
 
 
-def add_desktop():
+def add_desktops():
     subprocess.run(['/System/Applications/Mission Control.app/Contents/MacOS/Mission Control'], check=True)
     time.sleep(2)	# its animation: nothing says when it is over
     subprocess.run(['osascript', '-l', 'JavaScript', '-e', ADD], check=True, stdout=subprocess.DEVNULL)
@@ -90,17 +92,10 @@ def main():
     tty.setraw(end)
     agent = subprocess.Popen([sys.argv[1], os.ttyname(end)])
     check('it says the desktops when it starts', until(lambda: spaces), 'nothing')
-    while spaces and spaces[1] < 3:
-        count = spaces[1]
-        add_desktop()
-        if not until(lambda: spaces[1] > count):
-            said = spaces
-            say('hello')
-            until(lambda: spaces != said, 2)
-            check('a desktop added in Mission Control is said', False, f'{said}, and when asked {spaces}')
-            break
-    else:
-        check('a desktop added in Mission Control is said', True)
+    add_desktops()
+    enough = until(lambda: spaces[1] >= 3)
+    check('desktops added in Mission Control are said', enough, spaces)
+    if enough:
         time.sleep(1)
         swipe(0.5)
         time.sleep(0.5)
