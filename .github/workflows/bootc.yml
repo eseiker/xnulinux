@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Setting the hosted system up on a Linux whose /usr is an image's (tools/asahi/xnulinux setup, tools/bootc), with podman's
-# containers, packages and compilers as they are: CentOS's, with the Hyperscale SIG's Asahi kernels. The host is a
+# Setting the hosted system up on a Linux whose /usr is an image's (tools/xnulinux setup, tools/bootc), with podman's
+# or docker's containers, packages and compilers as they are: CentOS's, with the Hyperscale SIG's Asahi kernels. The host is a
 # stand-in, Ubuntu's, whose command line says composefs and whose repositories are CentOS's: nothing is installed on it.
 name: bootc
 on:
   push:
-    paths: [.github/workflows/bootc.yml, tools/bootc/**, tools/dkms/source.sh, tools/dkms/Kbuild, tools/asahi/xnulinux, tools/asahi/build-gpu.sh, tools/asahi/host/modules.sh, tools/asahi/host/boot-once.sh, tools/dgx-spark/gpu/build-virglrenderer.sh, fki-ko/**, xnu-ko/**]
+    paths: [.github/workflows/bootc.yml, tools/bootc/**, tools/setup/**, tools/dkms/source.sh, tools/dkms/Kbuild, tools/xnulinux, tools/asahi/host/modules.sh, tools/asahi/host/boot-once.sh, tools/dgx-spark/gpu/build-virglrenderer.sh, fki-ko/**, xnu-ko/**]
   pull_request:
-    paths: [.github/workflows/bootc.yml, tools/bootc/**, tools/dkms/source.sh, tools/dkms/Kbuild, tools/asahi/xnulinux, tools/asahi/build-gpu.sh, tools/asahi/host/modules.sh, tools/asahi/host/boot-once.sh, tools/dgx-spark/gpu/build-virglrenderer.sh, fki-ko/**, xnu-ko/**]
+    paths: [.github/workflows/bootc.yml, tools/bootc/**, tools/setup/**, tools/dkms/source.sh, tools/dkms/Kbuild, tools/xnulinux, tools/asahi/host/modules.sh, tools/asahi/host/boot-once.sh, tools/dgx-spark/gpu/build-virglrenderer.sh, fki-ko/**, xnu-ko/**]
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -15,6 +15,10 @@ jobs:
   setup:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix: { engine: [podman, docker] }
+    name: ${{ matrix.engine }}
     env: { CMDLINE: /tmp/host/cmdline, HOST_ETC: /tmp/host/etc, DT: /tmp/host/dt, XNUVM: /tmp/xnuvm }
     steps:
       - uses: actions/checkout@v4
@@ -38,9 +42,12 @@ jobs:
           mkdir -p $XNUVM/host/fw/xnu; for f in mac.img mac.conf host/fw/xnu/kc.bin host/fw/xnu/trustcache-mac.bin; do echo stand-in > $XNUVM/$f; done
       - name: xnulinux setup, twice
         run: |
+          # (docker is what is taken where there is no podman)
+          if [ ${{ matrix.engine }} = docker ]; then sudo mv /usr/bin/podman /usr/bin/podman.away; fi
           export PATH=/tmp/host/bin:$PATH
-          tools/asahi/xnulinux setup
-          tools/asahi/xnulinux setup > /tmp/again; grep "are there" /tmp/again
+          tools/xnulinux setup
+          tools/xnulinux setup > /tmp/again; grep "are there" /tmp/again
+          [ -z "$(find $XNUVM tools ! -user "$(id -un)")" ]
       - name: What it left
         run: |
           export PATH=/tmp/host/bin:$PATH; K=$(uname -r)
@@ -62,7 +69,7 @@ jobs:
           [ "$(ls /var/lib/xnulinux/modules | wc -l)" = 2 ]
       - name: The boot entries, on a disk of their own, with CentOS's grubby
         run: |
-          podman run --rm quay.io/centos/centos:stream10 bash -c 'dnf install -y -q grubby >&2; cat /usr/libexec/grubby/grubby-bls 2>/dev/null || cat /usr/sbin/grubby' > /tmp/host/bin/grubby
+          ${{ matrix.engine }} run --rm quay.io/centos/centos:stream10 bash -c 'dnf install -y -q grubby >&2; cat /usr/libexec/grubby/grubby-bls 2>/dev/null || cat /usr/sbin/grubby' > /tmp/host/bin/grubby
           printf '#!/bin/bash\necho "$*" >> /tmp/host/bootctl.calls\n' > /tmp/host/bin/bootctl; chmod +x /tmp/host/bin/*
           mkdir -p /tmp/host/efivars /tmp/esp; printf '\6\0\0\0\177\0\0\0\0\0\0\0' > /tmp/host/efivars/LoaderFeatures-x
           X=$(printf 'ab%.0s' $(seq 64)); echo "root=UUID=x composefs=$X rw" > $CMDLINE

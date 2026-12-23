@@ -1,11 +1,12 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# tools/bootc/entries.sh, the kernel's arguments in the boot entries of a system whose /usr is an image's, with stand-ins for
-# grubby, the mounts and the two boot loaders' tools. The real grubby and a real partition: .github/workflows/bootc.yml.
+# tools/setup/entries.sh, the kernel's arguments in the boot entries of a system whose /usr is an image's or with
+# systemd-boot, and tools/setup/grub.sh, the same in GRUB's generated menu, with stand-ins for grubby, the mounts and the boot
+# loaders' tools. The real grubby and a real partition: .github/workflows/bootc.yml; a real GRUB: setup.yml.
 . "$(dirname "$0")/lib.sh"
 [ "$(uname -s)" = Linux ] || { echo "skipped: a Linux host's scripts"; exit 0; }
-sandbox_repo tools/bootc
-export T VAR=$T/var UNITS=$T/units ALWAYS=$T/always CMDLINE=$T/cmdline OSTREE=$T/none EFIVARS=$T/efivars RUN=$T/run
+sandbox_repo tools/setup
+export T VAR=$T/var UNITS=$T/units ALWAYS=$T/always CMDLINE=$T/cmdline OSTREE=$T/none EFIVARS=$T/efivars RUN=$T/run KERNEL_CMDLINE=$T/kernel-cmdline
 export BOOTS="$T/boot $T/sysroot/boot"
 mkdir -p "$UNITS" "$EFIVARS" "$RUN/composefs" "$T/boot" "$T/sysroot/boot/loader/entries" "$T/part/loader/entries"
 stub id <<< 'echo 0'
@@ -36,7 +37,7 @@ entries() {	# entries DIRECTORY: as bootc writes them
   printf 'title CentOS\nversion 2\nsort-key bootc-centos-0\nlinux /b/vmlinuz\ninitrd /b/initrd\noptions root=x composefs=%s rw\n' "$X" > "$1/loader/entries/bootc_centos-2-1.conf"
   printf 'title CentOS\nversion 1\nsort-key bootc-centos-1\nlinux /a/vmlinuz\ninitrd /a/initrd\noptions root=x composefs=%s rw\n' "$Y" > "$1/loader/entries/bootc_centos-1-0.conf"
 }
-run() { : > "$T/calls"; /bin/bash "$T/repo/tools/bootc/entries.sh" "$@" > "$T/out" 2>&1; }
+run() { : > "$T/calls"; /bin/bash "$T/repo/tools/setup/entries.sh" "$@" > "$T/out" 2>&1; }
 says() { grep -q -- "$1" "$T/out"; }
 systemd_boot() { printf '\6\0\0\0\177\0\0\0\0\0\0\0' > "$EFIVARS/LoaderFeatures-x"; }
 echo "root=x composefs=$X rw" > "$CMDLINE"
@@ -81,4 +82,62 @@ run_ostree always "$A"; s=$?; check 'ostree: by its own argument' eval '[ $s = 0
 systemd_boot; echo "root=x ro" > "$CMDLINE"; rm "$ALWAYS"
 for v in 7.3.4 7.2.1; do printf 'title A\nversion %s\nlinux /%s/linux\noptions root=x\n' $v+16k $v+16k > "$P/id-$v+16k.conf"; done
 run always "$A"; s=$?; check 'packages: the running kernel'"'"'s partition, every kernel and those to come' eval '[ $s = 0 ] && called "^grubby -b [^ ]* .*--update-kernel=ALL --args=$A$" && [ "$(grep -l " $A\$" "$P"/id-*.conf | wc -l)" = 2 ]'
+
+# ---- ... of a distribution without grubby (this machine's commands but for one of its own)
+rm "$T/bin/grubby" "$ALWAYS"; N=$T/nogrubby; mkdir "$N"; for f in /bin/* /usr/bin/* /usr/sbin/*; do case $f in */grubby) ;; *) ln -sf "$f" "$N/" ;; esac; done
+rung() { PATH=$T/bin:$N run "$@"; }
+rm "$P"/*; printf 'title Arch\nlinux /vmlinuz-linux\noptions root=x cma=64M\noptions quiet rw\n' > "$P/arch.conf"; before=$(cat "$P/arch.conf")
+echo 'root=x quiet' > "$KERNEL_CMDLINE"
+rung once "$A"; s=$?; check 'an entry without a version, and nothing that says it is the booted one: said' eval '[ $s != 0 ] && says "no boot entry"'
+{ printf '\6\0\0\0'; printf 'arch.conf\0' | sed 's/./&\x00/g'; } > "$EFIVARS/LoaderEntrySelected-x"
+rung once "$A"; s=$?; check '... systemd-boot says it: found, an argument of the same name replaced' eval '[ $s = 0 ] && grep -qx "options root=x $A" "$P/0-xnulinux.conf" && grep -qx "options quiet rw" "$P/0-xnulinux.conf" && [ "$(cat "$P/arch.conf")" = "$before" ]'
+rung always "$A"; s=$?; check '... always, for the kernels to come too' eval '[ $s = 0 ] && grep -qx "options root=x $A" "$P/arch.conf" && [ "$(cat "$KERNEL_CMDLINE")" = "root=x quiet $A" ]'
+rung remove; s=$?; check '... and taken away' eval '[ $s = 0 ] && [ "$(cat "$KERNEL_CMDLINE")" = "root=x quiet" ] && not grep -q nokaslr "$P/arch.conf"'
+
+# ---- GRUB's generated menu
+export DEFAULTS=$T/default-grub GRUBS="$T/none $T/grub"; mkdir "$T/grub"; C=$T/grub/custom.cfg
+echo 'BOOT_IMAGE=/boot/vmlinuz-6.17.0-9-generic root=UUID=x ro' > "$CMDLINE"
+printf 'GRUB_DEFAULT=0\nGRUB_CMDLINE_LINUX="console=tty1"' > "$DEFAULTS"; echo >> "$DEFAULTS"; before=$(cat "$DEFAULTS")
+cat > "$T/menu" <<'EOF'
+if [ "${next_entry}" ] ; then
+   set default="${next_entry}"
+fi
+menuentry 'Ubuntu' --class ubuntu $menuentry_id_option 'simple' {
+	load_video
+	if [ x$grub_platform = xxen ]; then insmod xzio; fi
+	linux	/boot/vmlinuz-6.18.0-1-generic root=UUID=x ro CMDLINE
+	initrd	/boot/initrd.img-6.18.0-1-generic
+}
+submenu 'Advanced options for Ubuntu' {
+	menuentry 'Ubuntu, with Linux 6.17.0-9-generic' {
+		insmod gzio
+		linux	/boot/vmlinuz-6.17.0-9-generic root=UUID=x ro CMDLINE
+		initrd	/boot/initrd.img-6.17.0-9-generic
+	}
+	menuentry 'Ubuntu, with Linux 6.17.0-9-generic (recovery mode)' {
+		linux	/boot/vmlinuz-6.17.0-9-generic root=UUID=x ro recovery CMDLINE
+	}
+}
+if [ -f  ${config_directory}/custom.cfg ]; then
+  source ${config_directory}/custom.cfg
+fi
+EOF
+stub update-grub <<'EOF'
+[ ! -e "$T/broken" ] || exit 1
+c=$(. "$DEFAULTS"; echo "$GRUB_CMDLINE_LINUX"); sed "s|CMDLINE|$c|" "$T/menu" > "$T/grub/grub.cfg"
+EOF
+stub findmnt <<< 'case $2 in FSTYPE) cat "$T/fstype" ;; *) echo /dev/p1 ;; esac'; stub lsblk <<< 'echo part; echo disk'; echo ext4 > "$T/fstype"
+update-grub
+grub() { : > "$T/calls"; /bin/bash "$T/repo/tools/setup/grub.sh" "$@" > "$T/out" 2>&1; }
+echo "# mine" > "$C"; grub once "$A"; s=$?
+check 'GRUB: the running kernel'"'"'s own entry with the arguments, not its rescue one' eval '[ $s = 0 ] && grep -q "vmlinuz-6.17.0-9-generic root=UUID=x ro console=tty1 $A$" "$C" && not grep -qE "recovery|6.18" "$C" && grep -q "initrd.img-6.17.0-9" "$C" && [ "$(grep -c "^}" "$C")" = 1 ]'
+check '... for the next boot only' called "^grub2-editenv $T/grub/grubenv set next_entry=xnulinux$"
+grub once "$A"; check '... once, however often' [ "$(grep -c menuentry "$C")" = 1 ]
+echo btrfs > "$T/fstype"; grub once "$A"; s=$?; echo ext4 > "$T/fstype"
+check '... where GRUB cannot write: to be picked in the menu' eval '[ $s = 0 ] && says "pick it in the menu" && not called " set next_entry"'
+grub always "$A"; s=$?; check '... always: every kernel, by /etc/default/grub' eval '[ $s = 0 ] && [ "$(grep -c "console=tty1 $A$" "$T/grub/grub.cfg")" = 3 ] && [ "$(cat "$C")" = "# mine" ]'
+grub always "cma=9G nokaslr"; check '... another size: in place of the one before' eval 'grep -q "tty1 cma=9G nokaslr$" "$T/grub/grub.cfg" && not grep -q "$A" "$T/grub/grub.cfg"'
+grub remove; s=$?; check '... and taken away again' eval '[ $s = 0 ] && [ "$(cat "$DEFAULTS")" = "$before" ] && not grep -q nokaslr "$T/grub/grub.cfg"'
+: > "$T/broken"; grub always "$A"; s=$?; check 'a menu that is not generated: said, and nothing left' eval '[ $s != 0 ] && says "is as it was" && [ "$(cat "$DEFAULTS")" = "$before" ]'
+echo "BOOT_IMAGE=/other root=x" > "$CMDLINE"; grub once "$A"; s=$?; check 'a kernel that is in no entry: said' eval '[ $s != 0 ] && says "no entry in" && [ "$(cat "$C")" = "# mine" ]'
 finish

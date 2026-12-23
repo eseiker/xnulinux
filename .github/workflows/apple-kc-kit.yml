@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # The kernel kits of a release (scripts/apple-kc/package.sh), as artifacts of the run: release.yml publishes them, and a
-# branch that changes the kernel has its own to try (tools/asahi/xnulinux setup --kit FILE). Nothing of Apple's is in one:
+# branch that changes the kernel has its own to try (tools/xnulinux setup --kit FILE). Nothing of Apple's is in one:
 # scripts/check-release-archive.py is what looks.
 name: apple-kc-kit
 "on":

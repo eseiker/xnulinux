@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# On the Asahi host itself, as root, from the run's directory (README.md, "The run's directory": this script is linked
+# On the host itself, a Mac under Asahi Linux or another arm64 Linux, as root, from the run's directory (README.md, "The run's directory": this script is linked
 # there beside fw/ and drm/): load the two modules and start the hosted macOS on ../mac.img (its volumes' UUIDs in
 # ../mac.conf). The modules are DKMS's (tools/dkms/install.sh), or fki.ko and xnu.ko in that directory where they are built
 # for this kernel (modules.sh). Nothing is loaded at boot: the collection is read from that directory's fw/ through the
@@ -9,14 +9,14 @@
 #   XNU's CPU gives its Linux CPU back while it is idle, or preempted in user code, and at least every 2 ms in its
 #   kernel (docs/smp.md), so the host keeps what the hosted system does not use. CPU_LIST=6,7 CPUS=2: two cores only
 #   RESERVE_MB (on a cma= boot, what fki.ko has reserved since the boot, else the area less 256 MiB: 5888 of cma=6G; 0: none)
-#   RAM_MB on a cma= boot: the reservation less 250 MiB or so, and no more than half of the Mac's memory: it is all taken
+#   RAM_MB on a cma= boot: the reservation less 250 MiB or so, and no more than half of the machine's memory: it is all taken
 #              out of Linux's hands when the hosted system starts, and lent back from there (BALLOON). More by hand
 #   RAM_MIN_MB (4096, or RAM_MB where that is less) with a reservation: Linux has that memory until now, and where it has
 #              pages there that cannot be moved, the hosted system starts with the largest piece, down to this much
 #   DISK (../mac.img): the disk elsewhere, e.g. on a drive whose filesystem cannot hold this directory's links
 #   GPU (auto where drm/xnudrmd and a render node are there; off: the hosted system renders on its CPUs) the GPU
 #              bridge: drm/xnudrmd on the host's render node
-#   MODEL, SOC_NAME, PRODUCT_NAME (this Mac's, identity.sh) what the hosted system takes itself for.
+#   MODEL, SOC_NAME, PRODUCT_NAME (this Mac's, identity.sh; a virtual Mac elsewhere) what the hosted system takes itself for.
 #              MODEL=VirtualMac2,1 SOC_NAME="Apple Virtual" PRODUCT_NAME=xnulinux NOTCH=0: a virtual Mac
 #   NOTCH (identity.sh: the panel's mode, 3024x1964, where Linux shows it with its notch, else 0) the hosted system's
 #              screen is that panel, from its boot on and at twice the density; 0: a plain rectangle of any mode

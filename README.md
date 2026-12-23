@@ -144,6 +144,8 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    host (such as a DGX Spark), set the carve-out (`mem=`, `carve_base=`, `carve_mb=`) to fit the machine's physical
    memory layout; its GPU needs virglrenderer installed before `xnudrmd` is built (`tools/dgx-spark/README.md`), or
    `GPU=off`.
+   Instead of these scripts and the next step's service, `tools/xnulinux` sets a Linux desktop up with one command and gives
+   the hosted system's memory back to Linux while it is not used (`tools/setup/README.md`).
 5. `scripts/install-service.sh` (on the arm64 Linux host): runs it as `xnulinux.service`, configured in
    `/etc/xnulinux.conf` (CPUs, memory, disk, GPU). On the Mac, `scripts/install-krun-agent.sh` keeps the VM itself
    running.

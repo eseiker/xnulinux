@@ -5,10 +5,10 @@
 # the image brings another, for that one at its first boot, by a systemd unit (xnulinux-modules.service).
 #   install.sh          this checkout's modules. Again after `git pull`: a changed source replaces the one before it, the
 #                       same one is left alone
-#   install.sh build    the unit's: the modules of the source in /var/lib/xnulinux, for the running kernel
+#   install.sh build    the unit's, from there: the modules of the source in /var/lib/xnulinux, for the running kernel
 #   install.sh remove   all of it
-# The compiler and the kernel's headers are the image's where it has them, else a container's (container.sh; the headers are
-# the distribution's kernel-devel package). KDIR: the headers' directory, for a kernel no repository has any more.
+# The compiler and the kernel's headers are the image's where it has them, else a container's (tools/setup/distro.sh; the
+# headers are the package of the distribution that has them). KDIR: the headers' directory, for a kernel no repository has any more.
 # xnu.ko is built on the machine that loads it and not handed on (docs/hosted-service.md), so it is not to go into an image.
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd)
@@ -18,8 +18,7 @@ UNIT=xnulinux-modules.service
 K=$(uname -r)
 
 build() {	# from $VAR/src, whose version is $VAR/src/version
-  local V kdir=${KDIR:-$MODULES/$K/build} out=$VAR/modules/$K devel m
-  local tools="gcc make diffutils findutils elfutils-libs"	# (elfutils: what the headers' own programs are linked with)
+  local V kdir=${KDIR:-$MODULES/$K/build} out=$VAR/modules/$K m
   V=$(cat "$VAR/src/version")
   if [ "$(cat "$out/version" 2>/dev/null)" = "$V" ]; then echo "$K: fki.ko and xnu.ko are there ($V)"; return; fi
   [ -z "${KDIR:-}" ] || [ -e "$KDIR/Makefile" ] || { echo "KDIR=$KDIR: no kernel headers there" >&2; return 1; }
@@ -29,11 +28,12 @@ build() {	# from $VAR/src, whose version is $VAR/src/version
   if [ -e "$kdir/Makefile" ]; then
     kdir=$(readlink -f "$kdir")
     if command -v gcc > /dev/null && command -v make > /dev/null; then make -s -C "$kdir" M="$W" modules
-    else in_container -v "$W:$W" -v "$kdir:$kdir:ro" -- "$tools" "make -s -C '$kdir' M='$W' modules"; fi
+    else in_container -v "$W:$W" -v "$kdir:$kdir:ro" -- modules "" "make -s -C '$kdir' M='$W' modules"; fi
   else
-    case $K in *+*) devel=kernel-${K##*+}-devel-${K%+*} ;; *) devel=kernel-devel-$K ;; esac
-    in_container -v "$W:$W" -- "$tools $devel" "make -s -C '/usr/src/kernels/$K' M='$W' modules" ||
-      { echo "not built. Where it is $devel that no repository has: unpack that package, and KDIR=.../usr/src/kernels/$K" >&2; return 1; }
+    # (the modules' directory with its link to them comes with the headers on some distributions, on others with the kernel)
+    in_container -v "$W:$W" -- modules "$K" "for k in /usr/src/kernels/$K /usr/src/linux-headers-$K /lib/modules/$K/build; do
+        [ ! -e \$k/Makefile ] || exec make -s -C \$k M='$W' modules; done; echo 'no headers of $K' >&2; exit 1" ||
+      { echo "not built. Where it is the headers ($(headers "$(family)" "$K" | head -1)) that no repository has: unpack that package, and KDIR= their directory in it" >&2; return 1; }
   fi
   rm -rf "${out:?}.new"; mkdir -p "$out.new"
   for m in fki xnu; do
@@ -49,7 +49,7 @@ build() {	# from $VAR/src, whose version is $VAR/src/version
 
 case ${1:-} in
   "")
-    . "$D/../dkms/source.sh"; . "$D/container.sh"
+    . "$D/../dkms/source.sh"; . "$D/../setup/distro.sh"
     mkdir -p "$VAR"; S=$(mktemp -d "$VAR/src.XXXXXX"); trap 'rm -rf "${S:?}"' EXIT
     module_source "$D/../.." "$S"; echo "$V" > "$S/version"; chmod -R u=rwX,go=rX "$S"
     if [ "$(cat "$VAR/src/version" 2>/dev/null)" != "$V" ]; then
@@ -64,13 +64,13 @@ case ${1:-} in
     rm -rf "${VAR:?}/src.before"
     # another kernel's of the source before: built again when that kernel boots
     for d in "$VAR"/modules/*/; do [ "$(cat "$d/version" 2>/dev/null)" = "$V" ] || rm -rf "${d:?}"; done
-    install -m 755 "$D/install.sh" "$VAR/install.sh"; install -m 644 "$D/container.sh" "$VAR/container.sh"
+    install -m 755 "$D/install.sh" "$VAR/install.sh"; install -m 644 "$D/../setup/distro.sh" "$VAR/distro.sh"
     cat > "$UNITS/$UNIT" <<EOF
 [Unit]
 Description=xnulinux: fki.ko and xnu.ko for a kernel that has none yet
 ConditionPathExists=!$VAR/modules/%v/version
 Wants=network-online.target
-After=network-online.target
+After=network-online.target docker.service
 
 [Service]
 Type=oneshot
@@ -81,9 +81,9 @@ TimeoutStartSec=30min
 WantedBy=multi-user.target
 EOF
     systemctl daemon-reload; systemctl enable -q "$UNIT" ;;
-  build) . "$D/container.sh"; build ;;
+  build) . "$D/distro.sh"; build ;;
   remove)
     if [ -e "$UNITS/$UNIT" ]; then systemctl disable -q "$UNIT"; rm -f "${UNITS:?}/${UNIT:?}"; systemctl daemon-reload; fi
-    rm -rf "${VAR:?}/src" "${VAR:?}/modules" "${VAR:?}/install.sh" "${VAR:?}/container.sh"; echo "removed: fki.ko, xnu.ko and their source in $VAR" ;;
+    rm -rf "${VAR:?}/src" "${VAR:?}/modules" "${VAR:?}/install.sh" "${VAR:?}/distro.sh"; echo "removed: fki.ko, xnu.ko and their source in $VAR" ;;
   *) echo "usage: $0 [build|remove]" >&2; exit 2 ;;
 esac

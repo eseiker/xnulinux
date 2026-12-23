@@ -1,13 +1,15 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Setting up the hosted system on an Asahi host, with stand-ins for the host (dnf, rpm, the modules' installer, the linker,
-# make): tools/asahi/xnulinux setup from what tools/asahi/mac/prepare.sh made, tools/asahi/host/boot-once.sh's memory area
+# Setting up the hosted system on a host, with stand-ins for the host (dnf, rpm, the modules' installer, the linker,
+# make): tools/xnulinux setup from what tools/asahi/mac/prepare.sh made, tools/asahi/host/boot-once.sh's memory area
 # and boot entry, and which modules tools/asahi/host/modules.sh takes.
 . "$(dirname "$0")/lib.sh"
 [ "$(uname -s)" = Linux ] || { echo "skipped: a Linux host's scripts (GNU tar and df)"; exit 0; }
-sandbox_repo tools/asahi tools/dkms tools/bootc xnu-patches/include
-P=$T/repo; X=$P/tools/asahi/xnulinux; export XNUVM=$T/xnuvm DT=$T/dt CMDLINE=$T/cmdline OSTREE=$T/none VARMOD=$T/varmod EFIVARS=$T/efivars; H=$XNUVM/host
-mkdir -p "$DT" "$T/usr"; echo "root=x ro" > "$CMDLINE"; printf 'apple,j414s\0apple,t6020\0' > "$DT/compatible"
+sandbox_repo tools/asahi tools/xnulinux tools/setup tools/dkms tools/bootc xnu-patches/include
+P=$T/repo; X=$P/tools/xnulinux; export XNUVM=$T/xnuvm DT=$T/dt CMDLINE=$T/cmdline OSTREE=$T/none VARMOD=$T/varmod EFIVARS=$T/efivars HOST_ETC=$T/etc CPUINFO=$T/cpuinfo MODULES=$T/modules GRUBS=$T/grub; H=$XNUVM/host
+mkdir -p "$DT" "$T/usr" "$HOST_ETC/yum.repos.d"; echo "Features : fp asimd paca pacg" > "$CPUINFO"
+os() { printf "%s\n" "$@" > "$HOST_ETC/os-release"; }; os ID=centos 'ID_LIKE="rhel fedora"' VERSION_ID=10
+ echo "root=x ro" > "$CMDLINE"; printf 'apple,j414s\0apple,t6020\0' > "$DT/compatible"
 echo 7.3.4+16k > "$T/kernel"; echo "7.3.4+16k 7.4.1+16k" > "$T/dkms-has"
 stub uname <<'EOF'
 case $1 in -r) cat "$T/kernel" ;; -m) echo aarch64 ;; -s) echo Linux ;; esac
@@ -21,7 +23,7 @@ stub sudo <<'EOF'
 case $1 in ln|--preserve-env*) ;; *) exec env "$@" ;; esac
 EOF
 stub rpm <<'EOF'
-case $1 in -qf) echo kernel-16k-core-7.3.4-0.hs100.el10.aarch64 ;; -q) exit 1 ;; esac
+exit 1
 EOF
 stub dnf <<< ':'
 stub pkg-config <<< ':'
@@ -38,7 +40,7 @@ esac
 EOF
 echo 'echo "dkms-install" >> "$T/calls"' > "$P/tools/dkms/install.sh"
 echo 'echo "link $1" >> "$T/calls"; echo "kc of $(cat "$2")" > "$3"' > "$P/scripts/apple-kc/link.sh"
-mkdir -p "$P/tools/dgx-spark/gpu"; echo 'echo "virgl $PREFIX" >> "$T/calls"' > "$P/tools/dgx-spark/gpu/build-virglrenderer.sh"
+mkdir -p "$P/tools/dgx-spark/gpu"; echo 'echo "virgl $PREFIX" >> "$T/calls"; mkdir -p "$PREFIX/lib"; : > "$PREFIX/lib/libvirglrenderer.so"' > "$P/tools/dgx-spark/gpu/build-virglrenderer.sh"
 export T
 ABI=$(awk '$2 == "LINUX64_ABI_VERSION" { print $3 }' "$P/xnu-patches/include/linux64_abi.h")
 kit() { mkdir -p "$T/kit-$1"; printf '{"page_size": %s, "linux64_abi": %s}' "$2" "$3" > "$T/kit-$1/kit.json"; }
@@ -65,7 +67,7 @@ setup --kit "$T/kit-16k"; s=$?
 check 'run again with the right kit, it goes on' [ $s = 0 ]
 check '... the disk as it was, with its holes' eval 'cmp "$T/d/mac.img" "$XNUVM/mac.img" && [ "$(du -k "$XNUVM/mac.img" | cut -f1)" -lt 9000 ]'
 check '... the trust cache and the collection where run.sh reads them' eval '[ "$(cat "$H/fw/xnu/trustcache-mac.bin")" = trust ] && [ "$(cat "$H/fw/xnu/kc.bin")" = "kc of apple" ]'
-check '... the headers of the running kernel, and DKMS, asked of dnf' called '^dnf install -y kernel-16k-devel-7.3.4-0.hs100.el10.aarch64 dkms gcc '
+check '... the headers of the running kernel, and DKMS, asked of dnf' called '^dnf install -y kernel-16k-devel-7.3.4 dkms gcc '
 check '... the modules through DKMS, the scripts linked' eval 'called "^dkms-install$" && [ "$(readlink "$H/run.sh")" = "$P/tools/asahi/host/run.sh" ]'
 echo mine > "$H/fw/xnu/kc.bin"; echo files >> "$XNUVM/mac.img"; before=$(cksum < "$XNUVM/mac.img")
 setup; s=$?
@@ -174,8 +176,8 @@ ARGS="mem=6G nokaslr" /bin/bash "$B" always > "$T/out" 2>&1; s=$?
 check 'mem= in place of cma=: no fki.ko at boot' eval '[ $s = 0 ] && [ ! -e "$UNIT" ]'
 rm "$ALWAYS"
 
-# ... on a bootc system: tools/bootc/entries.sh's (bootc-entries.test.sh)
-echo 'echo "entries $*" >> "$T/calls"' > "$P/tools/bootc/entries.sh"; echo "composefs=abc rw" > "$CMDLINE"
+# ... on a bootc system: tools/setup/entries.sh's (boot-entries.test.sh)
+echo 'echo "entries $*" >> "$T/calls"' > "$P/tools/setup/entries.sh"; echo "composefs=abc rw" > "$CMDLINE"
 mkdir -p "$VARMOD/7.3.4+16k"; : > "$VARMOD/7.3.4+16k/fki.ko"
 boot() { : > "$T/calls"; /bin/bash "$B" "$@" > "$T/out" 2>&1; }
 boot; s=$?; check 'a bootc system: its entries, wherever they are' eval '[ $s = 0 ] && called "^entries once cma=23G@0x10180000000 nokaslr$" && not called "^grub"'
@@ -185,19 +187,57 @@ echo "root=x ro" > "$CMDLINE"; mkdir "$EFIVARS"; printf '\6\0\0\0\177\0\0\0\0\0\
 boot always; check 'systemd-boot, on a system of packages: the same way' called '^entries always cma=23G@0x10180000000 nokaslr$'
 rm -r "$EFIVARS"; echo "composefs=abc rw" > "$CMDLINE"
 
+# ... on a machine that is no Mac
+printf 'nvidia,dgx\0' > "$DT/compatible"; iomem 40000000-43fffffff; args
+check 'the area on another machine: where Linux finds the room, above 4 GiB' [ "$(cat "$T/out")" = 'cma=11G@0x100000000-0x440000000 nokaslr' ]
+iomem 40000000-1ffffffff 210000000-2ffffffff 310000000-43fffffff; args; s=$?
+check '... no 6 GiB in one piece: refused' eval '[ $s != 0 ] && says "in one piece above 4 GiB"'
+iomem 40000000-43fffffff; echo "BOOT_IMAGE=/vmlinuz root=x ro" > "$CMDLINE"; rm "$T/bin/grubby"; echo 'echo "grub $*" >> "$T/calls"' > "$P/tools/setup/grub.sh"
+NOGRUBBY=$T/nogrubby; mkdir "$NOGRUBBY"; for f in /bin/* /usr/bin/* /usr/sbin/*; do case $f in */grubby) ;; *) ln -sf "$f" "$NOGRUBBY/" ;; esac; done
+PATH=$T/bin:$NOGRUBBY boot; s=$?
+check 'a boot loader that is not known: what to add to the command line' eval '[ $s != 0 ] && says "by hand: cma=11G@0x100000000-0x440000000 nokaslr"'
+mkdir "$GRUBS"; : > "$GRUBS/grub.cfg"; PATH=$T/bin:$NOGRUBBY boot; s=$?
+check 'the GRUB of a distribution without grubby: its own way' eval '[ $s = 0 ] && called "^grub once cma=11G@0x100000000-0x440000000 nokaslr$" && grep -q "reserve_mb=11008$" "$UNIT"'
+PATH=$T/bin:$NOGRUBBY boot remove; check '... and taken away again' eval 'called "^grub remove$" && [ ! -e "$UNIT" ]'
+echo 'ExecStart=/usr/sbin/insmod fki.ko carve_base=0x200000000 carve_mb=8156' > "$UNIT"; PATH=$T/bin:$NOGRUBBY boot; s=$?
+check 'a machine scripts/vm-install-fki-service.sh has set up: left as it is' eval '[ $s != 0 ] && says "vm-install-fki-service.sh" && not called "^grub"'
+rm "$UNIT"; printf 'apple,j414s\0apple,t6020\0' > "$DT/compatible"; echo "composefs=abc rw" > "$CMDLINE"
+
 # ---- setup there: nothing is installed, and what compiles is a container
-mkdir -p "$T/etc/yum.repos.d"; export HOST_ETC=$T/etc HOME=$T/home; echo 'ID=centos VERSION_ID=10' > "$HOST_ETC/os-release"
+export HOME=$T/home
 echo 'echo "bootc-install $KDIR" >> "$T/calls"' > "$P/tools/bootc/install.sh"
 stub modinfo <<< 'exit 1'; stub test <<< 'exit 1'
-# (this machine's commands but for podman)
-mkdir "$T/tools"; for f in /bin/* /usr/bin/*; do case $f in */podman) ;; *) ln -sf "$f" "$T/tools/" ;; esac; done
+# (this machine's commands but for podman and docker)
+mkdir "$T/tools"; for f in /bin/* /usr/bin/*; do case $f in */podman|*/docker) ;; *) ln -sf "$f" "$T/tools/" ;; esac; done
 PATH=$T/bin:$T/tools setup; s=$?
-check 'setup on an image without podman: says so' eval '[ $s != 0 ] && says "image lacks .*podman"'
+check 'setup on an image without podman and docker: says so' eval '[ $s != 0 ] && says "needs podman or docker"'
+stub docker <<< '[ "$1" != info ] || echo "[name=seccomp]"'; stub id <<< 'case $1 in -u) echo 1000 ;; -g) echo 1001 ;; esac'
+PATH=$T/bin:$T/tools setup; s=$?
+check '... with docker alone: that, and what it makes is the user'"'"'s' eval '[ $s = 0 ] && called "^docker run .*quay.io/centos/centos:stream10 " && called " 1000:1001$"'
+stub docker <<< '[ "$1" != info ] || echo "[name=seccomp name=rootless]"'; PATH=$T/bin:$T/tools setup
+check '... whose daemon is the user'"'"'s own: as podman' eval 'called "^docker run " && not called "1000:1001"'
+stub id <<< 'echo 0'
 stub podman <<< ':'
 KDIR=$T/k16 setup; s=$?
 check 'setup on an image: no dnf, no DKMS, the modules through tools/bootc' eval '[ $s = 0 ] && not called "^dnf|^dkms-install" && called "^bootc-install $T/k16$"'
-check '... the GPU bridge in a container of the same distribution' eval 'called "^podman run .*-v $XNUVM:$XNUVM -v $P:$P .*quay.io/centos/centos:stream10 " && called "libepoxy-devel .*/build-gpu.sh"'
+check '... the GPU bridge in a container of the same distribution' eval 'called "^podman run .*-v $XNUVM:$XNUVM -v $P:$P .*quay.io/centos/centos:stream10 " && called " gpu  bash .*/build-gpu.sh"'
 check '... the command in the user'"'"'s directory where /usr/local is read-only' [ "$(readlink "$HOME/.local/bin/xnulinux")" = "$X" ]
 stub ldd <<< 'echo "	libepoxy.so.0 => not found"'; setup; s=$?
 check '... a library the image lacks is named' eval '[ $s != 0 ] && says "libepoxy.so.0"'
+# ---- setup on other distributions, with packages
+echo "root=x ro" > "$CMDLINE"; stub ldd <<< ':'; stub getconf <<< 'echo 4096'; echo 6.17.0-9-generic > "$T/kernel"
+stub dpkg-query <<'EOF'
+case $3 in *db:*) [ "$4" != make ] || echo installed ;; *) echo "linux-image-6.17.0-9-generic "; echo "linux-image-generic linux-image-6.17.0-9-generic, linux-firmware" ;; esac
+EOF
+stub apt-get <<< ':'; stub zypper <<< ':'
+stub pacman <<< 'case $1 in -Qqo) echo linux-asahi ;; -T) exit 1 ;; esac'
+os ID=ubuntu ID_LIKE=debian 'VERSION_ID="24.04"'; setup --kit "$T/kit-4k"; s=$?
+check 'Ubuntu, 4K pages: a kit for those, and apt' eval '[ $s = 0 ] && called "^link $T/kit-4k$" && called "^apt-get install -y -qq linux-headers-6.17.0-9-generic linux-headers-generic dkms gcc g.. patch .*gir1.2-gtk-4.0$"'
+setup --kit "$T/kit-16k"; s=$?; check '... and one for 16K pages refused' eval '[ $s != 0 ] && says "16384 bytes, not 4096"'
+os ID=arch; setup; s=$?; check 'Arch: pacman, the headers of the package the kernel is from' eval '[ $s = 0 ] && called "^pacman -S --needed --noconfirm linux-asahi-headers dkms gcc "'
+echo 6.17.0-1-default > "$T/kernel"; os ID=opensuse-tumbleweed 'ID_LIKE="opensuse suse"'; setup; s=$?
+check 'openSUSE: zypper' eval '[ $s = 0 ] && called "^zypper --non-interactive install kernel-default-devel dkms gcc "'
+os ID=gentoo; stub dkms <<< ':'; stub pkg-config <<< '[ "$2" != gbm ]'; setup; s=$?
+check 'another: what is missing, by name' eval '[ $s != 0 ] && says "does not know.*development files of gbm.*headers of the kernel 6.17.0-1-default" && not says "files of libdrm"'
+echo "Features : fp asimd" > "$CPUINFO"; setup; s=$?; check 'a CPU without pointer authentication: refused' eval '[ $s != 0 ] && says FEAT_PAuth'
 finish

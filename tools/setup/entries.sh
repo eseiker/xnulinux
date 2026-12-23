@@ -9,15 +9,16 @@
 #                            entry's options into the new one
 #   entries.sh done          the unit's: the entry of `once` away
 #   entries.sh remove        that and what `always` wrote
-# grubby writes the entries, wherever they are: this finds the directory. (`bootc loader-entries` is for ostree only.) A
-# unified kernel image has its arguments inside, and no entry this could write them in.
+# grubby writes the entries, wherever they are: this finds the directory. (`bootc loader-entries` is for ostree only.) On a
+# distribution without grubby (Debian's, Arch's) this writes them itself, as grubby does. A unified kernel image has its
+# arguments inside, and no entry this could write them in.
 set -euo pipefail
-D=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); . "$D/container.sh"
+D=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); . "$D/distro.sh"
 VAR=${VAR:-/var/lib/xnulinux/boot} UNITS=${UNITS:-/etc/systemd/system} ALWAYS=${ALWAYS:-/etc/xnulinux-boot-args}	# (others: tests/scripts)
-BOOTS=${BOOTS:-/boot /sysroot/boot /efi /boot/efi} RUN=${RUN:-/run}
+BOOTS=${BOOTS:-/boot /sysroot/boot /efi /boot/efi} RUN=${RUN:-/run} KERNEL_CMDLINE=${KERNEL_CMDLINE:-/etc/kernel/cmdline}
 NAME=0-xnulinux TITLE="xnulinux, this boot only" UNIT=xnulinux-boot-once.service
 [ "$(id -u)" = 0 ] || { echo "as root: sudo bash $0 $*" >&2; exit 1; }
-for c in grubby lsblk findmnt; do type -P $c > /dev/null || { echo "this system lacks $c" >&2; exit 1; }; done
+for c in lsblk findmnt; do type -P $c > /dev/null || { echo "this system lacks $c" >&2; exit 1; }; done
 # the boot partition is often mounted read-only, or not at all: what is mounted here is seen by nothing else, and gone at the end
 [ -n "${ENTRIES_NS:-}" ] || exec env ENTRIES_NS=1 unshare -m bash "$0" "$@"
 
@@ -25,7 +26,12 @@ for c in grubby lsblk findmnt; do type -P $c > /dev/null || { echo "this system 
 word() { tr ' ' '\n' < "$CMDLINE" | grep -E "$1" | head -1; }
 BOOTED=$(word '^ostree=') || true
 [ -n "$BOOTED" ] || BOOTED=$(word '^composefs(\.digest)?=' | grep -oE '[0-9a-f]{64,128}') || BOOTED=$(uname -r)
-booted_in() { grep -lF -- "$BOOTED" "$1"/loader/entries/*.conf 2>/dev/null | grep -v "/$NAME.conf\$" | head -1; }
+# (Arch's entries name no version: systemd-boot says which one it booted, in UTF-16 after the variable's attributes)
+SELECTED=$(cat "$EFIVARS"/LoaderEntrySelected-* 2>/dev/null | tail -c +5 | tr -d '\0') || true
+booted_in() {
+  { grep -lF -- "$BOOTED" "$1"/loader/entries/*.conf 2>/dev/null; [ -z "$SELECTED" ] || ls "$1/loader/entries/$SELECTED" 2>/dev/null; } |
+    grep -v "/$NAME.conf\$" | head -1
+}
 
 find_boot() {	# BOOT: the directory with loader/entries, writable; ENTRY: the booted one's file
   local d part at
@@ -41,17 +47,37 @@ find_boot() {	# BOOT: the directory with loader/entries, writable; ENTRY: the bo
   fi
   [ -n "$ENTRY" ] || { echo "no boot entry of the booted system ($BOOTED) in $BOOTS or on a boot partition" >&2; exit 1; }
   [ -w "$BOOT/loader/entries" ] || mount -o remount,rw "$(findmnt -no TARGET -T "$BOOT")"
+  GRUB=grub2; [ ! -d "$BOOT/grub" ] || [ -d "$BOOT/grub2" ] || GRUB=grub
   grep -q '^options[[:space:]]' "$ENTRY" || { echo "$ENTRY has no options: a unified kernel image, whose arguments are inside it. They have to go into the image: ${ARGS:-}" >&2; exit 1; }
 }
 
+by_hand() {	# by_hand FILE GRUBBY'S-OPTION: the file's options line (or, in /etc/kernel/cmdline, the only one)
+  awk -v args="${2#*=}" -v add="$([[ $2 != --args=* ]] || echo 1)" '
+    BEGIN { n = split(args, a, " "); for (i = 1; i <= n; i++) { whole[a[i]]; sub("=.*", "", a[i]); name[a[i]] } }
+    FILENAME ~ /\.conf$/ && $1 != "options" { print; next }
+    { line = ""
+      for (i = 1; i <= NF; i++) { k = $i; sub("=.*", "", k); if (!($i in whole) && !(add && k in name)) line = line (line == "" ? "" : " ") $i }
+      print line (add && !done++ ? " " args : "") }' "$1" > "$1.new"
+  cat "$1.new" > "$1"; rm -f "$1.new"
+}
+
 options() {	# options KERNEL GRUBBY'S-OPTION...: grubby's --update-kernel, whose status is 0 whatever happens (what it says of a
-  local said	# GRUB that is not there is shown only where the entries did not come out right)
-  said=$(grubby -b "$BOOT/loader/entries" --env="$BOOT/grub2/grubenv" --update-kernel="$@" 2>&1) || true
+  local said f	# GRUB that is not there is shown only where the entries did not come out right)
+  if ! type -P grubby > /dev/null; then
+    case $1 in
+      TITLE=*) by_hand "$BOOT/loader/entries/$NAME.conf" "$2" ;;
+      ALL) for f in "$BOOT"/loader/entries/*.conf; do by_hand "$f" "$2"; done
+        # (what the entries of kernels installed later are made with; without that file, it is this boot's own)
+        if ! image_host && [ -e "$KERNEL_CMDLINE" ]; then by_hand "$KERNEL_CMDLINE" "$2"; fi ;;
+    esac
+    sync -f "$BOOT/loader/entries"; return
+  fi
+  said=$(grubby -b "$BOOT/loader/entries" --env="$BOOT/$GRUB/grubenv" --update-kernel="$@" 2>&1) || true
   sync -f "$BOOT/loader/entries"; echo "$said"
 }
 every() {	# every GRUBBY'S-OPTION: every entry's. (ALL is that and /etc/kernel/cmdline, for the kernels of packages to come)
   local i=0 f
-  if ! image_host; then options ALL "$1"; return; fi
+  if ! image_host || ! type -P grubby > /dev/null; then options ALL "$1"; return; fi
   for f in "$BOOT"/loader/entries/*.conf; do options $((i++)) "$1"; done
 }
 has() { [ "$(sed -nE 's/^options[[:space:]]//p' "$1" | tr ' ' '\n' | grep -cxF -f <(tr ' ' '\n' <<< "$2"))" -ge "$(wc -w <<< "$2")" ]; }	# has FILE ARGS
@@ -63,8 +89,8 @@ settled() {	# an update that waits for the shutdown writes the entries again the
 
 oneshot() {	# oneshot ID, or "": the next boot's entry. Status 1: the boot loader takes none
   if one_shot_loader; then bootctl set-oneshot "${1:+$1.conf}"
-  elif grep -qs next_entry "$BOOT/grub2/grub.cfg"; then
-    if [ -n "$1" ]; then grub2-editenv "$BOOT/grub2/grubenv" set next_entry="$1"; else grub2-editenv "$BOOT/grub2/grubenv" unset next_entry; fi
+  elif grep -qs next_entry "$BOOT/$GRUB/grub.cfg"; then
+    if [ -n "$1" ]; then grub_editenv "$BOOT/$GRUB/grubenv" set next_entry="$1"; else grub_editenv "$BOOT/$GRUB/grubenv" unset next_entry; fi
   else return 1; fi	# (bootupd's own grub.cfg does not read next_entry)
 }
 
@@ -76,7 +102,7 @@ drop_once() {
 case ${1:-} in
   once)
     ARGS=${2:?ARGS}; settled; find_boot
-    mkdir -p "$VAR"; install -m 755 "$D/entries.sh" "$VAR/entries.sh"; install -m 644 "$D/container.sh" "$VAR/container.sh"
+    mkdir -p "$VAR"; install -m 755 "$D/entries.sh" "$VAR/entries.sh"; install -m 644 "$D/distro.sh" "$VAR/distro.sh"
     cat > "$UNITS/$UNIT" <<EOF
 [Unit]
 Description=xnulinux: the boot entry for one boot, taken away after it
@@ -93,8 +119,8 @@ EOF
     new=$BOOT/loader/entries/$NAME.conf
     { grep -vE '^(title|sort-key)[[:space:]]' "$ENTRY"; echo "title $TITLE"; echo "sort-key zz-xnulinux"; } > "$new"
     said=$(options "TITLE=$TITLE" --args="$ARGS")
-    has "$new" "$ARGS" || { drop_once; echo "grubby did not add the arguments: $said" >&2; exit 1; }
-    if one_shot_loader || grep -qs next_entry "$BOOT/grub2/grub.cfg"; then
+    has "$new" "$ARGS" || { drop_once; echo "the arguments were not added: $said" >&2; exit 1; }
+    if one_shot_loader || grep -qs next_entry "$BOOT/$GRUB/grub.cfg"; then
       oneshot $NAME || { drop_once; echo "the next boot could not be set: where the firmware's variables cannot be written, \`always\` does without" >&2; exit 1; }
       echo "the next boot has $ARGS, once"
     else echo "a new boot entry, \"$TITLE\", has $ARGS. This GRUB takes no entry for one boot from here: pick it in its menu at the next boot"; fi ;;
@@ -109,7 +135,7 @@ EOF
     settled; find_boot; drop_once
     if [ -e "$ALWAYS" ]; then
       said=$(every --remove-args="$(cat "$ALWAYS")")
-      ! has "$ENTRY" "$(cat "$ALWAYS")" || { echo "grubby did not take the arguments away: $said" >&2; exit 1; }
+      ! has "$ENTRY" "$(cat "$ALWAYS")" || { echo "the arguments were not taken away: $said" >&2; exit 1; }
       rm -f "$ALWAYS"
     fi ;;
   *) echo "usage: $0 once|always ARGS | done | remove" >&2; exit 2 ;;

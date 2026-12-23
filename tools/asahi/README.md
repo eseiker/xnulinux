@@ -8,7 +8,7 @@ machine's.
 
 Two parts: one in macOS, which makes the hosted system's disk, and one in Linux, which does the rest. The Linux side is
 Fedora Asahi Remix or CentOS Stream 10 with the Hyperscale SIG's Asahi kernel, with a kernel of 16K pages. The scripts are
-tested with stand-ins and in containers of both distributions (`.github/workflows/asahi-setup.yml`, `dkms.yml`); the
+tested with stand-ins and in containers of both distributions (`.github/workflows/setup.yml`, `dkms.yml`); the
 whole of it has not been run on a Mac yet.
 
 **In macOS**, with 100 GB free there and an exFAT drive with 60 GB (or any directory, to be copied to Linux later). `--check`
@@ -25,7 +25,7 @@ read. What it makes is Apple's software, for the machines of whoever made it: it
 
 **In Linux**, from a clone of the repository that stays where it is:
 
-    tools/asahi/xnulinux setup --from /run/media/$USER/DRIVE/xnulinux
+    tools/xnulinux setup --from /run/media/$USER/DRIVE/xnulinux
     xnulinux boot            # memory for the hosted system in the next boot, once; `boot always`: in every one
     sudo reboot
     xnulinux start           # then `xnulinux view`, or `xnulinux vt`; `xnulinux stop`
@@ -45,29 +45,8 @@ come with it, as `kernel-16k-devel` does once it is installed. `xnu.ko` is built
 distributed. After a `git pull` that changes the modules, `setup` or `install.sh` again: a source that does not build leaves the old
 modules in place. `sudo bash tools/dkms/install.sh remove` takes them away.
 
-**On a system whose /usr is an image's (bootc).** The same commands; what differs is where things go, as nothing can be
-installed there:
-
-- `fki.ko` and `xnu.ko` are in `/var/lib/xnulinux/modules/<kernel>`, not DKMS's (`tools/bootc/install.sh`, which can be used
-  alone). When an update of the image brings another kernel, a systemd unit (`xnulinux-modules.service`) builds them for it at
-  its first boot, with the network; `xnulinux status` says when they are there. They are not to be built into the image:
-  `xnu.ko` is not passed on.
-- What compiles is a podman container of the same distribution (`tools/bootc/container.sh`), with this system's repositories
-  for the kernel's headers. For a kernel they no longer have: `KDIR=<unpacked kernel-16k-devel>/usr/src/kernels/$(uname -r)`
-  before `setup` or `install.sh`.
-- The image has to have podman, python3 and the libraries the GPU bridge and `xnu-vt` load (`setup` names those that are
-  missing), and for `xnulinux view` python3-gobject and gtk4. The command is in `~/.local/bin` where `/usr/local` is read-only.
-- `xnulinux boot` adds the arguments with grubby, which the image has to have, to the entries where they are
-  (`tools/bootc/entries.sh`): `/boot`, `/sysroot/boot`, or an EFI system partition that nothing mounted. `boot always` writes
-  them into every entry, and an update of the image keeps them, since bootc copies the booted entry's options. `boot` makes
-  one more entry for the next boot, by systemd-boot's one-shot entry (`bootctl`, and boot loaders compatible with it) or
-  GRUB's `next_entry`, and a systemd unit removes it at that boot. bootupd's own `grub.cfg` does not read `next_entry`: there
-  the entry is to be picked in GRUB's menu. While an update waits for the reboot, `boot` asks for that reboot first.
-- A unified kernel image has its arguments inside: `xnulinux boot` says which they are, and they have to go into the image.
-
-The same is used on a system of packages with systemd-boot.
-
-This has run in CI only (`.github/workflows/bootc.yml`: real containers and kernels, a stand-in for the host).
+**On a system whose /usr is an image's (bootc), or without GRUB:** the same commands; `tools/setup/README.md` says what
+differs, and what of this is for other machines than a Mac.
 
 ## Running it on the host by hand: Fedora Asahi Remix 44
 
@@ -128,7 +107,7 @@ The hosted system's memory is one piece of RAM that Linux gives up, and which pi
 there. `sudo bash ~/xnuvm/host/boot-once.sh` adds a boot entry beside the default one and makes it the next boot,
 once; `boot-once.sh always` puts the same arguments on every kernel, the ones installed later too; `boot-once.sh remove`
 takes both away. A reboot without it is the usual Fedora. On a bootc system and with systemd-boot it does the same another
-way ("On a system whose /usr is an image's" above). With an installed `fki.ko` (`tools/dkms/install.sh`, `tools/bootc/install.sh`) it also makes a
+way (`tools/setup/README.md`). With an installed `fki.ko` (`tools/dkms/install.sh`, `tools/bootc/install.sh`) it also makes a
 systemd unit, `xnulinux-fki.service`, which loads `fki.ko` early in a boot with these arguments and in no other.
 
 | the boot's command line | the hosted system gets | the Mac's GPU in Fedora |

@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # On the Mac, in macOS, as the usual user: everything the hosted system needs that only a Mac can make, in one directory
-# to carry to the Linux side (tools/asahi/xnulinux setup --from DIR takes it from there).
+# to carry to the Linux side (tools/xnulinux setup --from DIR takes it from there).
 #   prepare.sh --out DIR            DIR: new, on a drive Linux reads (exFAT); or anywhere, to be copied to Linux later
 #     --work DIR   (~/xnulinux-mac) where it is all made: APFS, 100 GB free. Kept, so that a run that was stopped goes on
 #                  where it was; it can be deleted when the Linux side has started once
@@ -156,5 +156,5 @@ cp "$WORK/disk/mac.conf" "$WORK/disk/trustcache.bin" "$WORK/kernelcache" "$OUT/"
 ( cd "$OUT" && shasum -a 256 mac.conf trustcache.bin kernelcache ) >> "$WORK/SHA256SUMS.out"
 cp "$WORK/SHA256SUMS.out" "$OUT/SHA256SUMS"; sync
 du -sh "$OUT"
-echo "done. In Linux: tools/asahi/xnulinux setup --from $(basename "$OUT") (where the drive is mounted)"
+echo "done. In Linux: tools/xnulinux setup --from $(basename "$OUT") (where the drive is mounted)"
 echo "$WORK can be deleted once the hosted system has started."

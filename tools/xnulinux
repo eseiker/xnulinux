@@ -1,0 +1,189 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# On an arm64 Linux host, a Mac under Asahi Linux or another, as the usual user (it asks for sudo itself): setting up the
+# hosted system and using it, one command around the scripts that do it (tools/setup/README.md).
+#   xnulinux setup [--from DIR] [--kit FILE|DIR]
+#                      everything the hosted system needs on this Linux; what is there already stays as it is, so it can
+#                      be run again after a stop or `git pull`. DIR: what tools/asahi/mac/prepare.sh made on the Mac (the
+#                      first time). The kit: apple-kc-kit.tar.gz, -16k for a kernel with 16K pages (or that unpacked), in
+#                      place of the release's.
+#                      On an image's Linux (bootc) it installs no package and compiles in a container (podman or docker)
+#   xnulinux boot      the next boot, that one only, with the hosted system's memory set aside; `boot always`: every one;
+#                      `boot remove`: none (tools/asahi/host/boot-once.sh: with GRUB or systemd-boot)
+#   xnulinux start     start it (tools/asahi/host/run.sh: its variables too, as CPU_LIST=6,7 xnulinux start), stop: end it
+#   xnulinux view      its screen in a window (tools/asahi/host/view.sh); vt: on a virtual terminal of its own (tools/hosted/xnu-vt)
+#   xnulinux status    what is there, for this kernel and the next boot's, and what is missing
+# XNUVM (~/xnuvm): where the disk (mac.img, mac.conf) and the run's directory (host/) are.
+set -euo pipefail
+R=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); D=$R/tools/asahi
+V=${XNUVM:-$HOME/xnuvm}; H=$V/host
+RELEASES=https://github.com/${XNULINUX_REPO:-AFK-surf/xnulinux}/releases/latest/download
+DT=${DT:-/proc/device-tree} CPUINFO=${CPUINFO:-/proc/cpuinfo} MODULES=${MODULES:-/lib/modules}	# (others: tests/scripts)
+. "$D/host/modules.sh"; . "$R/tools/setup/distro.sh"
+PAGE=$(getconf PAGESIZE); KIT=apple-kc-kit; [ "$PAGE" != 16384 ] || KIT=apple-kc-kit-16k
+die() { echo "xnulinux: $*" >&2; exit 1; }
+step() { printf '\n== %s\n' "$*"; }
+json() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))' "$1" "$2"; }
+abi() { awk '$2 == "LINUX64_ABI_VERSION" { print $3 }' "$R/xnu-patches/include/linux64_abi.h"; }
+
+mac() { grep -qsa apple, "$DT/compatible"; }
+
+check_host() {
+  local f sb
+  [ "$(uname -m)" = aarch64 ] || die "this is for an arm64 Linux"
+  case $PAGE in 4096|16384) ;; *) die "this kernel's pages are $PAGE bytes: one with 4K or 16K pages is wanted" ;; esac
+  grep -qw paca "$CPUINFO" || die "this CPU has no pointer authentication (FEAT_PAuth), which the hosted system needs"
+  f=$(ls "$EFIVARS"/SecureBoot-8be4df61-* 2>/dev/null) && sb=$(od -An -tu1 -j4 -N1 "$f") && [ $((sb)) = 1 ] || return 0
+  if image_host; then echo "note: Secure Boot is on, and Linux then loads no module built here: turn it off in the firmware's settings"
+  else echo "note: Secure Boot is on: Linux loads the modules once DKMS's key is enrolled (sudo mokutil --import /var/lib/dkms/mok.pub, a reboot)"; fi
+}
+
+packages() {
+  local c f want=()
+  if image_host; then	# nothing can be installed: compilers are a container's, and the rest is the image's
+    container_engine || die "this system's image needs podman or docker: one has to go into it"
+    for c in python3 curl tar; do command -v $c > /dev/null || want+=($c); done
+    [ ${#want[@]} = 0 ] || die "this system's image lacks ${want[*]}: they have to go into it"
+    python3 -c 'import gi; gi.require_version("Gtk", "4.0")' 2>/dev/null || echo "note: the image lacks GTK 4 and its Python bindings, which xnulinux view needs (vt does not)"
+    return
+  fi
+  f=$(family)
+  # with the package of its headers here, a kernel update brings its own, and DKMS builds the modules for it
+  if [ -n "$f" ]; then
+    [ "$f" != dnf ] || rpm -q dkms > /dev/null || dnf -q list --available dkms > /dev/null 2>&1 ||
+      die "no dkms in this system's repositories: on CentOS and RHEL it is EPEL's (sudo dnf install epel-release, and CRB: sudo dnf config-manager --set-enabled crb)"
+    [ -e "$MODULES/$(uname -r)/build/Makefile" ] || want=($(headers "$f" "$(uname -r)"))
+    need "$f" "${want[@]}" dkms $(names "$f" gpu) $(names "$f" view)
+    return
+  fi
+  # a distribution whose packages are not known here: what is needed, by what it gives
+  for c in dkms gcc g++ make patch tar curl python3 meson ninja pkg-config; do command -v $c > /dev/null || want+=("$c"); done
+  for c in libdrm epoxy vulkan gbm; do pkg-config --exists $c 2>/dev/null || want+=("the development files of $c"); done
+  python3 -c 'import mako, yaml' 2>/dev/null || want+=("Python's mako and yaml")
+  [ -e "$MODULES/$(uname -r)/build/Makefile" ] || want+=("the headers of the kernel $(uname -r)")
+  [ ${#want[@]} = 0 ] || { printf -v c '%s, ' "${want[@]}"; die "setup does not know this distribution's packages. Install these and run it again: ${c%, }"; }
+}
+
+import() {	# import DIR: the disk, its configuration, its trust cache, its kernelcache
+  local from=$1 f
+  [ -s "$from/SHA256SUMS" ] || die "$from has no SHA256SUMS: not the directory prepare.sh made, or not whole"
+  [ "$(df --output=avail -BG "$V" | tail -1 | tr -dc 0-9)" -ge 60 ] || die "$V: 60 GB free are wanted"
+  for f in mac.conf trustcache.bin kernelcache; do
+    ( cd "$from" && grep "  $f\$" SHA256SUMS | sha256sum -c --quiet - ) || die "$from/$f is damaged: copy it again"
+  done
+  # read once: checked while it is unpacked, and mac.img only once it is right
+  rm -rf "$V/import"; mkdir "$V/import"
+  python3 -c 'import hashlib, sys
+h = hashlib.sha256()
+for b in iter(lambda: sys.stdin.buffer.read(1 << 22), b""):
+    h.update(b); sys.stdout.buffer.write(b)
+print(h.hexdigest() + "  mac.tar", file=open(sys.argv[1], "w"))' "$V/import/sum" < "$from/mac.tar" | tar -C "$V/import" -xSf -
+  grep -qxFf "$V/import/sum" "$from/SHA256SUMS" || die "$from/mac.tar is damaged: copy it again"
+  cp "$from/mac.conf" "$V/mac.conf"; cp "$from/trustcache.bin" "$H/fw/xnu/trustcache-mac.bin"; cp "$from/kernelcache" "$V/kernelcache"
+  mv "$V/import/mac.img" "$V/mac.img"; rm -rf "$V/import"
+}
+
+collection() {	# collection [KIT]: the kernel collection, linked here from the kit (nothing of Apple's in it) and Apple's kexts
+  local kit=${1:-} w=$V/kit have
+  mkdir -p "$w"
+  if [ -z "$kit" ]; then
+    kit=$w/$KIT.tar.gz
+    curl -fL --retry 5 -o "$kit" "$RELEASES/$KIT.tar.gz" && curl -fsSL --retry 5 -o "$w/SHA256SUMS" "$RELEASES/SHA256SUMS" ||
+      die "the latest release (${RELEASES%/latest*}) has no kernel kit for this kernel's pages: --kit FILE (the release workflow's $KIT)"
+    ( cd "$w" && grep " $KIT.tar.gz\$" SHA256SUMS | sha256sum -c --quiet - ) || die "the kit's download is damaged: again"
+  fi
+  if [ -f "$kit" ]; then rm -rf "$w/apple-kc-kit"; tar -C "$w" -xzf "$kit"; kit=$w/apple-kc-kit; fi
+  [ -s "$kit/kit.json" ] || die "$kit: no kit.json, not a kernel kit"
+  have=$(json "$kit/kit.json" page_size); have=${have:-4096}; [ "$have" = "$PAGE" ] || die "$kit is for pages of $have bytes, not $PAGE"
+  have=$(json "$kit/kit.json" linux64_abi); [ "$have" = "$(abi)" ] ||
+    die "the kit's kernel speaks version $have of the interface to xnu.ko, and this checkout's xnu.ko $(abi): take both from one revision"
+  [ -s "$V/kernelcache" ] || die "no $V/kernelcache (setup --from brings it)"
+  bash "$R/scripts/apple-kc/link.sh" "$kit" "$V/kernelcache" "$H/fw/xnu/kc.bin"
+  abi > "$H/fw/xnu/kc.abi"
+}
+
+gpu() {	# the GPU bridge and xnu-vt, and whether what they are linked with is here
+  if image_host; then in_container -v "$V:$V" -v "$R:$R" -- gpu "" "bash '$R/tools/setup/build-gpu.sh' '$H' '$V/build'"
+  else bash "$R/tools/setup/build-gpu.sh" "$H" "$V/build"; fi
+  local lacks
+  lacks=$(ldd "$H/drm/xnudrmd" "$R/tools/hosted/xnu-vt/xnu-vt" | awk '/not found/ { print $1 }' | sort -u | xargs)
+  [ -z "$lacks" ] || die "the GPU bridge and xnu-vt are built, and this system lacks what they load: $lacks (the packages of libepoxy, libdrm, the Vulkan loader and libgbm)"
+}
+
+setup() {
+  local from="" kit="" f
+  while [ $# -gt 0 ]; do
+    case $1 in --from|--kit) [ $# -ge 2 ] && [ -e "$2" ] || die "$1 ${2:-}: no such file or directory"; f=$(readlink -f "$2")
+        if [ "$1" = --from ]; then from=$f; else kit=$f; fi; shift 2 ;;
+      *) die "setup [--from DIR] [--kit FILE|DIR]" ;; esac
+  done
+  check_host
+  [ -n "$from" ] || [ -s "$V/mac.img" ] || die "no $V/mac.img yet: in macOS, tools/asahi/mac/prepare.sh --out DIR, then here setup --from DIR"
+  [ -z "$from" ] || [ ! -e "$V/mac.img" ] || die "$V/mac.img is there already, and has that system's files in it: move it away first to replace it"
+  [ ! -d /sys/module/xnu ] || die "the hosted system is running: xnulinux stop"
+  step "packages"; packages
+  mkdir -p "$H/fw/xnu"; ln -sfn "$D"/host/*.sh "$H/"
+  if [ -n "$from" ]; then step "the disk, from $from"; import "$from"; fi
+  step "fki.ko and xnu.ko, for this kernel and the ones after it"; if image_host; then sudo ${KDIR:+KDIR="$KDIR"} bash "$R/tools/bootc/install.sh"; else sudo bash "$R/tools/dkms/install.sh"; fi
+  # linked again where this checkout's xnu.ko speaks to another kernel than the one that is there was made with (one linked
+  # by hand has no kc.abi, and stays)
+  if [ -n "$kit" ] || [ ! -s "$H/fw/xnu/kc.bin" ] || { [ -e "$H/fw/xnu/kc.abi" ] && [ "$(cat "$H/fw/xnu/kc.abi")" != "$(abi)" ]; }; then step "the kernel collection"; collection "$kit"; fi
+  step "the GPU bridge and xnu-vt"; gpu
+  # (an image's /usr/local can be read-only, for root too)
+  if image_host && ! sudo test -w /usr/local/bin; then mkdir -p "$HOME/.local/bin"; ln -sfn "$R/tools/xnulinux" "$HOME/.local/bin/xnulinux"
+  else sudo ln -sfn "$R/tools/xnulinux" /usr/local/bin/xnulinux; fi
+  step "done"; status || true
+  cat <<'NEXT'
+
+Next: xnulinux boot      the next boot sets the hosted system's memory aside (boot always: every boot does)
+      sudo reboot, then
+      xnulinux start     and xnulinux view, or xnulinux vt
+NEXT
+}
+
+status() {
+  local bad=0 k next f
+  line() { if [ "$1" = 0 ]; then printf '  ok       %s\n' "$2"; else printf '  missing  %s\n' "$2"; bad=1; fi; }
+  has() { installed fki "$1" > /dev/null && installed xnu "$1" > /dev/null; }
+  k=$(uname -r)
+  has "$k" && f=0 || f=1; line $f "fki.ko and xnu.ko for this kernel, $k"
+  for next in /lib/modules/*/modules.dep; do
+    next=$(basename "$(dirname "$next")"); [ "$next" != "$k" ] || continue
+    has "$next" && f=0 || f=1; line $f "fki.ko and xnu.ko for $next, installed too"
+  done
+  for f in mac.img mac.conf host/fw/xnu/kc.bin host/fw/xnu/trustcache-mac.bin; do
+    if [ -s "$V/$f" ]; then line 0 "$V/$f"; else line 1 "$V/$f"; fi
+  done
+  # xnu.ko refuses a collection of another version of their interface
+  if [ -e "$H/fw/xnu/kc.abi" ]; then
+    [ "$(cat "$H/fw/xnu/kc.abi")" = "$(abi)" ] || line 1 "a kc.bin for this checkout's xnu.ko (interface version $(abi); it is $(cat "$H/fw/xnu/kc.abi")): xnulinux setup"
+  elif [ -s "$H/fw/xnu/kc.bin" ]; then echo "  note     kc.bin was linked by hand: this checkout's xnu.ko loads one of interface version $(abi) only"; fi
+  if [ -x "$H/drm/xnudrmd" ]; then line 0 "the GPU bridge"; else line 1 "the GPU bridge (without it the hosted system draws on its CPUs)"; fi
+  if [ -x "$R/tools/hosted/xnu-vt/xnu-vt" ]; then line 0 "xnu-vt"; else line 1 "xnu-vt, which view and vt show the screen with: xnulinux setup"; fi
+  if grep -qE '(^| )(cma=[^ ]*@|mem=6G)' /proc/cmdline && ! { grep -q ' cma=' /proc/cmdline && grep -q '^CmaTotal: *0 ' /proc/meminfo; }; then line 0 "this boot has memory set aside"; else line 1 "memory set aside in this boot: xnulinux boot, and a reboot"; fi
+  f=/sys/module/fki/parameters; [ ! -e $f/reserved_mb ] || echo "  memory   $(cat $f/reserved_mb) MiB reserved for the hosted system, Linux has $(cat $f/lent_mb) of them now"
+  if [ -d /sys/module/xnu ]; then echo "  running"; else echo "  not running"; fi
+  return $bad
+}
+
+card() {	# the display's device: the one with a screen on it (on a Mac the GPU is another, without any)
+  local s; for s in /sys/class/drm/card*-*/status; do
+    if [ "$(cat "$s" 2>/dev/null)" = connected ]; then s=${s#/sys/class/drm/}; echo "/dev/dri/${s%%-*}"; return; fi
+  done
+  die "no screen is connected to a card of /sys/class/drm"
+}
+
+case ${1:-} in
+  setup) shift; setup "$@" ;;
+  status) status ;;
+  boot) shift; exec sudo ${ARGS:+ARGS="$ARGS"} ${CMA_PERCENT:+CMA_PERCENT="$CMA_PERCENT"} bash "$D/host/boot-once.sh" "$@" ;;
+  start)
+    keep=CPU_LIST,CPUS,RAM_MB,RAM_MIN_MB,RESERVE_MB,BALLOON,BOOTARGS,DISK,GPU,MODEL,SOC_NAME,PRODUCT_NAME,NOTCH,FB_MS,FB_MAX
+    exec sudo --preserve-env=$keep bash "$H/run.sh" ;;
+  stop) exec sudo bash "$H/stop.sh" ;;
+  view) shift; mac || set -- --mode native "$@"	# (a panel with a Mac's density has twice the points' pixels: view.sh's native@2)
+    exec "$H/view.sh" "$@" ;;
+  vt) shift
+    exec sudo "$R/tools/hosted/xnu-vt/xnu-vt" --tty /dev/tty8 --card "$(card)" --output gpu --mode "$(mac && echo native@2 || echo native)" --input "$H/run/input" "$@" ;;
+  *) sed -n '3,20p' "$0" | cut -c3- >&2; exit 2 ;;
+esac

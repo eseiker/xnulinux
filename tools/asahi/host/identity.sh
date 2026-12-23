@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# This Mac as macOS names it, from the device tree Asahi's boot loader gives Linux: four lines for run.sh, the model
+# This machine as macOS names one, four lines for run.sh. A Mac from the device tree Asahi's boot loader gives Linux: the model
 # identifier (Mac14,9), the chip (Apple M2 Pro) and the marketing name (MacBook Pro (14-inch, M2 Pro, 2023)).
 # The fourth is the panel's mode (3024x1964) where it is shown whole, with its notch, and 0 where it is not or has none:
 # by the height macOS knows the screen's shape. The boot loader writes the notch's rows (apple,notch-height) into the display
@@ -9,8 +9,13 @@
 # The device tree has the board (apple,j414s) and not the identifier: the table is Asahi's list of devices
 # (https://asahilinux.org/docs/hw/devices/device-list/), the M1 and M2 Macs. Another board stops with a message
 # (run.sh does without this where MODEL=, SOC_NAME=, PRODUCT_NAME= and NOTCH= are all given).
+# Another machine is a virtual Mac with the name of its processor, as in scripts/xnulinux-boot.sh.
 set -euo pipefail
 DT=${DT:-/proc/device-tree}; DRM=${DRM:-/sys/class/drm}
+if ! grep -qsa apple, "$DT/compatible"; then
+  CPU=$(lscpu | sed -n 's/^Model name: *//p' | head -1); [ "$CPU" != - ] || CPU=
+  printf '%s\n' VirtualMac2,1 "${CPU:-Apple Virtual}" xnulinux 0; exit
+fi
 BOARD=$(tr '\0' '\n' < "$DT/compatible" | head -1); BOARD=${BOARD#apple,}
 NAME=$(tr -d '\0' < "$DT/model"); NAME=${NAME#Apple }
 case $BOARD in

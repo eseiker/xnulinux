@@ -6,9 +6,10 @@
 #   BUILD   where virglrenderer is compiled
 set -euo pipefail
 R=$(cd "$(dirname "$0")/../.." && pwd); H=$1; p=$H/virgl/prefix
-if [ ! -e "$p/lib64/libvirglrenderer.so" ]; then PREFIX=$p W=$2/virglrenderer bash "$R/tools/dgx-spark/gpu/build-virglrenderer.sh"; fi
+lib() { [ ! -d "$p" ] || dirname "$(find "$p" -name libvirglrenderer.so)"; }	# (lib64, or lib/aarch64-linux-gnu)
+if [ ! -e "$(lib)/libvirglrenderer.so" ]; then PREFIX=$p W=$2/virglrenderer bash "$R/tools/dgx-spark/gpu/build-virglrenderer.sh"; fi
 mkdir -p "$H/drm"
-export PKG_CONFIG_PATH=$p/lib64/pkgconfig
-make -B -C "$R/gpu/xnu-drm" xnudrmd LDLIBS="$(pkg-config --libs virglrenderer) -Wl,-rpath,$p/lib64"
+l=$(lib); export PKG_CONFIG_PATH=$l/pkgconfig
+make -B -C "$R/gpu/xnu-drm" xnudrmd LDLIBS="$(pkg-config --libs virglrenderer) -Wl,-rpath,$l"
 install -m 755 "$R/gpu/xnu-drm/xnudrmd" "$H/drm/xnudrmd"
 make -C "$R/tools/hosted/xnu-vt"	# (it stays there, where run.sh takes it for view's frames)

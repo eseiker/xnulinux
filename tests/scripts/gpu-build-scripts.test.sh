@@ -6,7 +6,7 @@
 # as a transfer that is cut does; tar takes only what a whole download left; meson refuses a prefix that is not an
 # absolute path, as the real one does.
 . "$(dirname "$0")/lib.sh"
-sandbox_repo gpu/venus gpu/xnu-cpu-metal/scripts tools/dgx-spark/gpu gpu/xnu-drm
+sandbox_repo gpu/venus gpu/xnu-cpu-metal/scripts tools/dgx-spark/gpu gpu/xnu-drm tools/setup
 P=$T/repo; export T
 PY=$(command -v python3)
 for c in apt-get ldconfig pip patch; do stub $c < /dev/null; done

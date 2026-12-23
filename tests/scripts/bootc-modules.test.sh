@@ -4,7 +4,7 @@
 # them), modinfo and systemctl.
 . "$(dirname "$0")/lib.sh"
 [ "$(uname -s)" = Linux ] || { echo "skipped: a Linux host's scripts"; exit 0; }
-sandbox_repo tools/bootc tools/dkms fki-ko xnu-ko xnu-patches/include LICENSES
+sandbox_repo tools/bootc tools/setup tools/dkms fki-ko xnu-ko xnu-patches/include LICENSES
 P=$T/repo; export T VAR=$T/var/xnulinux MODULES=$T/modules UNITS=$T/units HOST_ETC=$T/etc; M=$VAR/modules
 mkdir -p "$UNITS" "$MODULES" "$HOST_ETC/yum.repos.d"; echo 'ID=centos VERSION_ID=10' > "$HOST_ETC/os-release"
 echo 7.3.4-1.el10.aarch64+16k > "$T/kernel"; echo builds > "$T/how"
@@ -25,7 +25,7 @@ A=7.3.4-1.el10.aarch64+16k B=7.4.1-1.el10.aarch64+16k
 
 inst; s=$?
 check 'the modules, in /var' eval '[ $s = 0 ] && [ -s "$M/$A/fki.ko" ] && [ -s "$M/$A/xnu.ko" ]'
-check '... built in a container of the distribution, with the kernel'"'"'s own headers' eval 'called "^podman run .* quay.io/centos/centos:stream10 " && called " kernel-16k-devel-7.3.4-1.el10.aarch64 make .*/usr/src/kernels/7.3.4-1.el10.aarch64.16k. "'
+check '... built in a container of the distribution, with the kernel'"'"'s own headers' eval 'called "^podman run .* quay.io/centos/centos:stream10 " && called " modules 7.3.4-1.el10.aarch64.16k for k in /usr/src/kernels/7.3.4-1.el10.aarch64.16k "'
 check '... with this system'"'"'s repositories' called "^podman run .*-v $HOST_ETC/yum.repos.d:/host-etc/yum.repos.d:ro "
 check '... of a type a unit may load' called '^chcon -R -t modules_object_t '
 check '... and a unit for the kernels after it' eval 'called "^systemctl enable -q xnulinux-modules.service" && grep -qxF "ConditionPathExists=!$M/%v/version" "$UNITS/xnulinux-modules.service"'
@@ -44,8 +44,8 @@ KDIR=$T/none inst; s=$?; check 'KDIR without headers: refused' eval '[ $s != 0 ]
 # (this machine's commands but for a compiler)
 rm "$T/bin/gcc"; mkdir "$T/tools"; for f in /bin/* /usr/bin/*; do case $f in */gcc) ;; *) ln -sf "$f" "$T/tools/" ;; esac; done
 PATH=$T/bin:$T/tools KDIR=$T/k16 inst; s=$?
-check 'headers that are here, and no compiler: a container with them, and no package of them' eval '[ $s = 0 ] && called "^podman run .*-v $T/k16:$T/k16:ro " && not called " kernel-16k-devel"'
-sed -i 's/centos/debian/' "$HOST_ETC/os-release"; echo 7.5.0+16k > "$T/kernel"; inst; s=$?
+check 'headers that are here, and no compiler: a container with them, and no package of them' eval '[ $s = 0 ] && called "^podman run .*-v $T/k16:$T/k16:ro " && called " modules  make "'
+sed -i 's/centos/gentoo/' "$HOST_ETC/os-release"; echo 7.5.0+16k > "$T/kernel"; inst; s=$?
 check 'a distribution without a known image: says how to name one' eval '[ $s != 0 ] && says "BUILD_IMAGE="'
 inst remove; check 'remove' eval '[ -z "$(ls "$VAR")" ] && [ ! -e "$UNITS/xnulinux-modules.service" ] && called "^systemctl disable -q xnulinux-modules.service"'
 finish
