@@ -22,11 +22,11 @@ make -s -C "$K" M="$W/fki-ko" KBUILD_MODPOST_WARN=1 modules
 make -s -C "$K" M="$W/xnu-ko" KBUILD_EXTRA_SYMBOLS="$W/fki-ko/Module.symvers" KBUILD_MODPOST_WARN=1 modules
 
 # QEMU's RAM starts at 0x40000000: Linux keeps 3 GiB (mem=3G), the 4 GiB above are fki's carve-out; or it has all 8
-BALLOON_MB=256
+BALLOON_MB=256; ends="parent reaped child; halting"
 case $MEMORY in
   carve) linux_args=(mem=3G mem=3G); fki_args="carve_base=0x100000000 carve_mb=4096"; more=; launchd=(); init=() ;;
   linux) linux_args=(movablecore=75% kpti=1); fki_args=; more=" ram_min_mb=2048 balloon_mb=$BALLOON_MB"
-       launchd=(-DLINGER=90); init=(-DBALLOON=$BALLOON_MB) ;;
+       launchd=(-DSTAY); ends="parent reaped child; staying"; init=(-DBALLOON=$BALLOON_MB) ;;
   *) echo "XNU's memory: linux or nothing, not $MEMORY" >&2; exit 1 ;;
 esac
 
@@ -70,7 +70,7 @@ for el in 1 2; do
     fi
     continue
   fi
-  for l in "hello from XNU user space" "getpid() = 1" "child after fork" "parent reaped child; halting"; do
+  for l in "hello from XNU user space" "getpid() = 1" "child after fork" "$ends"; do
     if grep -qF "EL0HELLO: $l" "$log"; then echo "EL$el $CPUS CPU(s): $l"; else echo "EL$el $CPUS CPU(s): MISSING: $l"; bad=1; fi
   done
   if [ $MEMORY = linux ]; then

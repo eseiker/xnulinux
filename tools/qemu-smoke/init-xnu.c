@@ -7,6 +7,7 @@
  * them, when XNU starts without that much of its memory. A second process then asks XNU to take it all, waits until only the
  * pieces with those pages are left, gives the pages up, waits until XNU has these too, has XNU lend that much, and take it
  * back. That is with movablecore= on Linux's command line; without it Linux may keep some, and XNU has to get more of it.
+ * After that, or a step that does not come about in ten minutes, it ends the run (stop_run): launchd.c stays up until then.
  * Built with PART_OFF and PART_LEN (bytes), FKI_ARGS and XNU_ARGS (module parameters).
  */
 #include "sys.h"
@@ -57,15 +58,20 @@ static long put_launchd(void)
  * A page every PIN_STEP of PINNED bytes of new memory into a pipe, the rest given back: held there, each is one Linux
  * cannot move. The first is at PIN_STEP: XNU's memory begins with a piece without any.
  */
+#define HUGE_PAGES "/sys/kernel/mm/transparent_hugepage/enabled"
 #define PINNED (2560UL << 20)
 #define PIN_STEP (640UL << 20)
 static int pins[2];
 static long pin_pages(void)
 {
-	/* anonymous, private and there at once (MAP_POPULATE) */
-	long m = sc6(SYS_mmap, 0, PINNED, 3, 0x8022, -1, 0), r = sc(SYS_pipe2, (long)pins, 0, 0, 0, 0), n = 0;
+	/* in single pages: a page of a huge one (32 MiB with 16K pages) would keep all of that where it is */
+	long r = put(HUGE_PAGES, "never"), n = 0, m;
 
+	if (r < 0) return r;
+	/* anonymous, private and there at once (MAP_POPULATE) */
+	m = sc6(SYS_mmap, 0, PINNED, 3, 0x8022, -1, 0);
 	if (m < 0 && m > -4096) return m;
+	r = sc(SYS_pipe2, (long)pins, 0, 0, 0, 0);
 	for (unsigned long off = PIN_STEP; off < PINNED && r >= 0; off += PIN_STEP) {
 		struct { long base; unsigned long len; } v = { m + (long)off, 4096 };
 
@@ -88,25 +94,19 @@ static long lent_mb(void)	/* < 0: xnu.ko is not there yet */
 	return v;
 }
 
-static long wait_lent(long from, long to, int seconds)		/* 0: from MiB to to MiB are the host's */
+static long wait_lent(long from, long to)		/* 0: from MiB to to MiB are the host's */
 {
 	const long tenth[2] = { 0, 100000000 };
 	long v = lent_mb();
 
-	for (int i = 0; i < seconds * 10 && (v < from || v > to); i++) {
+	for (int i = 0; i < 600 * 10 && (v < from || v > to); i++) {
 		sc(SYS_nanosleep, (long)tenth, 0, 0, 0, 0);
 		v = lent_mb();
 	}
 	return v < from || v > to;
 }
 
-static void ask(const char *mb)
-{
-	long fd = sc(SYS_openat, AT_FDCWD, (long)XNU_PARAM "balloon_mb", 1, 0, 0);
-
-	sc(SYS_write, fd, (long)mb, len(mb), 0, 0);
-	sc(SYS_close, fd, 0, 0, 0, 0);
-}
+static void ask(const char *mb) { put(XNU_PARAM "balloon_mb", mb); }
 
 static int movable(void)
 {
@@ -128,17 +128,17 @@ static int movable(void)
 static long balloon(void)
 {
 	/* (what is handed over is so in pieces of 32 MiB at most) */
-	if (wait_lent(BALLOON - 32, BALLOON, 600)) return 1;
+	if (wait_lent(BALLOON - 32, BALLOON)) return 1;
 	ask("0");
-	if (!movable()) return wait_lent(0, BALLOON - 33, 600) ? 2 : 0;
-	if (wait_lent(1, 2 * PINNED / PIN_STEP, 600)) return 2;
+	if (!movable()) return wait_lent(0, BALLOON - 33) ? 2 : 0;
+	if (wait_lent(1, 2 * PINNED / PIN_STEP)) return 2;
 	sc(SYS_close, pins[0], 0, 0, 0, 0);
 	sc(SYS_close, pins[1], 0, 0, 0, 0);
-	if (wait_lent(0, 0, 60)) return 3;		/* (the balloon asks for such pages every 30 seconds) */
+	if (wait_lent(0, 0)) return 3;
 	ask(STR(BALLOON));
-	if (wait_lent(BALLOON, BALLOON, 60)) return 4;
+	if (wait_lent(BALLOON, BALLOON)) return 4;
 	ask("0");
-	return wait_lent(0, 0, 60) ? 5 : 0;
+	return wait_lent(0, 0) ? 5 : 0;
 }
 #endif
 
@@ -147,7 +147,8 @@ void _start(void)
 	long r;
 #ifdef BALLOON
 	long pid;
-	int status = -1;
+	int said[2];
+	signed char step = -1;		/* (the run ended before the second process was through) */
 #endif
 
 	init_console();
@@ -158,18 +159,27 @@ void _start(void)
 		report("fki.ko", r);
 		if (r == 0) {
 #ifdef BALLOON
-			report("pages Linux cannot move", pin_pages());
+			r = pin_pages();
+			report("pages Linux cannot move", r);
+			if (r < 0) power_off();
+			sc(SYS_pipe2, (long)said, 0, 0, 0, 0);
 			pid = sc(SYS_clone, 17 /* SIGCHLD */, 0, 0, 0, 0);
-			if (pid == 0)
-				sc(93 /* exit */, balloon(), 0, 0, 0, 0);
+			if (pid == 0) {
+				step = (signed char)balloon();
+				sc(SYS_write, said[1], (long)&step, 1, 0, 0);
+				put(XNU_PARAM "stop_run", "1");
+				sc(93 /* exit */, 0, 0, 0, 0, 0);
+			}
+			sc(SYS_close, said[1], 0, 0, 0, 0);
 			sc(SYS_close, pins[0], 0, 0, 0, 0);
 			sc(SYS_close, pins[1], 0, 0, 0, 0);
 #endif
 			report("xnu.ko", load("/xnu.ko", XNU_ARGS));
 #ifdef BALLOON
-			sc(129 /* kill */, pid, 9, 0, 0, 0);	/* (where the system ended before the balloon had moved) */
-			sc(SYS_wait4, pid, (long)&status, 0, 0, 0);
-			report("balloon lent and back", status & 0x7f ? -(status & 0x7f) : status >> 8);
+			sc(129 /* kill */, pid, 9, 0, 0, 0);
+			sc(SYS_wait4, pid, 0, 0, 0, 0);
+			sc(SYS_read, said[0], (long)&step, 1, 0, 0);
+			report("balloon lent and back", step);
 			show(XNU_PARAM "balloon_lent_mb");
 #endif
 			report("xnu.ko unloaded", unload("xnu"));

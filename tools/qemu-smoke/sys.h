@@ -40,24 +40,46 @@ void *memcpy(void *d, const void *s, unsigned long n) { unsigned char *p = d; co
 
 static int len(const char *s) { int n = 0; while (s[n]) n++; return n; }
 static void say(const char *s) { sc(SYS_write, 1, (long)s, len(s), 0, 0); }
-static void num(long v)
+static char *digits(char *end, long v)	/* v's digits before end: where they begin */
 {
-	char b[24];
-	int i = 23, neg = v < 0;
+	int neg = v < 0;
 
-	b[i] = 0;
 	if (neg) v = -v;
-	do { b[--i] = '0' + v % 10; v /= 10; } while (v);
-	if (neg) b[--i] = '-';
-	say(b + i);
+	do { *--end = '0' + v % 10; v /= 10; } while (v);
+	if (neg) *--end = '-';
+	return end;
 }
-static void report(const char *what, long r) { say("INIT: "); say(what); say(" = "); num(r); say("\n"); }
+/* "INIT: WHAT = r" */
+static void report(const char *what, long r)
+{
+	char line[256], b[24];
+	const char *part[] = { "INIT: ", what, " = ", 0 };
+	int n = 0;
 
+	for (int i = 0; part[i]; i++)
+		for (const char *c = part[i]; *c && n < 230; c++) line[n++] = *c;
+	for (char *c = digits(b + 24, r); c < b + 24; c++) line[n++] = *c;
+	line[n++] = '\n';
+	sc(SYS_write, 1, (long)line, n, 0, 0);
+}
+
+static long put(const char *path, const char *s)	/* what the write says */
+{
+	long fd = sc(SYS_openat, AT_FDCWD, (long)path, 1, 0, 0), r;
+
+	if (fd < 0) return fd;
+	r = sc(SYS_write, fd, (long)s, len(s), 0, 0);
+	sc(SYS_close, fd, 0, 0, 0, 0);
+	return r;
+}
+
+/* What is said goes to the kernel's log, a record for each write: its lines and XNU's do not come in the middle of one */
 static void init_console(void)
 {
 	sc(SYS_mount, (long)"devtmpfs", (long)"/dev", (long)"devtmpfs", 0, 0);
 	sc(SYS_mount, (long)"proc", (long)"/proc", (long)"proc", 0, 0);
-	long fd = sc(SYS_openat, AT_FDCWD, (long)"/dev/console", 2, 0, 0);
+	put("/proc/sys/kernel/printk_devkmsg", "on\n");		/* all of them */
+	long fd = sc(SYS_openat, AT_FDCWD, (long)"/dev/kmsg", 1, 0, 0);
 	if (fd >= 0) { sc(SYS_dup3, fd, 1, 0, 0, 0); sc(SYS_dup3, fd, 2, 0, 0, 0); }
 }
 
@@ -78,9 +100,12 @@ static __attribute__((unused)) void show(const char *path)
 	long fd = sc(SYS_openat, AT_FDCWD, (long)path, 0, 0, 0), n;
 
 	if (fd < 0) { report(path, fd); return; }
-	n = sc(SYS_read, fd, (long)b, sizeof(b) - 1, 0, 0);
-	b[n > 0 ? n : 0] = 0;
-	say("INIT: "); say(path); say(" = "); say(b);
+	const char *part[] = { "INIT: ", path, " = ", 0 };
+	int at = 0;
+	for (int i = 0; part[i]; i++)
+		for (const char *c = part[i]; *c && at < 96; c++) b[at++] = *c;
+	n = sc(SYS_read, fd, (long)(b + at), sizeof(b) - at, 0, 0);
+	sc(SYS_write, 1, (long)b, at + (n > 0 ? n : 0), 0, 0);
 	sc(SYS_close, fd, 0, 0, 0, 0);
 }
 
