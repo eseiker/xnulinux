@@ -13,8 +13,10 @@
 #
 # ARGS (cma=SIZE@ADDRESS nokaslr, SIZE and ADDRESS worked out from this Mac's memory): Linux keeps all of its memory, and
 # SIZE of it are an area only movable pages go to (processes' memory, the page cache: not the kernel's own nor a
-# driver's, so not all of the memory can be such an area), which fki.ko reserves. It is 6 GiB, or
-# 16 GiB on a Mac with 32 or more, from 6 GiB above the start of RAM: cma=6G@0x10180000000 on a 16 GB M1 Pro. mem=6G instead
+# driver's or the GPU's buffers, so not all of the memory can be such an area), which fki.ko reserves.
+# CMA_PERCENT (75) is how much of the memory the area is: what the boot loader and the kernel put at the top of RAM (1.5 GiB)
+# and the first 6 GiB stay out of it, and it is 6 GiB at least. cma=23G@0x10180000000 on a 32 GB M2 Pro, cma=6G@... on a
+# 16 GB M1 Pro, whose RAM is in two pieces. (Linux's cma= has a size only, no share of the memory.) mem=6G instead
 # (ARGS="mem=6G nokaslr") takes the memory away from Linux, and with it the pages at the top of RAM the GPU driver needs
 # ("ttb at 0x103fff78000 is not mapped", no render node). nokaslr: the kernel stays where the boot loader put it, and
 # Linux's own tables stay out of the hosted kernel's address window.
@@ -25,16 +27,21 @@ UNIT=${UNIT:-/etc/systemd/system/xnulinux-fki.service}; NM=${NM:-/etc/NetworkMan
 H=$(cd "$(dirname "$0")" && pwd)
 
 cma_args() {
-  python3 - "$IOMEM" <<'PY'
+  python3 - "$IOMEM" "${CMA_PERCENT:-75}" <<'PY'
 import re, sys
 ram = [(int(a, 16), int(b, 16) + 1) for a, b in re.findall(r'^([0-9a-f]+)-([0-9a-f]+) : System RAM', open(sys.argv[1]).read(), re.M)]
 G = 1 << 30
 total = sum(b - a for a, b in ram)
 if total < 14 * G:
     sys.exit('this Mac has %.1f GiB of memory: the hosted system takes 6 GiB beside Linux, on a Mac with 16 or more' % (total / G))
-size = 16 if total > 28 * G else 6
+percent = int(sys.argv[2]) if sys.argv[2].isdigit() else 0
+if not 1 <= percent <= 90:
+    sys.exit('CMA_PERCENT=%s: 1 to 90, of the memory' % sys.argv[2])
 base = (ram[0][0] & ~(4 * G - 1)) + 6 * G	# RAM starts some MiB above a multiple of 4 GiB (0x800000000, 0x10000000000)
-if not any(a <= base and base + size * G <= b for a, b in ram):
+# the boot loader puts Linux's image, the initrd and the device tree at the top of the piece of RAM the area is in
+top = max([b for a, b in ram if a <= base], default=base)
+size = max(6, min(total * percent // 100, top - base - 3 * G // 2) // G)
+if base + size * G > top:
     sys.exit('no %d GiB of memory in one piece at %#x (%s): give ARGS="cma=SIZE@ADDRESS nokaslr"' % (size, base, sys.argv[1]))
 print('cma=%dG@%#x nokaslr' % (size, base))
 PY

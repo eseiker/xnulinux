@@ -108,7 +108,7 @@ systemd unit, `xnulinux-fki.service`, which loads `fki.ko` early in a boot with 
 
 | the boot's command line | the hosted system gets | the Mac's GPU in Fedora |
 |---|---|---|
-| `cma=6G@0x10180000000 nokaslr` (the entry `boot-once.sh` makes on 16 GB; 16G on a Mac with 32 GB or more; `boot-once.sh args` prints it) | `RESERVE_MB`, the area less 256 MiB (5888 of 6 GiB) | works: Fedora's desktop on it, and `GPU=auto` |
+| `cma=6G@0x10180000000 nokaslr` (the entry `boot-once.sh` makes on a 16 GB M1 Pro; 75% of the memory where it fits, 23G on 32 GB; `boot-once.sh args` prints it) | `RESERVE_MB`, the area less 256 MiB (5888 of 6 GiB) | works: Fedora's desktop on it, and `GPU=auto` |
 | `mem=6G nokaslr` (`sudo ARGS="mem=6G nokaslr" bash boot-once.sh`) | 6816 MiB, always there | no render node: Fedora's desktop on llvmpipe, no `GPU=auto` |
 | neither | 2 GiB if Linux has them in one piece | works, but a desktop that has run for a while has no such piece |
 
@@ -121,6 +121,11 @@ With `cma=` the memory is the hosted system's only while it runs:
   there is, `RAM_MIN_MB` (4096) at least, and `run.sh` says so. `RAM_MIN_MB=` as large as `RAM_MB` is all or nothing.
 - **While it runs** the two share it (`balloon.sh`, "Memory lent back to Linux" below).
 - **When it ends** Linux has all of it again.
+
+The area is `CMA_PERCENT` (75) of the memory: `CMA_PERCENT=60 xnulinux boot`. What is outside it is all there is for Linux's
+kernel, its drivers and the GPU's buffers, however much the hosted system lends. A larger area does not make the hosted
+system larger by itself: `RAM_MB` is half of the Mac's memory at most unless given (up to the reservation less 250 MiB or so), and
+the rest stays Linux's while it runs.
 
 `xnulinux status` says how much is reserved and how much of that Linux has now (`reserved_mb` and `lent_mb` in
 `/sys/module/fki/parameters`). Without the unit (`fki.ko` built by hand) `run.sh` loads it, which has to find the area

@@ -139,9 +139,12 @@ args() { /bin/bash "$B" args > "$T/out" 2>&1; }
 iomem 10007b44000-1033dbfffff 1033ddc8000-103d6807fff; args
 check 'the area on a 16 GB M1 Pro, where it has run' [ "$(cat "$T/out")" = 'cma=6G@0x10180000000 nokaslr' ]
 iomem 10007b44000-107cdbfffff; args
-check '... on a 32 GB M2 Pro' [ "$(cat "$T/out")" = 'cma=16G@0x10180000000 nokaslr' ]
+check '... on a 32 GB M2 Pro: 75%' [ "$(cat "$T/out")" = 'cma=23G@0x10180000000 nokaslr' ]
+CMA_PERCENT=50 args; check '... CMA_PERCENT=50' [ "$(cat "$T/out")" = 'cma=15G@0x10180000000 nokaslr' ]
+CMA_PERCENT=90 args; check '... =90: what the boot loader needs at the top of RAM stays out' [ "$(cat "$T/out")" = 'cma=23G@0x10180000000 nokaslr' ]
+CMA_PERCENT=3/4 args; s=$?; check '... =3/4: refused' eval '[ $s != 0 ] && says "CMA_PERCENT=3/4: 1 to 90"'
 iomem 805d1c000-bcdbfffff; args
-check '... on a 16 GB M1, whose RAM starts elsewhere' [ "$(cat "$T/out")" = 'cma=6G@0x980000000 nokaslr' ]
+check '... on a 16 GB M1, whose RAM starts elsewhere' [ "$(cat "$T/out")" = 'cma=7G@0x980000000 nokaslr' ]
 iomem 805d1c000-9cdbfffff; args; s=$?
 check '... on 8 GB: refused' eval '[ $s != 0 ] && says "16 or more"'
 iomem 10007b44000-1020fffffff 10210000000-103d6807fff; args; s=$?
@@ -153,15 +156,15 @@ EOF
 stub grubby <<< ':'
 printf 'title CentOS\nversion 7.4.1+16k\nlinux /vmlinuz\noptions root=x ro\n' > "$ENTRIES/id-7.4.1+16k.conf"; : > "$ENTRIES/id-7.3.4+16k-xnulinux.conf"
 echo 7.3.4+16k > "$T/kernel"; : > "$T/calls"; /bin/bash "$B" > "$T/out" 2>&1; s=$?
-check 'the entry for an updated kernel, not booted yet, whose modules DKMS has' eval '[ $s = 0 ] && grep -qx "options root=x ro cma=16G@0x10180000000 nokaslr" "$ENTRIES/id-7.4.1+16k-xnulinux.conf" && called "^grub2-editenv - set next_entry=id-7.4.1.16k-xnulinux"'
+check 'the entry for an updated kernel, not booted yet, whose modules DKMS has' eval '[ $s = 0 ] && grep -qx "options root=x ro cma=23G@0x10180000000 nokaslr" "$ENTRIES/id-7.4.1+16k-xnulinux.conf" && called "^grub2-editenv - set next_entry=id-7.4.1.16k-xnulinux"'
 check '... in place of the earlier kernel'"'"'s, the default one untouched' eval '[ ! -e "$ENTRIES/id-7.3.4+16k-xnulinux.conf" ] && grep -qx "options root=x ro" "$ENTRIES/id-7.4.1+16k.conf"'
-check '... and fki.ko loaded early in a boot with that area, and in no other' eval 'grep -qx "ConditionKernelCommandLine=cma=16G@0x10180000000" "$UNIT" && grep -q "^ExecStart=.*modprobe fki reserve_mb=16128$" "$UNIT" && called "^systemctl enable -q xnulinux-fki.service" && grep -q xnu0 "$NM/xnulinux.conf"'
+check '... and fki.ko loaded early in a boot with that area, and in no other' eval 'grep -qx "ConditionKernelCommandLine=cma=23G@0x10180000000" "$UNIT" && grep -q "^ExecStart=.*modprobe fki reserve_mb=23296$" "$UNIT" && called "^systemctl enable -q xnulinux-fki.service" && grep -q xnu0 "$NM/xnulinux.conf"'
 echo 7.3.4+16k > "$T/dkms-has"; /bin/bash "$B" > "$T/out" 2>&1; s=$?
 check '... one without modules: refused' eval '[ $s != 0 ] && says "has no fki.ko"'
 /bin/bash "$B" always > "$T/out" 2>&1
-check 'always: every kernel' called '^grubby --update-kernel=ALL --args=cma=16G@0x10180000000 nokaslr'
+check 'always: every kernel' called '^grubby --update-kernel=ALL --args=cma=23G@0x10180000000 nokaslr'
 /bin/bash "$B" remove > "$T/out" 2>&1
-check '... and taken away again' eval 'called "^grubby --update-kernel=ALL --remove-args=cma=16G@0x10180000000 nokaslr" && [ ! -e "$ALWAYS" ] && [ "$(ls "$ENTRIES")" = id-7.4.1+16k.conf ]'
+check '... and taken away again' eval 'called "^grubby --update-kernel=ALL --remove-args=cma=23G@0x10180000000 nokaslr" && [ ! -e "$ALWAYS" ] && [ "$(ls "$ENTRIES")" = id-7.4.1+16k.conf ]'
 check '... the unit too' eval 'called "^systemctl disable -q xnulinux-fki.service" && [ ! -e "$UNIT" ] && [ ! -e "$NM/xnulinux.conf" ]'
 ARGS="mem=6G nokaslr" /bin/bash "$B" always > "$T/out" 2>&1; s=$?
 check 'mem= in place of cma=: no fki.ko at boot' eval '[ $s = 0 ] && [ ! -e "$UNIT" ]'

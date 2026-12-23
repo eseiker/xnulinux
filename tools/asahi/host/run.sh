@@ -9,6 +9,8 @@
 #   XNU's CPU gives its Linux CPU back while it is idle, or preempted in user code, and at least every 2 ms in its
 #   kernel (docs/smp.md), so the host keeps what the hosted system does not use. CPU_LIST=6,7 CPUS=2: two cores only
 #   RESERVE_MB (on a cma= boot, what fki.ko has reserved since the boot, else the area less 256 MiB: 5888 of cma=6G; 0: none)
+#   RAM_MB on a cma= boot: the reservation less 250 MiB or so, and no more than half of the Mac's memory: it is all taken
+#              out of Linux's hands when the hosted system starts, and lent back from there (BALLOON). More by hand
 #   RAM_MIN_MB (4096, or RAM_MB where that is less) with a reservation: Linux has that memory until now, and where it has
 #              pages there that cannot be moved, the hosted system starts with the largest piece, down to this much
 #   DISK (../mac.img): the disk elsewhere, e.g. on a drive whose filesystem cannot hold this directory's links
@@ -25,7 +27,7 @@
 # The hosted system's memory, by what this boot's command line has (boot-once.sh):
 #   cma=6G@0x10180000000  fki.ko takes RESERVE_MB (5888) of that area when it loads, at boot (boot-once.sh) or here, and
 #                         lends it to Linux until xnu.ko starts and after it ends; the Mac's GPU driver stays up.
-#                         Any size does (cma=16G@...: 16128): Linux uses what the hosted system does not, for pages it can move
+#                         Any size does (cma=23G@...: 23296): Linux uses what the hosted system does not, for pages it can move
 #   mem=6G                the stretch of RAM Linux left out, as fki's carve-out; the Mac's GPU driver does not come up
 #   neither               2 GiB asked of Linux in one piece, which a desktop that has run for a while does not have
 set -euo pipefail
@@ -95,7 +97,9 @@ if grep -qE '(^| )cma=' /proc/cmdline && [ "$CMA_MB" -ge 2048 ] && [ "${RESERVE_
   HAVE=$(fki_param reserved_mb)
   [ "$HAVE" != 0 ] || HAVE=$(( (CMA_MB - 256) / 2 * 2 ))
   RESERVE_MB=${RESERVE_MB:-$HAVE}
-  RAM_MB=${RAM_MB:-$((RESERVE_MB - 32 - 132 - FB_MB))}	# up to 32 MiB to the first block boundary, then the image, the boot data and the screen
+  MOST=$((RESERVE_MB - 32 - 132 - FB_MB))	# up to 32 MiB to the first block boundary, then the image, the boot data and the screen
+  HALF=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 2048 ))
+  RAM_MB=${RAM_MB:-$((MOST < HALF ? MOST : HALF))}
   RAM_MIN_MB=${RAM_MIN_MB:-$((RAM_MB < 4096 ? RAM_MB : 4096))}
   CARVE="reserve_mb=$RESERVE_MB"
 elif grep -qw 'mem=6G' /proc/cmdline; then

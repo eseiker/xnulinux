@@ -140,7 +140,7 @@ status() {
   elif [ -s "$H/fw/xnu/kc.bin" ]; then echo "  note     kc.bin was linked by hand: this checkout's xnu.ko loads one of interface version $(abi) only"; fi
   if [ -x "$H/drm/xnudrmd" ]; then line 0 "the GPU bridge"; else line 1 "the GPU bridge (without it the hosted system draws on its CPUs)"; fi
   if [ -x "$R/tools/hosted/xnu-vt/xnu-vt" ]; then line 0 "xnu-vt"; else line 1 "xnu-vt, which view and vt show the screen with: xnulinux setup"; fi
-  if grep -qE '(^| )(cma=[^ ]*@|mem=6G)' /proc/cmdline; then line 0 "this boot has memory set aside"; else line 1 "memory set aside in this boot: xnulinux boot, and a reboot"; fi
+  if grep -qE '(^| )(cma=[^ ]*@|mem=6G)' /proc/cmdline && ! { grep -q ' cma=' /proc/cmdline && grep -q '^CmaTotal: *0 ' /proc/meminfo; }; then line 0 "this boot has memory set aside"; else line 1 "memory set aside in this boot: xnulinux boot, and a reboot"; fi
   f=/sys/module/fki/parameters; [ ! -e $f/reserved_mb ] || echo "  memory   $(cat $f/reserved_mb) MiB reserved for the hosted system, Linux has $(cat $f/lent_mb) of them now"
   if [ -d /sys/module/xnu ]; then echo "  running"; else echo "  not running"; fi
   return $bad
@@ -149,7 +149,7 @@ status() {
 case ${1:-} in
   setup) shift; setup "$@" ;;
   status) status ;;
-  boot) shift; exec sudo ${ARGS:+ARGS="$ARGS"} bash "$D/host/boot-once.sh" "$@" ;;
+  boot) shift; exec sudo ${ARGS:+ARGS="$ARGS"} ${CMA_PERCENT:+CMA_PERCENT="$CMA_PERCENT"} bash "$D/host/boot-once.sh" "$@" ;;
   start)
     keep=CPU_LIST,CPUS,RAM_MB,RAM_MIN_MB,RESERVE_MB,BALLOON,BOOTARGS,DISK,GPU,MODEL,SOC_NAME,PRODUCT_NAME,NOTCH,FB_MS,FB_MAX
     exec sudo --preserve-env=$keep bash "$H/run.sh" ;;
