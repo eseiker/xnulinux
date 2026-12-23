@@ -7,9 +7,9 @@
 name: setup
 on:
   push:
-    paths: [.github/workflows/setup.yml, tools/xnulinux, tools/setup/**, tools/asahi/**, tools/dkms/**, tools/dgx-spark/gpu/build-virglrenderer.sh, gpu/xnu-drm/**, tools/hosted/xnu-vt/**, tests/scripts/asahi-*]
+    paths: [.github/workflows/setup.yml, tools/xnulinux, tools/setup/**, tools/asahi/**, tools/dkms/**, tools/dgx-spark/gpu/build-virglrenderer.sh, gpu/xnu-drm/**, tools/hosted/xnu-vt/**, tests/scripts/asahi-*, tests/scripts/setup.test.sh]
   pull_request:
-    paths: [.github/workflows/setup.yml, tools/xnulinux, tools/setup/**, tools/asahi/**, tools/dkms/**, tools/dgx-spark/gpu/build-virglrenderer.sh, gpu/xnu-drm/**, tools/hosted/xnu-vt/**, tests/scripts/asahi-*]
+    paths: [.github/workflows/setup.yml, tools/xnulinux, tools/setup/**, tools/asahi/**, tools/dkms/**, tools/dgx-spark/gpu/build-virglrenderer.sh, gpu/xnu-drm/**, tools/hosted/xnu-vt/**, tests/scripts/asahi-*, tests/scripts/setup.test.sh]
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -48,8 +48,9 @@ jobs:
               dnf install -y -q kernel-16k-core kernel-16k-modules-core sudo kmod findutils diffutils tar gawk ;;
             debian)
               export DEBIAN_FRONTEND=noninteractive; apt-get update -qq
+              # (that file is one of a package's: kept as it is here)
               mkdir -p /etc/initramfs-tools; echo 'update_initramfs=no' > /etc/initramfs-tools/update-initramfs.conf
-              apt-get install -y -qq --no-install-recommends linux-image-arm64 sudo kmod ca-certificates >/dev/null ;;
+              apt-get install -y -qq --no-install-recommends -o Dpkg::Options::=--force-confold linux-image-arm64 sudo kmod ca-certificates >/dev/null ;;
             opensuse*) zypper --non-interactive install --no-recommends kernel-default sudo kmod findutils diffutils gawk ;;
           esac
           mkdir -p /opt/stand-in /tmp/dt

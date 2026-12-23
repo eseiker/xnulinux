@@ -6,7 +6,7 @@
 . "$(dirname "$0")/lib.sh"
 [ "$(uname -s)" = Linux ] || { echo "skipped: a Linux host's scripts (GNU tar and df)"; exit 0; }
 sandbox_repo tools/asahi tools/xnulinux tools/setup tools/dkms tools/bootc xnu-patches/include
-P=$T/repo; X=$P/tools/xnulinux; export XNUVM=$T/xnuvm DT=$T/dt CMDLINE=$T/cmdline OSTREE=$T/none VARMOD=$T/varmod EFIVARS=$T/efivars HOST_ETC=$T/etc CPUINFO=$T/cpuinfo MODULES=$T/modules GRUBS=$T/grub; H=$XNUVM/host
+P=$T/repo; X=$P/tools/xnulinux; export XNUVM=$T/xnuvm DT=$T/dt CMDLINE=$T/cmdline OSTREE=$T/none VARMOD=$T/varmod EFIVARS=$T/efivars HOST_ETC=$T/etc CPUINFO=$T/cpuinfo MODULES=$T/modules GRUBS="$T/grub-none $T/grub"; H=$XNUVM/host
 mkdir -p "$DT" "$T/usr" "$HOST_ETC/yum.repos.d"; echo "Features : fp asimd paca pacg" > "$CPUINFO"
 os() { printf "%s\n" "$@" > "$HOST_ETC/os-release"; }; os ID=centos 'ID_LIKE="rhel fedora"' VERSION_ID=10
  echo "root=x ro" > "$CMDLINE"; printf 'apple,j414s\0apple,t6020\0' > "$DT/compatible"
@@ -196,7 +196,7 @@ iomem 40000000-43fffffff; echo "BOOT_IMAGE=/vmlinuz root=x ro" > "$CMDLINE"; rm 
 NOGRUBBY=$T/nogrubby; mkdir "$NOGRUBBY"; for f in /bin/* /usr/bin/* /usr/sbin/*; do case $f in */grubby) ;; *) ln -sf "$f" "$NOGRUBBY/" ;; esac; done
 PATH=$T/bin:$NOGRUBBY boot; s=$?
 check 'a boot loader that is not known: what to add to the command line' eval '[ $s != 0 ] && says "by hand: cma=11G@0x100000000-0x440000000 nokaslr"'
-mkdir "$GRUBS"; : > "$GRUBS/grub.cfg"; PATH=$T/bin:$NOGRUBBY boot; s=$?
+mkdir "$T/grub"; : > "$T/grub/grub.cfg"; PATH=$T/bin:$NOGRUBBY boot; s=$?	# (one of its two directories is there)
 check 'the GRUB of a distribution without grubby: its own way' eval '[ $s = 0 ] && called "^grub once cma=11G@0x100000000-0x440000000 nokaslr$" && grep -q "reserve_mb=11008$" "$UNIT"'
 PATH=$T/bin:$NOGRUBBY boot remove; check '... and taken away again' eval 'called "^grub remove$" && [ ! -e "$UNIT" ]'
 echo 'ExecStart=/usr/sbin/insmod fki.ko carve_base=0x200000000 carve_mb=8156' > "$UNIT"; PATH=$T/bin:$NOGRUBBY boot; s=$?

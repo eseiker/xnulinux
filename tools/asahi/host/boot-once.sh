@@ -35,7 +35,7 @@ DT=${DT:-/proc/device-tree}
 elsewhere() { image_host || one_shot_loader; }	# not grub2-editenv's and /boot/loader/entries
 entries() { bash "$S/../../setup/entries.sh" "$@"; }
 bls() { type -P grubby > /dev/null && ls "$E"/*.conf > /dev/null 2>&1; }	# GRUB with an entry's file for each kernel
-menu() { ls ${GRUBS:-/boot/grub /boot/grub2} 2>/dev/null | grep -qx grub.cfg; }
+menu() { local d; for d in ${GRUBS:-/boot/grub /boot/grub2}; do [ ! -e "$d/grub.cfg" ] || return 0; done; return 1; }
 grub() { bash "$S/../../setup/grub.sh" "$@"; }
 
 cma_args() {
