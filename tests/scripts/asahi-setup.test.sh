@@ -192,7 +192,9 @@ boot remove; check '... and taken away again' eval 'called "^psbootctl once$" &&
 mkdir -p "$T/etc/yum.repos.d"; export HOST_ETC=$T/etc HOME=$T/home; echo 'ID=centos VERSION_ID=10' > "$HOST_ETC/os-release"
 echo 'echo "bootc-install $KDIR" >> "$T/calls"' > "$P/tools/bootc/install.sh"
 stub modinfo <<< 'exit 1'; stub test <<< 'exit 1'
-KDIR=$T/k16 setup; s=$?
+# (this machine's commands but for podman)
+mkdir "$T/tools"; for f in /bin/* /usr/bin/*; do case $f in */podman) ;; *) ln -sf "$f" "$T/tools/" ;; esac; done
+PATH=$T/bin:$T/tools setup; s=$?
 check 'setup on an image without podman: says so' eval '[ $s != 0 ] && says "image lacks .*podman"'
 stub podman <<< ':'
 KDIR=$T/k16 setup; s=$?
