@@ -40,6 +40,12 @@ for el in 1 2; do
       echo "EL$el $g: ${v:-no verdict}"; bad=1
     fi
   done
+  # the host's sleep: one without a foreign kernel, three with it, and two refused (-EBUSY), of six; and the foreign kernel
+  # went on each time
+  s=$(grep -E '^INIT: suspend( with no foreign kernel)? = ' "$log" | awk '{ print $NF }' | tr '\n' ' ' || true)
+  n=$(grep -c '^ifacetest: suspend: ok$' "$log" || true)
+  if [ "$s" = "6 6 6 6 -16 -16 " ] && [ "$n" = 4 ]; then echo "EL$el suspend: ok"
+  else echo "EL$el suspend: $n of 4 groups ok; the suspends' results: $s(to be 6 6 6 6 -16 -16)"; bad=1; fi
   n=$(grep -cE '^ifacetest: (mem|lend): ok$' "$log" || true)
   if [ "$n" = 4 ]; then echo "EL$el with a reservation: ok"; else echo "EL$el with a reservation: $n of 4 groups of memory ok"; bad=1; fi
   # (the last unload: the 32 MiB with the page that cannot be moved stay Linux's, and it goes on)

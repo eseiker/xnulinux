@@ -42,6 +42,12 @@ module_param(resv, ulong, 0);
 module_param(leave, ulong, 0);
 module_param(rounds, ulong, 0);
 module_param(want, long, 0);
+static int reg = 1, hc;			/* suspend: 0, no fki_suspend_register(); 1, the first CPU makes host calls */
+static unsigned int secs = 60, hold;	/* suspend: how long at most; ms the last CPU stays inside in one go, once */
+module_param(reg, int, 0);
+module_param(hc, int, 0);
+module_param(secs, uint, 0);
+module_param(hold, uint, 0);
 module_param_array(cpus, int, &cpus_n, 0);
 
 static int bad;
@@ -66,7 +72,7 @@ extern char ifacetest_peek_insn[], ifacetest_undef_insn[];
 static const struct fki_pac_keys foreign = { { 0x11, 0x12 }, { 0x21, 0x22 }, { 0x31, 0x32 }, { 0x41, 0x42 }, { 0x51, 0x52 }, ~0ULL };
 static void *stack_mem, *stack_top;
 
-static NO_PAC long in_foreign(long (*fn)(void *), void *arg, struct fki_pac_keys *seen)
+static NO_PAC long in_foreign_on(void *top, long (*fn)(void *), void *arg, struct fki_pac_keys *seen)
 {
 	struct fki_pac_keys saved, mine, tmp;
 	unsigned long cookie;
@@ -74,12 +80,17 @@ static NO_PAC long in_foreign(long (*fn)(void *), void *arg, struct fki_pac_keys
 
 	cookie = fki_enter(&foreign, &saved);
 	fki_pac_swap(&saved, &mine);
-	r = ifacetest_on_stack(fn, arg, stack_top);
+	r = ifacetest_on_stack(fn, arg, top);
 	fki_pac_swap(&mine, &tmp);
 	fki_leave(cookie, &saved);
 	if (seen)
 		*seen = mine;
 	return r;
+}
+
+static long in_foreign(long (*fn)(void *), void *arg, struct fki_pac_keys *seen)
+{
+	return in_foreign_on(stack_top, fn, arg, seen);
 }
 
 static int map(int c)	/* the Linux CPU of the foreign kernel's CPU c */
@@ -1207,10 +1218,146 @@ static void t_window(void)
 		fki_contig_free(&t);
 }
 
+/* ---- the host's sleep ---- */
+
+/*
+ * A foreign kernel on up to three CPUs, the first of them this task (a process's, as xnu.ko's first is: the freezer has to
+ * take it), idling, yielding and computing, while someone else suspends the host (tools/qemu-smoke/init-iface.c). For
+ * every sleep: slept() is told once, with no CPU inside, and no CPU gets back inside after it before it was told.
+ */
+#define SLEEPERS 3
+static struct sleeper { int cpu, inside, late; unsigned long calls, after; long hc_err; u64 last; void *stack, *top; } sleepers[SLEEPERS];
+static struct { int n, inside, irqs_on, order; u64 ms; } told;
+static int sleepers_n, sleepers_go;
+
+static void slept_fn(fki_u64 from, fki_u64 to)
+{
+	int i;
+
+	for (i = 0; i < sleepers_n; i++)
+		told.inside += READ_ONCE(sleepers[i].inside);
+	told.irqs_on += !irqs_disabled();
+	told.order += to <= from;
+	told.ms += div64_u64((to - from) * 1000, fki_counter_frequency());
+	WRITE_ONCE(told.n, told.n + 1);
+}
+
+static long sleeper_loop(void *p)
+{
+	struct sleeper *s = p;
+	const u64 f = fki_counter_frequency();
+	char req[8] = "ping", reply[8];
+	int seen = 0;
+
+	s->last = fki_counter();
+	WRITE_ONCE(s->inside, 1);
+	while (READ_ONCE(sleepers_go)) {
+		bool call = hc && !s->cpu;
+		u64 now;
+
+		if (hold && s->cpu == sleepers_n - 1 && s->calls == 100)
+			mdelay(hold);
+		else if (s->calls % 3 == 0)
+			udelay(300);
+		WRITE_ONCE(s->inside, 0);
+		smp_mb();
+		if (call) {
+			long r = fki_hostcall(req, sizeof(req), reply, sizeof(reply));
+
+			if (r != sizeof(reply) && r != -ENODEV)	/* (no service yet, or none any more) */
+				s->hc_err = r;
+			fki_idle_until(fki_counter() + f / 1000, NSEC_PER_MSEC, NULL);
+		} else if (s->calls & 1) {
+			fki_idle_until(fki_counter() + f / 200, 5 * NSEC_PER_MSEC, NULL);
+		} else {
+			fki_yield();
+		}
+		WRITE_ONCE(s->inside, 1);
+		now = fki_counter();
+		if (!reg)
+			;
+		else if (READ_ONCE(told.n) != seen)
+			s->after = 0, seen = READ_ONCE(told.n);
+		else if (!call && now - s->last > 2 * f && !hold)
+			s->late++;	/* away for as long as a sleep, and not told of one */
+		s->last = now;
+		s->calls++;
+		s->after++;
+	}
+	WRITE_ONCE(s->inside, 0);
+	return 0;
+}
+
+static int sleeper_fn(void *arg)
+{
+	struct sleeper *s = arg;
+
+	in_foreign_on(s->top, sleeper_loop, s, NULL);
+	while (!fki_thread_should_stop())
+		fki_msleep(1);
+	return 0;
+}
+
+static int sleep_end_fn(void *arg)	/* the end: all sleeps told and half a second more, or the time is over */
+{
+	unsigned int ms;
+
+	for (ms = 0; ms < secs * 1000 && !(want && READ_ONCE(told.n) >= want); ms += 10)
+		fki_msleep(10);
+	fki_msleep(500);
+	WRITE_ONCE(sleepers_go, 0);
+	while (!fki_thread_should_stop())
+		fki_msleep(1);
+	return 0;
+}
+
+static void t_suspend(void)
+{
+	void *th[SLEEPERS] = {}, *end;
+	int i, err;
+
+	sleepers_n = min(SLEEPERS, fki_num_cpus());
+	err = fki_bind_cpu(0);
+	CHECK(!err, "fki_bind_cpu(0) = %d", err);
+	for (i = 0; i < sleepers_n; i++) {
+		sleepers[i].cpu = i;
+		sleepers[i].stack = vzalloc(4 * THREAD_SIZE);
+		if (!sleepers[i].stack)
+			goto out;
+		sleepers[i].top = PTR_ALIGN(sleepers[i].stack, 2 * THREAD_SIZE) + THREAD_SIZE;
+	}
+	if (reg) {
+		err = fki_suspend_register(slept_fn);
+		CHECK(!err && fki_suspend_register(slept_fn) == -EBUSY, "fki_suspend_register() = %d, and a second one is refused", err);
+	}
+	sleepers_go = 1;
+	for (i = 1; i < sleepers_n; i++)
+		th[i] = fki_thread_start(sleeper_fn, &sleepers[i], i, "ifacetest-cpu");
+	end = fki_thread_start(sleep_end_fn, NULL, fki_num_cpus() - 1, "ifacetest-end");
+	if (!end)
+		sleepers_go = 0;
+	in_foreign_on(sleepers[0].top, sleeper_loop, &sleepers[0], NULL);
+	fki_thread_stop(end);
+	for (i = 1; i < sleepers_n; i++)
+		fki_thread_stop(th[i]);
+	if (reg)
+		fki_suspend_unregister();
+	CHECK(told.n == want, "told of %d sleeps (to be %ld), %llu ms of the counter in all", told.n, want, told.ms);
+	CHECK(!told.inside && !told.irqs_on && !told.order, "as it was told: %d CPUs inside, %d times with interrupts on, %d times a sleep that ends before it begins",
+	      told.inside, told.irqs_on, told.order);
+	for (i = 0; i < sleepers_n; i++)
+		CHECK(sleepers[i].after && !sleepers[i].late && !sleepers[i].hc_err, "the foreign kernel's CPU %d: %lu calls, %lu of them since the last sleep; %d times back inside after a sleep it was not told of%s%ld",
+		      i, sleepers[i].calls, sleepers[i].after, sleepers[i].late, hc && !i ? "; its host calls' error: " : "; ", sleepers[i].hc_err);
+out:
+	for (i = 0; i < sleepers_n; i++)
+		vfree(sleepers[i].stack);
+}
+
 static const struct { const char *name; void (*fn)(void); } tests[] = {
 	{ "enter", t_enter }, { "clock", t_clock }, { "idle", t_idle }, { "cpus", t_cpus }, { "net", t_net }, { "netwake", t_netwake },
 	{ "chan", t_chan }, { "shm", t_shm },
 	{ "file", t_file }, { "blob", t_blob }, { "mem", t_mem }, { "lend", t_lend }, { "carve", t_carve }, { "fault", t_fault }, { "undef", t_undef }, { "window", t_window }, { "fp", t_fp },
+	{ "suspend", t_suspend },
 };
 
 static int __init ifacetest_init(void)

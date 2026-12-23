@@ -10,7 +10,7 @@
 #ifndef _LINUX_FKI_H
 #define _LINUX_FKI_H
 
-#define FKI_VERSION 8
+#define FKI_VERSION 9
 
 #ifndef __KERNEL__
 #include <stdint.h>
@@ -179,6 +179,17 @@ void fki_idle_until(fki_u64 counter_deadline, fki_u64 max_ns, const volatile uns
  * reschedule if it must (RCU, other tasks on this CPU), then return with IRQs and preemption off again.
  */
 void fki_yield(void);
+/*
+ * The host's sleep (a system suspend). Before it the foreign kernel is stopped on all its CPUs at once, each in fki_enter()
+ * or in a call of fki's that lets Linux run, and it goes on from there after the host is awake again. Its clock has to
+ * be told: before any CPU returns into the foreign kernel, slept(from, to) is called on one of them, as from inside
+ * fki_enter() but with Linux's keys, with the counter (fki_counter) when it was stopped and now; the call is short, and
+ * calls nothing of fki's that lets Linux run. While no function is registered, a suspend is refused as long as the
+ * foreign kernel runs (Linux's -EBUSY), as it is when its CPUs do not come to a stop in some seconds. 0, or -EBUSY (one is
+ * registered). Unregistered from ordinary Linux context, after the last fki_leave().
+ */
+int fki_suspend_register(void (*slept)(fki_u64 from, fki_u64 to));
+void fki_suspend_unregister(void);
 /* The host's wall clock (UTC): seconds and nanoseconds since 1970. */
 void fki_realtime(fki_u64 *sec, fki_u64 *nsec);
 /*

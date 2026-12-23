@@ -25,6 +25,7 @@
 #include <linux/anon_inodes.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
+#include <linux/freezer.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
@@ -81,7 +82,27 @@ static int hc_open;			/* the service's opens of /dev/xnu-hostcall (0: no service
 static int hc_copying;			/* a read() or write() is copying out of or into hc_buf: the call does not end under it */
 
 struct hc_call { const void *req; unsigned long len; void *reply; unsigned long max; long result; };
-static DEFINE_MUTEX(hc_mutex);		/* one call at a time through the single slot (several CPUs may call) */
+static unsigned long hc_slot;		/* one call at a time through the single slot (several CPUs may call): bit 0, taken */
+static DECLARE_WAIT_QUEUE_HEAD(hc_slot_wait);
+/*
+ * A call's waits. The host may be suspended in them (fki_pm.c), with the service frozen before it answers: the task is
+ * asleep where the freezer can take it, as the first foreign CPU's is a process's.
+ */
+#define HC_WAIT_STATE (TASK_UNINTERRUPTIBLE | TASK_FREEZABLE)
+
+static void hc_wait_done(void)
+{
+	long left = HC_TIMEOUT;
+	DEFINE_WAIT(wait);
+
+	while (left) {
+		prepare_to_wait(&hc_done_wait, &wait, HC_WAIT_STATE);
+		if (READ_ONCE(hc_state) == 3 || !READ_ONCE(hc_open))
+			break;
+		left = schedule_timeout(left);
+	}
+	finish_wait(&hc_done_wait, &wait);
+}
 
 static void hc_call_body(void *p)
 {
@@ -91,7 +112,9 @@ static void hc_call_body(void *p)
 
 	local_irq_enable();
 	preempt_enable();
-	mutex_lock(&hc_mutex);
+	fki_gate_quiet(true);
+	wait_event_state(hc_slot_wait, !test_and_set_bit_lock(0, &hc_slot), HC_WAIT_STATE);
+	fki_gate_quiet(false);
 	if (!hc_buf)
 		hc_buf = kvmalloc(HC_MAX, GFP_KERNEL);
 	if (!hc_buf || c->len > HC_MAX) {
@@ -113,7 +136,9 @@ static void hc_call_body(void *p)
 	spin_unlock(&hc_lock);
 	wake_up_interruptible(&hc_req_wait);
 	/* until the reply, or the service closing its device with the call unanswered */
-	wait_event_timeout(hc_done_wait, READ_ONCE(hc_state) == 3 || !READ_ONCE(hc_open), HC_TIMEOUT);
+	fki_gate_quiet(true);
+	hc_wait_done();
+	fki_gate_quiet(false);
 	spin_lock(&hc_lock);
 	while (hc_copying) {	/* the next call would fill hc_buf under the service's copy, or its late reply would land on it */
 		spin_unlock(&hc_lock);
@@ -139,7 +164,9 @@ static void hc_call_body(void *p)
 	hc_state = 0; hc_seq = 0;
 	spin_unlock(&hc_lock);
 out:
-	mutex_unlock(&hc_mutex);
+	clear_bit_unlock(0, &hc_slot);
+	smp_mb__after_atomic();		/* the slot free before the look at who waits for it */
+	wake_up(&hc_slot_wait);
 	preempt_disable();
 	local_irq_disable();
 	c->result = r;

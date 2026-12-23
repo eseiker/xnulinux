@@ -183,10 +183,13 @@ EXPORT_SYMBOL(fki_thread_wake);
 
 void fki_msleep(unsigned int ms)
 {
-	unsigned long t = msecs_to_jiffies(ms) + 1;
+	unsigned long t;
 
-	while (t)
-		t = schedule_timeout_idle(t);
+	do {
+		t = msecs_to_jiffies(ms) + 1;
+		while (t)
+			t = schedule_timeout_idle(t);
+	} while (fki_gate_pause());	/* the host slept meanwhile: the whole time again, the foreign kernel's CPUs going */
 }
 EXPORT_SYMBOL(fki_msleep);
 
@@ -202,10 +205,12 @@ static void fki_runs_then_forget(void *p)
 {
 	struct fki_runs *r = p;
 
+	fki_gate_out();
 	r->fn(r->arg);
 	local_irq_enable();
 	fki_fpsimd_forget();
 	local_irq_disable();
+	fki_gate_in();
 }
 
 static void fki_linux_runs(void (*fn)(void *), void *arg)
@@ -286,13 +291,10 @@ static atomic_t fki_kick_claimed[NR_CPUS];
 static void fki_kick_fn(void *unused) { atomic_set_release(&fki_kick_claimed[smp_processor_id()], 0); }
 static DEFINE_PER_CPU(call_single_data_t, fki_kick_csd);
 
-void fki_kick_cpu(int cpu)
+void fki_kick_linux_cpu(int cpu)
 {
 	struct task_struct *t;
 
-	cpu = fki_cpu_map(cpu);
-	if (cpu < 0 || cpu >= nr_cpu_ids)
-		return;
 	smp_mb();	/* the caller's pending word before the idle task: pairs with fki_idle_body */
 	t = READ_ONCE(fki_idle_task[cpu]);
 	if (t)
@@ -302,6 +304,13 @@ void fki_kick_cpu(int cpu)
 		if (smp_call_function_single_async(cpu, per_cpu_ptr(&fki_kick_csd, cpu)))
 			atomic_set_release(&fki_kick_claimed[cpu], 0);
 	}
+}
+
+void fki_kick_cpu(int cpu)
+{
+	cpu = fki_cpu_map(cpu);
+	if (cpu >= 0 && cpu < nr_cpu_ids)
+		fki_kick_linux_cpu(cpu);
 }
 EXPORT_SYMBOL(fki_kick_cpu);
 
@@ -579,9 +588,16 @@ static int __init fki_init(void)
 	err = fki_arch_init();
 	if (err)
 		return err;
+	err = fki_pm_init();	/* without it a suspend would find the foreign kernel running */
+	if (err) {
+		pr_err("fki: no notice of a suspend (%d)\n", err);
+		fki_arch_exit();
+		return err;
+	}
 	err = fki_chan_init();
 	if (err) {
 		pr_err("fki: no byte channels (%d)\n", err);
+		fki_pm_exit();
 		fki_arch_exit();
 		return err;
 	}
@@ -589,6 +605,7 @@ static int __init fki_init(void)
 	if (err) {
 		pr_err("fki: no /dev/xnu-shm (%d)\n", err);
 		fki_chan_exit();
+		fki_pm_exit();
 		fki_arch_exit();
 		return err;
 	}
@@ -625,6 +642,7 @@ static void __exit fki_exit(void)
 		fki_netdev = NULL;
 	}
 	skb_queue_purge(&fki_net_rxq);
+	fki_pm_exit();
 	fki_arch_exit();
 }
 module_init(fki_init);

@@ -190,6 +190,7 @@ __attribute__((target("branch-protection=none"))) unsigned long fki_enter(const 
 	fki_fpsimd_forget();
 	preempt_disable();
 	local_irq_save(flags);
+	fki_gate_in();
 	keys_read(saved);
 	keys_write(foreign);
 	return flags;
@@ -199,6 +200,7 @@ EXPORT_SYMBOL(fki_enter);
 __attribute__((target("branch-protection=none"))) void fki_leave(unsigned long cookie, const struct fki_pac_keys *saved)
 {
 	keys_write(saved);
+	fki_gate_left();
 	local_irq_restore(cookie);
 	preempt_enable();
 }

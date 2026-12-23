@@ -16,7 +16,17 @@ void fki_fpsimd_forget(void);
 struct page *fki_foreign_page(unsigned long pa);
 int fki_foreign_held(unsigned long pa);
 
+/* The gate that is shut over a system suspend (fki_pm.c) */
+int fki_pm_init(void);
+void fki_pm_exit(void);
+void fki_gate_in(void);
+void fki_gate_out(void);
+void fki_gate_left(void);
+void fki_gate_quiet(bool quiet);
+bool fki_gate_pause(void);
+
 int fki_cpu_map(int cpu);
+void fki_kick_linux_cpu(int cpu);	/* fki_kick_cpu, by Linux's number of the CPU */
 int fki_hostcall_init(void);
 void fki_hostcall_exit(void);
 int fki_chan_init(void);
