@@ -66,19 +66,22 @@ def moved():
     return (w - dark[0]) / (w + 64) if dark else 0
 
 
-def system_events(what):
-    subprocess.run(['osascript', '-e', f'tell application "System Events" to {what}'], check=True, stdout=subprocess.DEVNULL)
+ADD = """
+ObjC.import('AppKit');
+const {width, height} = $.NSScreen.mainScreen.frame.size;
+for (const type of [$.kCGEventMouseMoved, $.kCGEventLeftMouseDown, $.kCGEventLeftMouseUp]) {
+    $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, type, {x: width * 0.974, y: height * 0.133}, 0));
+    delay(0.2);
+}
+delay(1);
+Application('System Events').keyCode(53);
+"""	# the + at the right end of Mission Control's row, and Escape
 
 
 def add_desktop():
-    width, height = (float(n) for n in subprocess.run(
-        ['osascript', '-l', 'JavaScript', '-e', 'ObjC.import("AppKit"); const s = $.NSScreen.mainScreen.frame.size; `${s.width} ${s.height}`'],
-        check=True, capture_output=True, text=True).stdout.split())
     subprocess.run(['/System/Applications/Mission Control.app/Contents/MacOS/Mission Control'], check=True)
     time.sleep(2)	# its animation: nothing says when it is over
-    system_events(f'click at {{{round(width * 0.974)}, {round(height * 0.133)}}}')	# the + at the row's right end
-    time.sleep(1)
-    system_events('key code 53')	# Escape
+    subprocess.run(['osascript', '-l', 'JavaScript', '-e', ADD], check=True, stdout=subprocess.DEVNULL)
 
 
 def main():
@@ -91,7 +94,10 @@ def main():
         count = spaces[1]
         add_desktop()
         if not until(lambda: spaces[1] > count):
-            check('a desktop added in Mission Control is said', False, spaces)
+            said = spaces
+            say('hello')
+            until(lambda: spaces != said, 2)
+            check('a desktop added in Mission Control is said', False, f'{said}, and when asked {spaces}')
             break
     else:
         check('a desktop added in Mission Control is said', True)

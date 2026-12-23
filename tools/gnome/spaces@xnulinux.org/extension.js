@@ -75,7 +75,6 @@ export default class XnulinuxSpaces extends Extension {
             const {Index: index, Count: count} = this._spaces;
             if (progress < 0 ? index > 0 : index < count - 1) {
                 this._route = 'macos';
-                this._first = -index;
                 this._spaces.BeginRemote(() => {});
             } else {
                 // out of macOS: the Shell's swipe from here on, from where its workspaces are
