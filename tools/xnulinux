@@ -8,7 +8,8 @@
 #                      first time). The kit: apple-kc-kit.tar.gz, -16k for a kernel with 16K pages (or that unpacked), in
 #                      place of the release's.
 #                      On an image's Linux (bootc) it installs no package and compiles in a container (podman or docker)
-#   xnulinux boot      the next boot, that one only, with the hosted system's memory set aside; `boot always`: every one;
+#   xnulinux boot      the next boot, that one only, with most of the memory where the hosted system can have it, however
+#                      long Linux has run (movablecore=75%; it starts without that too); `boot always`: every one;
 #                      `boot remove`: none (tools/asahi/host/boot-once.sh: with GRUB or systemd-boot)
 #   xnulinux start     start it (tools/asahi/host/run.sh: its variables too, as CPU_LIST=6,7 xnulinux start), stop: end it
 #   xnulinux view      its screen in a window (tools/asahi/host/view.sh); vt: on a virtual terminal of its own (tools/hosted/xnu-vt)
@@ -135,7 +136,7 @@ setup() {
   step "done"; status || true
   cat <<'NEXT'
 
-Next: xnulinux boot      the next boot sets the hosted system's memory aside (boot always: every boot does)
+Next: xnulinux boot      the next boot keeps most of the memory where the hosted system can have it (boot always: every boot does)
       sudo reboot, then
       xnulinux start     and xnulinux view, or xnulinux vt
 NEXT
@@ -160,8 +161,10 @@ status() {
   elif [ -s "$H/fw/xnu/kc.bin" ]; then echo "  note     kc.bin was linked by hand: this checkout's xnu.ko loads one of interface version $(abi) only"; fi
   if [ -x "$H/drm/xnudrmd" ]; then line 0 "the GPU bridge"; else line 1 "the GPU bridge (without it the hosted system draws on its CPUs)"; fi
   if [ -x "$R/tools/hosted/xnu-vt/xnu-vt" ]; then line 0 "xnu-vt"; else line 1 "xnu-vt, which view and vt show the screen with: xnulinux setup"; fi
-  if grep -qE '(^| )(cma=[^ ]*@|mem=6G)' /proc/cmdline && ! { grep -q ' cma=' /proc/cmdline && grep -q '^CmaTotal: *0 ' /proc/meminfo; }; then line 0 "this boot has memory set aside"; else line 1 "memory set aside in this boot: xnulinux boot, and a reboot"; fi
-  f=/sys/module/fki/parameters; [ ! -e $f/reserved_mb ] || echo "  memory   $(cat $f/reserved_mb) MiB reserved for the hosted system, Linux has $(cat $f/lent_mb) of them now"
+  # (no boot has to have one: it starts on any, with what Linux can give up)
+  if grep -qE '(^| )(movablecore=|mem=6G)' /proc/cmdline; then line 0 "this boot keeps memory the hosted system can have"
+  else echo "  note     this boot keeps no memory the hosted system can have for certain: xnulinux boot, and a reboot"; fi
+  f=/sys/module/fki/parameters/held_mb; [ ! -e $f ] || echo "  memory   the hosted system has $(cat $f) MiB of Linux's now"
   if [ -d /sys/module/xnu ]; then echo "  running"; else echo "  not running"; fi
   return $bad
 }
@@ -176,14 +179,14 @@ card() {	# the display's device: the one with a screen on it (on a Mac the GPU i
 case ${1:-} in
   setup) shift; setup "$@" ;;
   status) status ;;
-  boot) shift; exec sudo ${ARGS:+ARGS="$ARGS"} ${CMA_PERCENT:+CMA_PERCENT="$CMA_PERCENT"} bash "$D/host/boot-once.sh" "$@" ;;
+  boot) shift; exec sudo ${ARGS:+ARGS="$ARGS"} bash "$D/host/boot-once.sh" "$@" ;;
   start)
-    keep=CPU_LIST,CPUS,RAM_MB,RAM_MIN_MB,RESERVE_MB,BALLOON,BOOTARGS,DISK,GPU,MODEL,SOC_NAME,PRODUCT_NAME,NOTCH,FB_MS,FB_MAX
+    keep=CPU_LIST,CPUS,RAM_MB,RAM_MIN_MB,BALLOON,BOOTARGS,DISK,GPU,MODEL,SOC_NAME,PRODUCT_NAME,NOTCH,FB_MS,FB_MAX
     exec sudo --preserve-env=$keep bash "$H/run.sh" ;;
   stop) exec sudo bash "$H/stop.sh" ;;
   view) shift; mac || set -- --mode native "$@"	# (a panel with a Mac's density has twice the points' pixels: view.sh's native@2)
     exec "$H/view.sh" "$@" ;;
   vt) shift
     exec sudo "$R/tools/hosted/xnu-vt/xnu-vt" --tty /dev/tty8 --card "$(card)" --output gpu --mode "$(mac && echo native@2 || echo native)" --input "$H/run/input" "$@" ;;
-  *) sed -n '3,20p' "$0" | cut -c3- >&2; exit 2 ;;
+  *) sed -n '3,17p' "$0" | cut -c3- >&2; exit 2 ;;
 esac

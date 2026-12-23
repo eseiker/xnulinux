@@ -60,8 +60,9 @@ in the boot configuration to provide a custom brand string.
 - **CPUs**: each hosted CPU is a Linux kernel thread pinned to a Linux CPU. XNU runs on it until it calls the host
   (idle, I/O, a timer); Linux keeps its own exception vectors, and `fki.ko` forwards the faults and user exceptions of
   XNU code to XNU's handlers.
-- **Memory**: XNU gets one physically contiguous block from Linux (CMA) and manages it with its own pmap; XNU and Linux
-  share the user half of the address space layout, and XNU's tables are of Linux's page size (4K, or 16K).
+- **Memory**: XNU gets pages of Linux's, which `fki.ko` hands over at the start and while it runs, or a carve-out, and
+  manages them with its own pmap; XNU and Linux share the user half of the address space layout, and XNU's tables are of
+  Linux's page size (4K, or 16K).
 - **Devices**: kexts in `kexts/` give macOS a disk (a file on the Linux side), a display (a framebuffer Linux reads), a
   keyboard and pointer, an Ethernet link (a Linux network interface), a keystore and a GPU bridge.
 - **Channels**: two streams of bytes between the hosted system and Linux processes, each a character device on the

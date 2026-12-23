@@ -100,6 +100,11 @@ linux64_call(enum linux64_call call, const void *a1)
 	return linux64_call2(call, (unsigned long)a1, 0);
 }
 
+/* The system's memory the host has not handed over (osfmk/vm/vm_resident.c) */
+int linux64_page_absent(unsigned int pnum);	/* as the system starts */
+__UINT64_TYPE__ linux64_mem_absent(void);	/* bytes */
+__INT64_TYPE__ linux64_mem_grow(void);		/* asks for a piece of it */
+
 /* Bytes from the host's cryptographic generator (Linux's get_random_bytes) */
 static inline void
 linux64_random(void *buf, unsigned long len)

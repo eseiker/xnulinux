@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # On the Asahi host itself, as root: end the hosted system run.sh started, unload its modules, and give the kernel's
-# firmware path back. An fki.ko the boot loaded (boot-once.sh's unit) stays, and Linux has its reservation's memory again.
+# firmware path back. Linux has the hosted system's memory again.
 set -uo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" = 0 ] || { echo "as root: sudo bash $0" >&2; exit 1; }
@@ -15,9 +15,7 @@ if [ -d /sys/module/xnu ]; then
   rmmod xnu || { echo "xnu.ko is still loaded" >&2; exit 1; }
 fi
 pkill -x xnudrmd 2>/dev/null || true; sleep 1
-if systemctl is-active -q xnulinux-fki.service && [ "$(cat /sys/module/fki/parameters/reserved_mb 2>/dev/null || echo 0)" != 0 ]; then
-  echo "fki.ko stays for the next run: Linux has $(cat /sys/module/fki/parameters/lent_mb) of its $(cat /sys/module/fki/parameters/reserved_mb) MiB until then"
-elif [ -d /sys/module/fki ]; then rmmod fki || { echo "fki.ko is still loaded" >&2; exit 1; }; fi
+if [ -d /sys/module/fki ]; then rmmod fki || { echo "fki.ko is still loaded" >&2; exit 1; }; fi
 if [ -e "$H/run/firmware-path.was" ]; then
   tr -d '\n' < "$H/run/firmware-path.was" > /sys/module/firmware_class/parameters/path && rm -f "$H/run/firmware-path.was"
 fi

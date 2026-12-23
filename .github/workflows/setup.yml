@@ -93,14 +93,12 @@ jobs:
           grep "ok       the GPU bridge" /tmp/status; grep "ok       xnu-vt" /tmp/status
       - name: The next boot, every boot, and neither
         run: |
-          sudo grep 'System RAM' /proc/iomem; cat /proc/cmdline; before=$(cat /etc/default/grub)
+          cat /proc/cmdline; before=$(cat /etc/default/grub)
           A=$(sudo bash tools/asahi/host/boot-once.sh args); echo "$A"
           xnulinux boot; sudo cat /boot/grub/custom.cfg; sudo grub-editenv list
           sudo grep -E "^\s*linux\s.*vmlinuz-$(uname -r) .* $A\$" /boot/grub/custom.cfg; sudo grub-script-check /boot/grub/custom.cfg
-          systemd-analyze verify /etc/systemd/system/xnulinux-fki.service; systemctl is-enabled xnulinux-fki.service
           xnulinux boot always; sudo grep -E "vmlinuz-$(uname -r) .* $A" /boot/grub/grub.cfg; sudo grub-script-check /boot/grub/grub.cfg
           xnulinux boot remove; ! sudo grep -F "$A" /boot/grub/grub.cfg /boot/grub/custom.cfg; [ "$(cat /etc/default/grub)" = "$before" ]
-          test ! -e /etc/systemd/system/xnulinux-fki.service
   arch:
     # Arch Linux has no arm64 container of its own: that its packages have the names tools/setup/distro.sh gives them
     name: Arch's package names

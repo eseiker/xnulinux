@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# On the Asahi host, as root (run.sh starts it on a boot with fki's reservation; BALLOON=off there: not): the size of the
+# On the host, as root (run.sh starts it, but for a carve-out; BALLOON=off there: not): the size of the
 # balloon (xnu.ko's balloon_mb, kexts/XnuBalloon) every 2 s while xnu.ko is loaded, so that the two systems keep alike
 # headroom: the host's MemAvailable and what the hosted system has spare (balloon_spare_mb: its free, inactive and
 # speculative pages, which it reports as it asks for the size). A MiB lent moves a MiB from the one to the other, so

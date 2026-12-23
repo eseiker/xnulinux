@@ -27,7 +27,7 @@
 #include "fki.h"
 
 static char *t = "", *path = "", *dev = "", *blob = "";
-static unsigned long n, devn, pending, send, resv, leave, rounds = 20000;
+static unsigned long n, devn, pending, send, rounds = 20000;
 static long want;
 static int cpus[NR_CPUS], cpus_n;	/* fki's cpu_list, when it was loaded with one */
 module_param(t, charp, 0);
@@ -38,8 +38,6 @@ module_param(n, ulong, 0);
 module_param(devn, ulong, 0);
 module_param(pending, ulong, 0);
 module_param(send, ulong, 0);
-module_param(resv, ulong, 0);
-module_param(leave, ulong, 0);
 module_param(rounds, ulong, 0);
 module_param(want, long, 0);
 module_param_array(cpus, int, &cpus_n, 0);
@@ -664,12 +662,12 @@ static void t_shm(void)
 	struct shm_run s = {};
 	unsigned long own = __get_free_page(GFP_KERNEL);
 	DECLARE_COMPLETION_ONSTACK(never);
-	int err = own ? fki_contig_alloc(2 << 20, &c) : -ENOMEM;
+	int err = own ? fki_mem_open(2 << 20, 2 << 20, 2 << 20, 2 << 20, &c) : -ENOMEM;
 	char *m = c.va;
 	long again, woke;
 
 	if (err) {
-		CHECK(0, "fki_contig_alloc(2 MiB) = %d", err);
+		CHECK(0, "fki_mem_open(2 MiB) = %d", err);
 		goto out;
 	}
 	memcpy(m, shm_msg, sizeof(shm_msg));
@@ -695,7 +693,7 @@ static void t_shm(void)
 	fki_shm_withdraw();	/* (nothing published: nothing happens) */
 out:
 	if (!err)
-		fki_contig_free(&c);
+		fki_mem_close(&c);
 	free_page(own);
 }
 
@@ -847,9 +845,8 @@ static unsigned long free_mb(void)
 static void t_mem(void)
 {
 	static const u32 code[] = { 0xd503245f /* bti c */, 0x52800540 /* mov w0, #42 */, 0xd65f03c0 /* ret */ };
-	struct fki_region r = {}, c = {}, d = {};
+	struct fki_region r = {}, c = {};
 	unsigned long before, after;
-	fki_u64 first;
 	int err, i, v = 0, zero;
 
 	err = fki_region_alloc(3 * PAGE_SIZE + 1, &r);
@@ -892,28 +889,9 @@ static void t_mem(void)
 	}
 	after = free_mb();
 	CHECK(!err && after + 64 > before, "50 times fki_contig_alloc(4 MiB), written, and fki_contig_free(): free memory %lu MiB before, %lu MiB after (the last result %d)", before, after, err);
-	if (!resv)
-		return;
-	/* fki.ko was loaded with reserve_mb=resv: the reservation is what the first call of its size gets, and gets again */
-	err = fki_contig_alloc(resv << 20, &c);
-	first = c.pa;
-	i = fki_contig_alloc(resv << 20, &d);
-	CHECK(!err && c.size == resv << 20 && !memchr_inv(c.va, 0, c.size) && (i || d.pa != c.pa),
-	      "fki_contig_alloc(%lu MiB, what reserve_mb set aside) = %d at pa %#llx; a second one while it is held = %d%s", resv, err, c.pa, i, !i && d.pa == c.pa ? " at the SAME address" : "");
-	if (!i)
-		fki_contig_free(&d);
-	if (err)
-		return;
-	memset(c.va, 0xa5, c.size);
-	fki_contig_free(&c);
-	err = fki_contig_alloc(resv << 20, &c);
-	CHECK(!err && c.pa == first && !memchr_inv(c.va, 0, c.size), "freed and asked for again = %d: at pa %#llx (the reservation is at %#llx), %s", err, c.pa, first,
-	      !err && !memchr_inv(c.va, 0, c.size) ? "zeroed" : "NOT zeroed");
-	if (!err)
-		fki_contig_free(&c);
 }
 
-/* ---- the reservation lent to Linux and taken back ---- */
+/* ---- the foreign kernel's memory: Linux's pages, handed over and given back ---- */
 
 /* An fki parameter's number, as a process reads it; -1 when it cannot be read */
 static long fki_param(const char *name)
@@ -955,99 +933,165 @@ static struct page *page_in(phys_addr_t from, phys_addr_t to)
 	return hit;
 }
 
-struct mem_call { fki_u64 pa, len; int take; };
+struct mem_call { struct fki_region *r; fki_u64 pa, len; int take; };
 static long mem_fn(void *p)
 {
 	struct mem_call *c = p;
 
-	return c->take ? fki_mem_take(c->pa, c->len) : fki_mem_give(c->pa, c->len);
+	return c->take ? fki_mem_take(c->r, c->pa, c->len) : fki_mem_give(c->r, c->pa, c->len);
 }
-static long mem_call(fki_u64 pa, fki_u64 len, int take)
+static long mem_call(struct fki_region *r, fki_u64 pa, fki_u64 len, int take)
 {
-	struct mem_call c = { pa, len, take };
+	struct mem_call c = { r, pa, len, take };
 
 	return in_foreign(mem_fn, &c, NULL);
 }
 
-/*
- * fki.ko was loaded with reserve_mb=resv, 128 or more: Linux has all of it while the foreign kernel has none, a page Linux
- * cannot move in the second of its 32 MiB chunks costs that one and what is on its shorter side, and what the foreign kernel lends of its
- * part comes back zeroed. (What is below the reservation's first block boundary no foreign kernel gets: rest.) leave=1: that page stays, for the unload of fki.ko after it.
- */
-static void t_lend(void)
+/* The MiB of a range that are the foreign kernel's, by fki_mem_held(), all of them zeroed or not; *gap: the first page that is not */
+static long held_mb(const struct fki_region *r, bool *zero, fki_u64 *gap)
 {
+	fki_u64 off, len, sum = 0;
+	int v;
+
+	*zero = true;
+	*gap = 0;
+	for (off = 0; off < r->size; off += len) {
+		v = fki_mem_held(r, r->pa + off, &len);
+		if (v < 0 || !len || len > r->size - off)
+			return -1;
+		if (v) {
+			sum += len;
+			*zero = *zero && !memchr_inv((char *)r->va + off, 0, len);
+		} else if (!*gap) {
+			*gap = r->pa + off;
+		}
+	}
+	return sum >> 20;
+}
+
+/* A piece of len bytes of the range, on a multiple of len, that Linux has and gives up, taken: where it is, or 0 */
+static fki_u64 take_some(struct fki_region *r, fki_u64 len)
+{
+	fki_u64 pa, n;
+
+	for (pa = r->pa; pa < r->pa + r->size; pa += len)
+		if (!fki_mem_held(r, pa, &n) && n >= len && !mem_call(r, pa, len, 1))
+			return pa;
+	return 0;
+}
+
+/*
+ * A range of 160 MiB: 96 of them or some more handed over at the start, more taken and given back, a second foreign kernel's
+ * beside it, all of it Linux's again at the end; then with a page in it that Linux cannot move, which costs what is around it
+ * until it is free. In a zone of movable pages (movablecore=) all of this is certain. Elsewhere Linux gives a pageblock up
+ * whole or not at all, only whole ones can be given to it, and it may put something there that it cannot move.
+ */
+static void t_pages(void)
+{
+	unsigned long m = 1 << 20, some, around;
 	struct fki_region c = {}, d = {};
-	unsigned long size, chunk = 32 << 20, rest, before, after;
+	fki_u64 gap, dgap, len = 0, base, hole;
 	struct page *pg;
-	fki_u64 base;
-	long r[6];
+	bool zero, dzero, movable;
+	long r[6], mb, dmb;
 	int err;
 
-	CHECK(fki_param("reserved_mb") == resv && fki_param("lent_mb") == resv, "fki.ko has %ld MiB reserved, and Linux has %ld of them", fki_param("reserved_mb"),
-	      fki_param("lent_mb"));
-	err = fki_contig_alloc_min(2 << 20, resv << 20, &c);
-	size = c.size;
-	rest = resv - (size >> 20);
-	CHECK(!err && rest < 32 && !memchr_inv(c.va, 0, c.size) && fki_param("lent_mb") == rest, "all of it = %d: %lu MiB, zeroed; Linux has %ld MiB", err, size >> 20,
-	      fki_param("lent_mb"));
+	CHECK(fki_mem_open(0, 2 * m, 2 * m, 2 * m, &c) == -EINVAL && fki_mem_open(4 * m, 2 * m, 4 * m, 4 * m, &c) == -EINVAL &&
+	      fki_mem_open(2 * m, 4 * m, 2 * m, 4 * m, &c) == -EINVAL && fki_mem_open(2 * m, 2 * m, 4 * m, 2 * m, &c) == -EINVAL,
+	      "fki_mem_open() with no head, or head, min, want and max out of order = -EINVAL");
+	err = fki_mem_open(8 * m, 64 * m, 96 * m, 160 * m, &c);
+	CHECK(!err && c.size == 160 * m && !(c.pa & (32 * m - 1)) && virt_to_phys(c.va) == c.pa,
+	      "fki_mem_open(8 MiB in one piece, 64 to 96 MiB, of 160) = %d: %llu MiB at pa %#llx, va %s its address in Linux's map of memory", err, c.size >> 20,
+	      c.pa, !err && virt_to_phys(c.va) == c.pa ? "is" : "is NOT");
 	if (err)
 		return;
 	base = c.pa;
-	memset(c.va, 0xa5, c.size);
-	r[0] = mem_call(base + chunk, 4 << 20, 0);
-	r[1] = mem_call(base + chunk, PAGE_SIZE, 0);
-	r[2] = fki_param("lent_mb");
-	r[3] = mem_call(base + chunk + (4 << 20), PAGE_SIZE, 1);
-	r[4] = mem_call(base + chunk, 4 << 20, 1);
-	r[5] = mem_call(base + size, PAGE_SIZE, 0);
-	CHECK(!r[0] && r[1] == -EINVAL && r[2] == rest + 4 && r[3] == -EINVAL && !r[4] && r[5] == -EFAULT && !memchr_inv(c.va + chunk, 0, 4 << 20) &&
-	      !memchr_inv(c.va, 0xa5, chunk),
-	      "4 MiB lent = %ld, a page of them again = %ld (Linux has %ld MiB), one that is not lent back = %ld, the 4 MiB back = %ld, zeroed; one past the end lent = %ld",
-	      r[0], r[1], r[2], r[3], r[4], r[5]);
-	r[0] = mem_call(base, 2 << 20, 0);
-	fki_contig_free(&c);
-	CHECK(!r[0] && fki_param("lent_mb") == resv, "freed with 2 MiB lent (%ld): Linux has %ld MiB", r[0], fki_param("lent_mb"));
+	movable = page_zonenum(phys_to_page(base)) == ZONE_MOVABLE;
+	some = movable ? 4 * m : pageblock_nr_pages << PAGE_SHIFT;
+	around = movable ? 2 * m : some;
+	mb = held_mb(&c, &zero, &gap);
+	err = fki_mem_held(&c, base, &len);
+	CHECK(mb >= 96 && mb < 128 && zero && err == 1 && len >= 32 * m && fki_param("held_mb") == mb && gap,
+	      "%ld MiB of it are the foreign kernel's (held_mb: %ld), %s, the first %llu in one piece", mb, fki_param("held_mb"), zero ? "zeroed" : "NOT zeroed", len >> 20);
+	CHECK(fki_mem_held(&c, base + c.size, &len) == -EFAULT, "whose the page past the end is = -EFAULT");
 
-	before = ALIGN(base + 1, chunk) - base;	/* what is below the second chunk, and above it */
-	after = size - before - chunk;
-	pg = page_in(base + before, base + before + chunk);
-	CHECK(pg, "a page of Linux's in the reservation%s", pg ? "" : ": none to be had");
+	gap = take_some(&c, some);
+	CHECK(gap && !memchr_inv(phys_to_virt(gap), 0, some) && fki_param("held_mb") == mb + (some >> 20), "%lu MiB more of it: at pa %#llx, zeroed (held_mb: %ld)",
+	      some >> 20, gap, fki_param("held_mb"));
+	if (!gap) {
+		fki_mem_close(&c);
+		return;
+	}
+	memset(phys_to_virt(gap), 0xa5, some);
+	r[0] = mem_call(&c, gap, PAGE_SIZE, 1);
+	r[1] = mem_call(&c, gap + PAGE_SIZE, PAGE_SIZE, 0);
+	r[2] = movable ? mem_call(&c, gap, some, 0) : -EINVAL;
+	r[3] = movable ? mem_call(&c, gap + PAGE_SIZE, PAGE_SIZE, 1) : 0;
+	CHECK(r[0] == -EINVAL && r[1] == (movable ? 0 : -EOPNOTSUPP) && r[2] == -EINVAL && !r[3] && !memchr_inv(phys_to_virt(gap + PAGE_SIZE), movable ? 0 : 0xa5, PAGE_SIZE),
+	      "a page of them again = %ld; one page of them given back = %ld%s", r[0], r[1], movable ? ", all of them with it = -EINVAL, it taken again = 0, zeroed" : "");
+	r[0] = mem_call(&c, gap, some, 0);
+	r[1] = fki_mem_held(&c, gap, &len);
+	r[2] = mem_call(&c, gap, some, 1);
+	CHECK(!r[0] && !r[1] && len >= some && (r[2] ? r[2] == -EBUSY && !movable : !memchr_inv(phys_to_virt(gap), 0, some)), "the %lu MiB given back = %ld, and taken again = %ld%s",
+	      some >> 20, r[0], r[2], r[2] ? ": Linux has something of its own there now" : ", zeroed");
+	mb = fki_param("held_mb");
+	r[0] = mem_call(&c, base + c.size, PAGE_SIZE, 1);
+	r[1] = mem_call(&c, base + c.size, PAGE_SIZE, 0);
+	r[2] = mem_call(&c, base + 1, PAGE_SIZE, 0);
+	r[3] = mem_call(&c, base, 0, 0);
+	CHECK(r[0] == -EFAULT && r[1] == -EFAULT && r[2] == -EINVAL && r[3] == -EINVAL,
+	      "a page past the end taken = %ld, given back = %ld; not on a page's boundary = %ld, of no bytes = %ld", r[0], r[1], r[2], r[3]);
+
+	memset(c.va, 0xa5, 8 * m);
+	err = fki_mem_open(8 * m, 8 * m, 8 * m, 8 * m, &d);
+	dmb = err ? -1 : held_mb(&d, &dzero, &dgap);
+	CHECK(!err && dmb == 8 && dzero && fki_mem_held(&c, d.pa, &len) != 1 && fki_param("held_mb") == mb + 8,
+	      "8 MiB for another foreign kernel meanwhile = %d: at pa %#llx, none of the first one's, zeroed (held_mb: %ld)", err, d.pa, fki_param("held_mb"));
+	if (!err)
+		fki_mem_close(&d);
+	CHECK(!memchr_inv(c.va, 0xa5, 8 * m) && fki_param("held_mb") == mb, "that one gone: the first one's memory is as it was (held_mb: %ld)", fki_param("held_mb"));
+	fki_mem_close(&c);
+	CHECK(fki_param("held_mb") == 0, "closed: held_mb is %ld", fki_param("held_mb"));
+
+	pg = page_in(base + 64 * m, base + 96 * m);
+	CHECK(pg, "a page of Linux's in the range%s", pg ? "" : ": none to be had");
 	if (!pg)
 		return;
 	memset(page_address(pg), 0x5a, PAGE_SIZE);
-	err = fki_contig_alloc(size, &c);
-	CHECK(err == -EBUSY && fki_param("lent_mb") == resv, "all of it, with that page there = %d; Linux has %ld MiB", err, fki_param("lent_mb"));
-	err = fki_contig_alloc_min(max(before, after) + (2 << 20), size, &c);
-	CHECK(err == -EBUSY, "%lu MiB or more of it = %d", (max(before, after) >> 20) + 2, err);
-	err = fki_contig_alloc_min(2 << 20, size, &c);
-	CHECK(!err && c.pa == (after > before ? base + before + chunk : base) && c.size == max(before, after) && !memchr_inv(c.va, 0, c.size) &&
-	      fki_param("lent_mb") == resv - (c.size >> 20), "2 MiB or more of it = %d: %llu MiB from %llu MiB on, zeroed; Linux has %ld MiB", err, c.size >> 20,
-	      (c.pa - base) >> 20, fki_param("lent_mb"));
-	if (!err) {
-		int e2 = mem_call(page_to_phys(pg), PAGE_SIZE, 1);
-
-		CHECK(e2 == -EFAULT, "that page, which is not in it, taken = %d", e2);
-		fki_contig_free(&c);
-	}
-	CHECK(!memchr_inv(page_address(pg), 0x5a, PAGE_SIZE), "that page is as it was");
-	if (leave)
-		return;
-	__free_page(pg);
-	err = fki_contig_alloc(size, &d);
-	CHECK(!err && d.pa == base && !memchr_inv(d.va, 0, d.size), "all of it, once that page is free = %d, zeroed", err);
+	hole = ALIGN_DOWN(page_to_phys(pg), around);
+	err = fki_mem_open(8 * m, 160 * m, 160 * m, 160 * m, &c);
+	CHECK(err == -EBUSY && fki_param("held_mb") == 0, "160 MiB of 160, with that page there = %d (held_mb: %ld)", err, fki_param("held_mb"));
 	if (!err)
-		fki_contig_free(&d);
+		fki_mem_close(&c);
+	err = fki_mem_open(8 * m, 64 * m, 160 * m, 160 * m, &c);
+	CHECK(!err && c.pa == base, "64 MiB of them or more = %d: the range at pa %#llx again", err, c.pa);
+	if (!err) {
+		mb = held_mb(&c, &zero, &gap);
+		err = fki_mem_held(&c, hole, &len);
+		CHECK(mb >= 64 && zero && !err && len >= around, "%ld MiB, %s, and not the %lu at %#llx, where that page is", mb, zero ? "zeroed" : "NOT zeroed", around >> 20, hole);
+		r[0] = mem_call(&c, page_to_phys(pg), PAGE_SIZE, 1);
+		r[1] = !memchr_inv(page_address(pg), 0x5a, PAGE_SIZE);
+		__free_page(pg);
+		r[2] = mem_call(&c, hole, around, 1);
+		r[3] = held_mb(&c, &zero, &gap);
+		CHECK(r[0] == -EBUSY && r[1] && (r[2] ? r[2] == -EBUSY && !movable : r[3] == mb + (around >> 20)) && zero, "that page taken = %ld, and it is %s; what is around it once Linux is done with it = %ld: %ld MiB, %s",
+		      r[0], r[1] ? "as it was" : "NOT as it was", r[2], r[3], zero ? "zeroed" : "NOT zeroed");
+		fki_mem_close(&c);
+	} else {
+		__free_page(pg);
+	}
+	CHECK(fki_param("held_mb") == 0, "closed: held_mb is %ld", fki_param("held_mb"));
 }
 
 /* fki.ko was loaded with a carve-out (carve_base=, carve_mb=) that run.sh chose to be refused: want is the error */
 static void t_carve(void)
 {
 	struct fki_region c = {};
-	int err = fki_contig_alloc(2 << 20, &c);
+	int err = fki_mem_open(2 << 20, 2 << 20, 2 << 20, 2 << 20, &c);
 
-	CHECK(err == want, "fki_contig_alloc(2 MiB) with that carve-out = %d (to be %ld)", err, want);
+	CHECK(err == want, "fki_mem_open(2 MiB) with that carve-out = %d (to be %ld)", err, want);
 	if (!err)
-		fki_contig_free(&c);
+		fki_mem_close(&c);
 }
 
 /* ---- kernel faults of the foreign kernel ---- */
@@ -1210,7 +1254,7 @@ static void t_window(void)
 static const struct { const char *name; void (*fn)(void); } tests[] = {
 	{ "enter", t_enter }, { "clock", t_clock }, { "idle", t_idle }, { "cpus", t_cpus }, { "net", t_net }, { "netwake", t_netwake },
 	{ "chan", t_chan }, { "shm", t_shm },
-	{ "file", t_file }, { "blob", t_blob }, { "mem", t_mem }, { "lend", t_lend }, { "carve", t_carve }, { "fault", t_fault }, { "undef", t_undef }, { "window", t_window }, { "fp", t_fp },
+	{ "file", t_file }, { "blob", t_blob }, { "mem", t_mem }, { "pages", t_pages }, { "carve", t_carve }, { "fault", t_fault }, { "undef", t_undef }, { "window", t_window }, { "fp", t_fp },
 };
 
 static int __init ifacetest_init(void)

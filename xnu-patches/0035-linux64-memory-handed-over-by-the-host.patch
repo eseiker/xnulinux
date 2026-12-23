@@ -1,0 +1,187 @@
+From: xnulinux
+Subject: [PATCH] linux64: memory the host has not handed over yet
+
+The kernel starts with the pages the host has for it (LINUX64_BALLOON_RUN) of the range of physical memory it is told of:
+the others have their vm_page, count as wired and are not touched until linux64_mem_grow() has asked the host for them
+(kexts/XnuBalloon). So the range needs no memory in one piece, and may be larger than what the host can spare at the start.
+---
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2991,7 +2991,13 @@ pmap_next_page_hi(
+ 	ppnum_t            * pnum,
+ 	__unused boolean_t might_free)
+ {
+-	return pmap_next_page(pnum);
++	/* LINUX64 (xnulinux): what is taken for good is memory the host has handed over (its other pages stay out of vm_pages) */
++	do {
++		if (!pmap_next_page(pnum)) {
++			return FALSE;
++		}
++	} while (linux64_page_absent(*pnum));
++	return TRUE;
+ }
+ 
+ 
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -97,9 +97,11 @@
+ #include <libkern/coreanalytics/coreanalytics.h>
+ #include <libkern/kernel_mach_header.h>
+ #include <kern/backtrace.h>
++#include <kern/bits.h>
+ #include <kern/telemetry.h>
+ 
+ #include <vm/vm_protos_internal.h>
++#include <linux64/linux64.h>
+ #include <vm/memory_object.h>
+ #include <vm/vm_purgeable_internal.h>
+ #include <vm/vm_compressor_internal.h>
+@@ -2597,6 +2599,111 @@ uint64_t secluded_shutoff_headroom = 150 * 1024 * 1024; /* original value from N
+ extern void patch_low_glo_vm_page_info(void *, void *, uint32_t);
+ #endif
+ 
++/*
++ * LINUX64 (xnulinux): the host hands the memory over page by page. The physical range the kernel is told of at its boot
++ * (max_mem) is all it can ever have, and any page of it may be the host's: such a page has its vm_page, counts as wired and
++ * is not touched. linux64_mem_grow() asks for them later. (What the balloon, kexts/XnuBalloon, lends is wired by the
++ * balloon and is not in this map.)
++ */
++static bitmap_t *linux64_absent_map;    /* by the index into vm_pages: the host's pages, never handed over so far */
++static uint32_t linux64_absent_count;
++
++/* Whether the page is the host's. While the system starts, on its one CPU: the last run the host told of is kept. */
++int
++linux64_page_absent(unsigned int pnum)
++{
++	static ppnum_t first, end;
++	static int absent;
++
++	if (linux64_hook == 0) {
++		return 0;
++	}
++	if (pnum < first || pnum >= end) {
++		struct linux64_balloon_req q = { .op = LINUX64_BALLOON_RUN, .pa = ptoa_64(pnum), .result = -1 };
++
++		linux64_call(LINUX64_CALL_BALLOON, &q);
++		if (q.result < 0 || q.len < PAGE_SIZE) {
++			panic("linux64: whose the page %#x is, the host does not say (%lld)", pnum, (long long)q.result);
++		}
++		first = pnum;
++		end = pnum + (ppnum_t)atop_64(q.len);
++		absent = q.result == 0;
++	}
++	return absent;
++}
++
++/* How many bytes of its memory the system has not been handed yet */
++uint64_t
++linux64_mem_absent(void)
++{
++	return ptoa_64(os_atomic_load(&linux64_absent_count, relaxed));
++}
++
++/*
++ * One more piece of the memory asked of the host and freed to the system: 32 MiB of it, and where the host has a
++ * page there that it cannot move, half of that and half again, down to 2 MiB (Linux may give up a pageblock, of a size of
++ * its own, only whole). One thread's (the balloon's), which goes round: each call is for half the piece the last one did
++ * not get, or for the one after it. The bytes there are more; a negative errno of the host's for a piece it does not hand
++ * over now (-EBUSY: Linux has a page in it that it cannot move); 0 at the end of the round.
++ */
++int64_t
++linux64_mem_grow(void)
++{
++	const ppnum_t least = (ppnum_t)atop_64(2ULL << 20), most = (ppnum_t)atop_64(32ULL << 20);
++	static uint32_t next;
++	static ppnum_t limit;           /* what is asked for at next: this much at most; 0: any */
++	struct linux64_balloon_req q = { .op = LINUX64_BALLOON_TAKE, .result = -1 };
++	uint32_t i = next, end;
++	ppnum_t piece = limit ? limit : most;
++
++	if (linux64_mem_absent() == 0) {
++		return 0;
++	}
++	while (i < vm_pages_count && !bitmap_test(linux64_absent_map, i)) {
++		i = linux64_absent_map[bitmap_index(i)] >> bitmap_bit(i) ? i + 1 : (i | 63) + 1;
++	}
++	if (i >= vm_pages_count) {
++		next = 0;
++		limit = 0;
++		return 0;
++	}
++	while (piece > least && (vm_pages_first_pnum + i) % piece != 0) {
++		piece /= 2;
++	}
++	end = MIN(vm_pages_count, i + piece - (vm_pages_first_pnum + i) % piece);
++	for (next = i + 1; next < end && bitmap_test(linux64_absent_map, next);) {
++		next++;
++	}
++	end = next;
++
++	q.pa = ptoa_64(vm_pages_first_pnum + i);
++	q.len = ptoa_64(end - i);
++	linux64_call(LINUX64_CALL_BALLOON, &q);
++	if (q.result != 0) {
++		limit = end - i > least ? piece / 2 : 0;
++		if (limit != 0) {
++			next = i;
++		}
++		return q.result;
++	}
++
++	limit = 0;
++	/* they were counted as wired (vm_page_bootstrap) */
++	vm_page_lockspin_queues();
++	vm_page_wire_count -= end - i;
++	vm_page_wire_count_initial -= end - i;
++	if (vm_page_wire_count_on_boot != 0) {
++		vm_page_wire_count_on_boot -= end - i;
++	}
++	vm_page_unlock_queues();
++	os_atomic_sub(&linux64_absent_count, end - i, relaxed);
++	for (; i < end; i++) {
++		bitmap_clear(linux64_absent_map, i);
++		vm_page_release(vm_page_get(i), VMP_RELEASE_NONE);
++	}
++	return (int64_t)q.len;
++}
++
+ void vm_page_release_startup(vm_page_t mem);
+ __mockable void
+ pmap_startup(
+@@ -2644,6 +2751,12 @@ pmap_startup(
+ 		kprintf("Filling vm_pages with pattern: 0x%x\n", fillval);
+ 	}
+ 
++	if (linux64_hook) {
++		vm_size_t map_size = BITMAP_SIZE(pmap_free_pages_span());
++
++		linux64_absent_map = pmap_steal_memory(map_size, sizeof(bitmap_t));
++		bzero(linux64_absent_map, map_size);
++	}
+ #if XNU_VM_HAS_LINEAR_PAGES_ARRAY
+ 	mem_sz  = ptoa(pmap_free_pages_span());
+ #if HAS_MTE
+@@ -2769,6 +2882,11 @@ pmap_startup(
+ 
+ 		++vm_pages_count;
+ 		vm_page_init(vm_page_get(i), phys_page);
++		if (linux64_page_absent(phys_page)) {
++			bitmap_set(linux64_absent_map, i);
++			linux64_absent_count++;
++			continue;
++		}
+ 		if (fillval) {
+ 			fillPage(phys_page, fillval);
+ 		}
+@@ -2793,6 +2911,9 @@ pmap_startup(
+ 	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+ 	printf("pmap_startup() init/release time: %lld microsec\n",
+ 	    (now_ns - start_ns) / NSEC_PER_USEC);
++	if (linux64_absent_count) {
++		printf("linux64: %u of %u pages are the host's until it hands them over\n", linux64_absent_count, vm_pages_count);
++	}
+ #if XNU_VM_HAS_DELAYED_PAGES
+ 	printf("pmap_startup() delayed init/release of %d pages\n",
+ 	    vm_delayed_count);

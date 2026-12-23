@@ -2,13 +2,14 @@
 /* What the freestanding init programs (init-iface.c, init-xnu.c) need: Linux system calls, console output, finit_module. */
 #pragma once
 
-static long sc(long n, long a, long b, long c, long d, long e)
+static long sc6(long n, long a, long b, long c, long d, long e, long f)
 {
 	register long x8 __asm__("x8") = n, x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c,
-		x3 __asm__("x3") = d, x4 __asm__("x4") = e;
-	__asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory");
+		x3 __asm__("x3") = d, x4 __asm__("x4") = e, x5 __asm__("x5") = f;
+	__asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
 	return x0;
 }
+static long sc(long n, long a, long b, long c, long d, long e) { return sc6(n, a, b, c, d, e, 0); }
 
 /* the compiler may call these for structure copies and initializers (-nostdlib) */
 void *memset(void *d, int c, unsigned long n) { unsigned char *p = d; while (n--) *p++ = (unsigned char)c; return d; }
@@ -32,6 +33,10 @@ void *memcpy(void *d, const void *s, unsigned long n) { unsigned char *p = d; co
 #define SYS_nanosleep 101
 #define SYS_clone 220
 #define SYS_wait4 260
+#define SYS_pipe2 59
+#define SYS_vmsplice 75
+#define SYS_munmap 215
+#define SYS_mmap 222
 
 static int len(const char *s) { int n = 0; while (s[n]) n++; return n; }
 static void say(const char *s) { sc(SYS_write, 1, (long)s, len(s), 0, 0); }

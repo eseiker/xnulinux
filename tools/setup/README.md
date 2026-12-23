@@ -5,7 +5,7 @@
 Linux, another machine, or a virtual machine. It is one command around scripts that can each be used alone.
 
     tools/xnulinux setup --from DIR    # DIR: what tools/asahi/mac/prepare.sh made in macOS (tools/asahi/README.md)
-    xnulinux boot                      # memory for the hosted system in the next boot, once; `boot always`: in every one
+    xnulinux boot                      # movablecore=75% in the next boot, once; `boot always`: in every one
     sudo reboot
     xnulinux start                     # then `xnulinux view`, or `xnulinux vt`; `xnulinux stop`
     xnulinux status                    # what is there and what is missing

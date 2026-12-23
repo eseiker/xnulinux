@@ -23,7 +23,7 @@
 #ifndef _LINUX64_ABI_H_
 #define _LINUX64_ABI_H_
 
-#define LINUX64_ABI_VERSION 13	/* 13: the balloon's TARGET reports XNU's spare memory (12: LINUX64_CALL_BALLOON) */
+#define LINUX64_ABI_VERSION 14	/* 14: LINUX64_BALLOON_RUN: XNU starts without the pages the host has not handed over (13: TARGET reports the spare memory) */
 
 enum linux64_call {
 	LINUX64_CALL_KERNEL_TABLES  = 210,	/* boot: a1 = XNU's kernel L1 table; the host installs its kernel-range entries */
@@ -59,7 +59,7 @@ enum linux64_call {
 					 * negative errno into *a1 */
 	LINUX64_CALL_CHAN           = 824,	/* a1 = struct linux64_chan_req: one of the byte channels to the host's processes */
 	LINUX64_CALL_SHM            = 825,	/* a1 = struct linux64_shm_req: memory of XNU's for the host's processes to map */
-	LINUX64_CALL_BALLOON        = 826,	/* a1 = struct linux64_balloon_req: memory of XNU's lent to the host, and back */
+	LINUX64_CALL_BALLOON        = 826,	/* a1 = struct linux64_balloon_req: XNU's memory: what it has of it, lent to the host, and back */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
@@ -233,11 +233,16 @@ struct linux64_shm_req {
 };
 
 /*
- * The balloon (LINUX64_CALL_BALLOON): memory XNU lends the host while it does not need it. LINUX64_BALLOON_TARGET:
- * result is how many bytes the host wants lent (its user sets it; XNU lends or takes back towards it at its own pace);
+ * XNU's memory (LINUX64_CALL_BALLOON): the host hands it over page by page. The range of physical addresses XNU is told
+ * of at its boot (dram-base, dram-size) is all it can ever have; each page of it is XNU's or the host's.
+ * LINUX64_BALLOON_RUN: whose the page at pa is: result 1 (XNU's) or 0 (the host's: not handed over, or lent), and len
+ * the bytes from there on that are the same one's; -EFAULT outside the range. XNU asks as it starts, and leaves the
+ * host's pages alone until it has taken them (below). The kernel image, the boot data and what follows them are its own.
+ * LINUX64_BALLOON_TARGET: result is how many bytes of the range the host wants to have, those not handed over yet included
+ * (its user sets it; XNU lends or takes back towards it at its own pace);
  * pa is what XNU has spare as it asks (bytes of free, inactive and speculative pages), for the host to size it by.
  * LINUX64_BALLOON_GIVE: the len bytes at physical address pa (whole pages, wired by the lender) are the host's until
- * LINUX64_BALLOON_TAKE gives them back, zeroed; XNU touches none of them meanwhile. result: 0 or a negative errno of
+ * LINUX64_BALLOON_TAKE makes them (or pages not handed over yet) XNU's, zeroed; XNU touches none of the host's. result: 0 or a negative errno of
  * the host's: -EINVAL (not whole pages; some lent already, or not lent), -EFAULT (not XNU's memory), -EOPNOTSUPP (memory
  * the host cannot take back: lend no more), -EBUSY (not now: again later).
  */
@@ -245,6 +250,7 @@ enum linux64_balloon_op {
 	LINUX64_BALLOON_TARGET = 0,
 	LINUX64_BALLOON_GIVE   = 1,
 	LINUX64_BALLOON_TAKE   = 2,
+	LINUX64_BALLOON_RUN    = 3,
 };
 struct linux64_balloon_req {
 	__UINT64_TYPE__ op;

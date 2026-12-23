@@ -5,14 +5,12 @@
 # ../mac.conf). The modules are DKMS's (tools/dkms/install.sh), or fki.ko and xnu.ko in that directory where they are built
 # for this kernel (modules.sh). Nothing is loaded at boot: the collection is read from that directory's fw/ through the
 # kernel's firmware path (given back by stop.sh), and the run's files are in its run/.
-#   CPU_LIST (every CPU, the fastest first: XNU boots on the first), CPUS (CPU_LIST's count), RAM_MB, BOOTARGS.
+#   CPU_LIST (every CPU, the fastest first: XNU boots on the first), CPUS (CPU_LIST's count), BOOTARGS.
 #   XNU's CPU gives its Linux CPU back while it is idle, or preempted in user code, and at least every 2 ms in its
 #   kernel (docs/smp.md), so the host keeps what the hosted system does not use. CPU_LIST=6,7 CPUS=2: two cores only
-#   RESERVE_MB (on a cma= boot, what fki.ko has reserved since the boot, else the area less 256 MiB: 5888 of cma=6G; 0: none)
-#   RAM_MB on a cma= boot: the reservation less 250 MiB or so, and no more than half of the machine's memory: it is all taken
-#              out of Linux's hands when the hosted system starts, and lent back from there (BALLOON). More by hand
-#   RAM_MIN_MB (4096, or RAM_MB where that is less) with a reservation: Linux has that memory until now, and where it has
-#              pages there that cannot be moved, the hosted system starts with the largest piece, down to this much
+#   RAM_MB (half of the machine's memory, 48 GiB at most) what the hosted system can have. Linux's pages, handed over as they can be:
+#              it starts with half of what Linux has available then, and is handed more, or lends it back, while it runs (BALLOON)
+#   RAM_MIN_MB (4096, or RAM_MB where that is less) with less than this from Linux it does not start
 #   DISK (../mac.img): the disk elsewhere, e.g. on a drive whose filesystem cannot hold this directory's links
 #   GPU (auto where drm/xnudrmd and a render node are there; off: the hosted system renders on its CPUs) the GPU
 #              bridge: drm/xnudrmd on the host's render node
@@ -20,16 +18,14 @@
 #              MODEL=VirtualMac2,1 SOC_NAME="Apple Virtual" PRODUCT_NAME=xnulinux NOTCH=0: a virtual Mac
 #   NOTCH (identity.sh: the panel's mode, 3024x1964, where Linux shows it with its notch, else 0) the hosted system's
 #              screen is that panel, from its boot on and at twice the density; 0: a plain rectangle of any mode
-#   BALLOON (auto on a boot with fki's reservation; off: the size is left to balloon_mb by hand) balloon.sh sizes the
-#              balloon so that the host and the hosted system keep alike headroom
+#   BALLOON (auto; off: the hosted system starts with all of RAM_MB, and balloon_mb is left to be set by hand) balloon.sh sizes
+#              the balloon so that the host and the hosted system keep alike headroom
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for fb2png.py and xnu-stream.py
 #   FB_MAX (3840x2400) the largest display mode xnu-vt --mode or fb_mode may ask for (a MacBook's panel: native@2)
-# The hosted system's memory, by what this boot's command line has (boot-once.sh):
-#   cma=6G@0x10180000000  fki.ko takes RESERVE_MB (5888) of that area when it loads, at boot (boot-once.sh) or here, and
-#                         lends it to Linux until xnu.ko starts and after it ends; the Mac's GPU driver stays up.
-#                         Any size does (cma=23G@...: 23296): Linux uses what the hosted system does not, for pages it can move
-#   mem=6G                the stretch of RAM Linux left out, as fki's carve-out; the Mac's GPU driver does not come up
-#   neither               2 GiB asked of Linux in one piece, which a desktop that has run for a while does not have
+# The hosted system's memory is Linux's, on any boot. Best is one with movablecore=75% (boot-once.sh), where Linux can move
+# what it has in most of the memory; without it, what a driver or the kernel has somewhere stays, and the longer Linux has
+# run the less it can give up. On a boot with mem=6G it is the stretch of RAM Linux left out, as fki's carve-out, all of it
+# from the start (the Mac's GPU driver does not come up on such a boot).
 set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd); V=$(dirname "$H")
 R=$(cd "$(dirname "$(readlink -f "$0")")/../../.." && pwd)	# this checkout
@@ -89,20 +85,8 @@ chown "${SUDO_UID:-0}:${SUDO_GID:-0}" "$FB"; chmod 644 "$FB"
 rm -f "$H/run/keystore.bin"; truncate -s 1M "$H/run/keystore.bin"
 chown -R "${SUDO_UID:-0}:${SUDO_GID:-0}" "$H/run"
 
-CARVE=
-CMA_MB=$(( $(awk '/^CmaTotal:/ {print $2}' /proc/meminfo) / 1024 ))
-if grep -qE '(^| )cma=' /proc/cmdline && [ "$CMA_MB" -ge 2048 ] && [ "${RESERVE_MB:-}" != 0 ]; then
-  # fki.ko takes the area when it loads: all of it but 256 MiB, which stays the drivers' (DMA). RESERVE_MB=0: no
-  # reservation, XNU's DRAM asked of Linux in one piece when xnu.ko loads (RAM_MB, as on a boot without cma=)
-  HAVE=$(fki_param reserved_mb)
-  [ "$HAVE" != 0 ] || HAVE=$(( (CMA_MB - 256) / 2 * 2 ))
-  RESERVE_MB=${RESERVE_MB:-$HAVE}
-  MOST=$((RESERVE_MB - 32 - 132 - FB_MB))	# up to 32 MiB to the first block boundary, then the image, the boot data and the screen
-  HALF=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 2048 ))
-  RAM_MB=${RAM_MB:-$((MOST < HALF ? MOST : HALF))}
-  RAM_MIN_MB=${RAM_MIN_MB:-$((RAM_MB < 4096 ? RAM_MB : 4096))}
-  CARVE="reserve_mb=$RESERVE_MB"
-elif grep -qw 'mem=6G' /proc/cmdline; then
+CARVE=; RAM_MIN_MB=${RAM_MIN_MB:-}; START_WITHOUT=0
+if grep -qw 'mem=6G' /proc/cmdline; then
   # where this boot has things, for the record and for the checks below
   { echo "== cmdline"; cat /proc/cmdline; echo "== iomem"; grep -E 'System RAM|Kernel|reserved' /proc/iomem
     echo "== memblock reserved"; cat /sys/kernel/debug/memblock/reserved; } > "$H/run/hostinfo-mem.txt" 2>&1
@@ -130,8 +114,15 @@ PY
   CARVE="carve_base=$CARVE_BASE carve_mb=$CARVE_MB"
   echo "carve-out: $CARVE_MB MiB at $CARVE_BASE, RAM_MB=$RAM_MB"
 else
-  RESERVE_MB=
-  RAM_MB=${RAM_MB:-1900}	# with the image under 2 GiB, the block asked of Linux in one piece
+  mib() { echo $(( $(awk -v f="$1:" '$1 == f { print $2 }' /proc/meminfo) / 1024 )); }
+  HALF=$(( $(mib MemTotal) / 2 )); RAM_MB=${RAM_MB:-$((HALF < 49152 ? HALF : 49152))}	# (xnu.ko takes less than 56 GiB)
+  RAM_MIN_MB=${RAM_MIN_MB:-$((RAM_MB < 4096 ? RAM_MB : 4096))}
+  if [ "${BALLOON:-auto}" != off ]; then	# what it does not start with (balloon_mb): it is handed over when balloon.sh says so
+    START_WITHOUT=$(( RAM_MB - $(mib MemAvailable) / 2 ))
+    [ $START_WITHOUT -le $((RAM_MB - RAM_MIN_MB)) ] || START_WITHOUT=$((RAM_MB - RAM_MIN_MB))
+    [ $START_WITHOUT -ge 0 ] || START_WITHOUT=0
+  fi
+  echo "memory: $((RAM_MB - START_WITHOUT)) MiB of Linux's for the hosted system at its start, $RAM_MB at most"
 fi
 
 # the collection and the trust cache: ./fw/xnu, where the kernel's firmware loader looks for this run
@@ -176,37 +167,33 @@ if [ "$GPU" = auto ]; then
 fi
 ID=$(printf %s "$BOOT_UUID" | sha256sum | tr a-f A-F)
 for try in 1 2 3; do
-  # one physically contiguous block from Linux, or the reservation it has had until now: the page cache out first
-  if [ -z "$CARVE" ] || [ "$(fki_param lent_mb)" != 0 ]; then
-    sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory
-  fi
+  # Linux's memory: the page cache out first, which is less to move
+  if [ -z "$CARVE" ]; then sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory; fi
   T0=$(date +%s)
-  setsid nohup insmod "$XNU_KO" mode=3 cpus="$CPUS" ram_mb="$RAM_MB" ram_min_mb="${RAM_MIN_MB:-0}" image=xnu/kc.bin trustcache=xnu/trustcache-mac.bin \
+  setsid nohup insmod "$XNU_KO" mode=3 cpus="$CPUS" ram_mb="$RAM_MB" ram_min_mb="${RAM_MIN_MB:-0}" balloon_mb="$START_WITHOUT" image=xnu/kc.bin trustcache=xnu/trustcache-mac.bin \
     disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
     input_in="$H/run/input" fb_dump="$FB" fb_dump_ms="$FB_MS" fb_max_width="${FB_MAX%x*}" fb_max_height="${FB_MAX#*x}" keystore="$H/run/keystore.bin" bootargs="\"$BOOTARGS\"" \
     serial="XN${ID:0:10}" ecid="0x${ID:10:12}" ecpus="$ECPUS" \
     model="$MODEL" soc_name="\"$SOC_NAME\"" product_name="\"$PRODUCT_NAME\"" "${SCREEN[@]}" > "$H/run/insmod.log" 2>&1 < /dev/null &
   INSMOD=$!
-  # its memory first: Linux moves out of the reservation what it has there, some seconds of work on a full machine
+  # its memory first: Linux moves out of the way what it has there, some seconds of work on a full machine
   while kill -0 $INSMOD 2>/dev/null; do
     LOG=$(journalctl -k -b -q --no-pager -o cat --since "@$T0")
-    ! grep -qE 'xnu: contiguous (DRAM at|allocation failed)' <<< "$LOG" || break
+    ! grep -qE "xnu: (DRAM at|no memory for XNU's DRAM)" <<< "$LOG" || break
     sleep 0.5
   done
   sleep 6
   LOG=$(journalctl -k -b -q --no-pager -o cat --since "@$T0")
-  echo "$LOG" | grep -q "contiguous allocation failed" || break
-  echo "try $try: no contiguous memory for XNU's DRAM ($(grep MemAvailable /proc/meminfo | tr -s ' '))"
-  if [ "${CARVE%%=*}" = reserve_mb ]; then
-    grep 'cannot move now' <<< "$LOG" >&2 || true
-    [ $try != 3 ] || { echo "Linux has pages in the reservation that it cannot move: a smaller RAM_MIN_MB (it was $RAM_MIN_MB), or right after a boot" >&2; exit 1; }
-  else
-    [ $try != 3 ] && [ -z "$CARVE" ] || { echo "$LOG" | grep -E '^fki:' | tail -5 >&2; echo "it needs a boot with its memory set aside (boot-once.sh)" >&2; exit 1; }
+  echo "$LOG" | grep -q "xnu: no memory for XNU's DRAM" || break
+  echo "try $try: no memory for the hosted system ($(grep MemAvailable /proc/meminfo | tr -s ' '))"
+  grep '^fki: Linux ' <<< "$LOG" >&2 || true
+  if [ $try = 3 ] || [ -n "$CARVE" ]; then
+    echo "$LOG" | grep -E '^fki:' | tail -5 >&2
+    echo "with a smaller RAM_MIN_MB (it was ${RAM_MIN_MB:-$RAM_MB}), or sooner after a boot, best one that keeps memory for it (boot-once.sh)" >&2; exit 1
   fi
   sleep 5
 done
 echo "$LOG" | grep -E '^fki: (xnu|carve|[0-9])' | tail -25 | cut -c1-160
-! grep 'cannot move now' <<< "$LOG" || echo "less memory than RAM_MB=$RAM_MB for the hosted system this time (that line): RAM_MIN_MB=$RAM_MB would have refused it"
 # the hosted console and the screen, for the user who started this
 [ ! -e /dev/xnu-chan0 ] || chown "${SUDO_UID:-0}" /dev/xnu-chan0
 chmod a+r "$FB" 2>/dev/null || true
@@ -223,8 +210,8 @@ if command -v systemd-inhibit > /dev/null; then
     bash -c 'while [ -d /sys/module/xnu ]; do sleep 5; done' > /dev/null 2>&1 < /dev/null &
   echo "sleep blocked while the hosted system runs (stop.sh first, then suspend)"
 else echo "no systemd-inhibit: do not suspend while the hosted system runs (the machine freezes on resume)" >&2; fi
-# the balloon lends only into fki's reservation (with none the host answers that it cannot take memory back)
-if [ "${CARVE%%=*}" = reserve_mb ] && [ "${BALLOON:-auto}" != off ]; then
+# (a carve-out is no memory of Linux's, which could be lent)
+if [ -z "$CARVE" ] && [ "${BALLOON:-auto}" != off ]; then
   setsid nohup bash "$H/balloon.sh" > "$H/run/balloon.log" 2>&1 < /dev/null &
   echo "balloon: sized to keep both systems' headroom alike (run/balloon.log; BALLOON=off: by hand)"
 fi

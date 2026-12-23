@@ -77,14 +77,14 @@ jobs:
           L=$(sudo losetup -fP --show /tmp/disk); sudo udevadm settle; sudo mkfs.vfat -F 32 ${L}p1 > /dev/null
           look() { sudo mount ${L}p1 /tmp/esp; "$@"; sudo umount /tmp/esp; }
           fill() { sudo mkdir -p /tmp/esp/loader/entries; printf 'title CentOS\nversion 2\nsort-key bootc-centos-0\nlinux /b/vmlinuz\ninitrd /b/initrd\noptions root=UUID=x composefs=%s rw\n' $X | sudo tee /tmp/esp/loader/entries/bootc_centos-2-1.conf; }
-          boot() { sudo ARGS='cma=6G@0x10180000000 nokaslr' EFIVARS=/tmp/host/efivars bash tools/asahi/host/boot-once.sh "$@"; }
-          args() { [ "$(grep -c 'rw cma=6G@0x10180000000 nokaslr$' /tmp/esp/loader/entries/$1)" = "$2" ]; }
+          boot() { sudo EFIVARS=/tmp/host/efivars bash tools/asahi/host/boot-once.sh "$@"; }
+          args() { [ "$(grep -c 'rw movablecore=75%$' /tmp/esp/loader/entries/$1)" = "$2" ]; }
           look fill; boot
           look args 0-xnulinux.conf 1; look args bootc_centos-2-1.conf 0; look cat /tmp/esp/loader/entries/0-xnulinux.conf
           grep -x 'set-oneshot 0-xnulinux.conf' /tmp/host/bootctl.calls; ! grep -q "${L}p1" /proc/mounts
-          cat /etc/systemd/system/xnulinux-fki.service; systemd-analyze verify /etc/systemd/system/xnulinux-{fki,boot-once}.service
+          systemd-analyze verify /etc/systemd/system/xnulinux-boot-once.service
           boot always; look args bootc_centos-2-1.conf 1; look test ! -e /tmp/esp/loader/entries/0-xnulinux.conf
-          boot remove; look args bootc_centos-2-1.conf 0; test ! -e /etc/xnulinux-boot-args; test ! -e /etc/systemd/system/xnulinux-fki.service
+          boot remove; look args bootc_centos-2-1.conf 0; test ! -e /etc/xnulinux-boot-args
           sudo losetup -d $L
       - name: Remove
         run: sudo bash tools/bootc/install.sh remove && test ! -e /var/lib/xnulinux/modules && test ! -e /etc/systemd/system/xnulinux-modules.service

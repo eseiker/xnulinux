@@ -10,13 +10,13 @@
 # the user and asks sudo itself: sudo before it would drop KDIR.
 #   run.sh            every group but the last two
 #   run.sh NAME...    only these: enter clock idle cpus mem window fault fp file blob net netq netwake chan shm unload
-#                     reload cpulist cpulist-bad reserve carve carve-hole lend
+#                     reload cpulist cpulist-bad carve carve-hole pages
 # On a host that cannot build (an image-based system, whose compilers are in a container that may not load modules:
 # SELinux denies module_load to a container's spc_t), the two halves apart:
 #   run.sh --build DIR            the test module and the helpers into DIR, where the kernel tree and cc are
 #   BUILT=DIR run.sh [NAME...]    the checks with those, as root on the host (insmod, ip, losetup, dmesg; no compiler)
-# lend asks Linux for all the memory it has free, to find a page of its own in the reservation: by name too. It needs a CMA
-# area with 160 MiB free.
+# pages asks Linux for all the memory it has free, to find a page of its own in the foreign kernel's range: by name too.
+# It needs 160 MiB that Linux can give up, which a boot with movablecore= has for certain.
 # The helpers are dynamically linked: built in a container of the host's own distribution, they run on it.
 # carve-hole loads fki.ko with a carve-out where the machine has no memory at all. An fki.ko that does not refuse that
 # one maps it, and the machine stops at the first access: ask for it by name, where that can be afforded.
@@ -24,7 +24,7 @@
 set -u
 D=$(cd "$(dirname "$0")" && pwd); P=$(cd "$D/../../.." && pwd); K=${KDIR:-/lib/modules/$(uname -r)/build}
 S=sudo; [ "$(id -u)" = 0 ] && S=
-all="enter clock idle cpus mem window fault fp file blob net netq netwake chan shm unload reload cpulist cpulist-bad reserve carve"
+all="enter clock idle cpus mem window fault fp file blob net netq netwake chan shm unload reload cpulist cpulist-bad carve"
 build=
 if [ "${1:-}" = --build ]; then
   [ $# = 2 ] || { echo "usage: run.sh --build DIR" >&2; exit 2; }
@@ -37,7 +37,7 @@ fi
 was=no
 if [ -z "$build" ] && [ -d /sys/module/fki ]; then		# as it was loaded: put back at the end
   was=
-  for f in /sys/module/fki/parameters/*; do case $f in */reserved_mb|*/lent_mb) continue ;; esac; v=$(tr -d '\n' < "$f"); [ -z "$v" ] || [ "$v" = 0 ] || was="$was ${f##*/}=$v"; done
+  for f in /sys/module/fki/parameters/*; do case $f in */held_mb) continue ;; esac; v=$(tr -d '\n' < "$f"); [ -z "$v" ] || [ "$v" = 0 ] || was="$was ${f##*/}=$v"; done
 fi
 
 W=$(mktemp -d) || exit 2
@@ -93,10 +93,6 @@ mod() {		# the test module once: mod TEST [parameter=value...]; prints its lines
 }
 line() { if [ "$1" = 0 ]; then echo "  ok: $2"; else echo "  FAIL: $2"; fail; fi; }
 up() { $S sysctl -qw net.ipv6.conf.xnu0.disable_ipv6=1; $S ip link set xnu0 up || { echo "xnu0 did not come up" >&2; exit 2; }; }	# (no frames of Linux's own on it)
-cma() { awk '/^CmaFree:/ { print $2 }' /proc/meminfo; }
-# (CmaFree is printed beside the checks and not judged: right after an unload it reads 6 to 10 MiB low for a while and
-# is back later, with upstream's fki.ko as with any other. What tells a reservation that was not given back is the next
-# load: with half of the CMA area reserved each time, the third could not get its own and fki.ko says "NOT reserved".)
 online=$(for c in /sys/devices/system/cpu/cpu[0-9]*; do [ ! -e "$c/online" ] || [ "$(cat "$c/online")" = 1 ] && echo "${c##*cpu}"; done | sort -n | tr '\n' ' ')
 last=$(echo $online | awk '{ print $NF }'); prev=$(echo $online | awk '{ if (NF > 1) print $(NF - 1) }')
 
@@ -154,11 +150,8 @@ for t in $all; do
     mod chan
     wait "$peer" || fail; peer=
     grep -v '^open$' "$W/peer.out" | sed 's/^/  Linux: /';;
-  shm)		# the foreign kernel's memory in a Linux process: the module publishes what fki's carve-out gave it
-    cv=$(for w in $was; do case $w in (carve_base=*|carve_mb=*) printf '%s ' "$w";; esac; done)
-    [ -n "$cv" ] || { echo "  skipped: fki.ko was not loaded with a carve-out (only its memory is the foreign kernel's to publish)"; continue; }
-    load $cv
-    mark shm
+  shm)		# the foreign kernel's memory in a Linux process: the module publishes what fki_mem_open() gave it
+    load; mark shm
     $S "$B/shmpeer" /dev/xnu-shm "$B/ifacetest.ko" 2>&1 | sed 's/^/  Linux: /'; r=${PIPESTATUS[0]}
     out=$(since | grep '^ifacetest: '); echo "$out" | sed 's/^ifacetest: /  /'
     [ "$r" = 0 ] && echo "$out" | grep -q '^ifacetest: shm: ok$' || fail;;
@@ -171,14 +164,11 @@ for t in $all; do
     wait "$peer"; pr=$?; peer=
     sed 's/^/  Linux: /' "$W/peer.out"
     [ $r = 0 ] && [ $pr = 0 ]; line $? "fki.ko unloaded with 500 frames in the link's queue (rmmod: exit $r)";;
-  reload)	# loaded and unloaded ten times, with a reservation where there is CMA: nothing is left behind
-    $S rmmod fki 2>/dev/null; cur=none; mark reload
-    t=$(awk '/^CmaTotal:/ { print $2 }' /proc/meminfo); r=; [ "${t:-0}" -ge 32768 ] 2>/dev/null && r=reserve_mb=$((t / 2048))	# half of it
-    c0=$(cma); bad=0
-    for _ in 1 2 3 4 5 6 7 8 9 10; do $S insmod "$P/fki-ko/fki.ko" $r && $S rmmod fki || bad=1; done
-    c2=$(cma); got=$(since | grep -c "^fki: .* DRAM reserved\$"); not=$(since | grep -c '^fki: .* NOT reserved')
-    [ $bad = 0 ] && { [ -z "$r" ] || [ "$got" = 10 ]; } && [ "$not" = 0 ] && ! since | grep -qiE 'WARNING|BUG|Oops|Call trace'
-    line $? "fki.ko ${r:+with $r }loaded and unloaded 10 times${r:+: $got of the 10 loads got their reservation} (CmaFree $c0 kB before, $c2 kB after), the kernel log $(since | grep -ciE 'WARNING|BUG|Oops|Call trace') warnings";;
+  reload)	# loaded and unloaded ten times: nothing is left behind
+    $S rmmod fki 2>/dev/null; cur=none; mark reload; bad=0
+    for _ in 1 2 3 4 5 6 7 8 9 10; do $S insmod "$P/fki-ko/fki.ko" && $S rmmod fki || bad=1; done
+    [ $bad = 0 ] && ! since | grep -qiE 'WARNING|BUG|Oops|Call trace'
+    line $? "fki.ko loaded and unloaded 10 times, the kernel log $(since | grep -ciE 'WARNING|BUG|Oops|Call trace') warnings";;
   cpulist)	# the foreign kernel's CPUs are not Linux's first ones
     [ -n "$prev" ] && [ "$prev" != 0 ] || { echo "  skipped: needs two CPUs online besides CPU 0"; continue; }
     load cpu_list=$prev,$last
@@ -187,21 +177,8 @@ for t in $all; do
     none=$(( $(cat /sys/devices/system/cpu/kernel_max) + 1 ))
     load cpu_list=$last,$none,$last
     mod cpus cpus=$last,$none,$last;;
-  reserve)
-    [ "$(awk '/^CmaTotal:/ { print $2 }' /proc/meminfo)" -ge 32768 ] 2>/dev/null || { echo "  skipped: this kernel has no CMA area of 32 MiB or more (cma=)"; continue; }
-    $S rmmod fki 2>/dev/null; cur=none; c0=$(cma); mark reserve
-    load reserve_mb=16; c1=$(cma)
-    since | grep '^fki: .*reserved' | sed 's/^/  /'
-    since | grep -q "^fki: 16 MiB for the foreign kernel's DRAM reserved\$"; said=$?
-    mod mem resv=16		# (it asks for the 16 MiB and must get them at the reservation's address)
-    $S rmmod fki; cur=none; c2=$(cma)
-    line $said "reserve_mb=16: fki.ko says it has them (CmaFree $c0 kB before the load, $c1 kB with fki.ko loaded, $c2 kB after its unload)"
-    mark reserve; load reserve_mb=1048576
-    since | grep '^fki: .*reserved' | sed 's/^/  /'
-    since | grep -q 'NOT reserved'; line $? "reserve_mb=1048576 (more than there is): fki.ko loads and says so";;
-  lend)		# the reservation is Linux's while no foreign kernel has it, but for what Linux cannot move
-    [ "$(cma)" -ge 163840 ] 2>/dev/null || { echo "  skipped: this kernel has no CMA area with 160 MiB free (cma=)"; continue; }
-    load reserve_mb=160; mod lend resv=160;;
+  pages)	# the foreign kernel's memory is Linux's pages, handed over, given back, and not had where Linux cannot move one
+    load; mod pages;;
   carve)	# a carve-out that is Linux's own memory: refused, not mapped
     ram=$($S awk -F'[- ]' '/System RAM/ { print $1; exit }' /proc/iomem)
     base=$(printf '%#x' $(( (0x$ram + 0x4000000) & ~0x1fffff )))

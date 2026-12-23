@@ -10,6 +10,7 @@
 #include <linux/ioport.h>
 #include <linux/irqflags.h>
 #include <linux/kprobes.h>
+#include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/pgtable.h>
@@ -24,7 +25,6 @@
 #include <linux/memremap.h>
 #include <linux/mutex.h>
 #include <linux/vmalloc.h>
-#include <linux/workqueue.h>
 #include <asm/arch_timer.h>
 #include <asm/barrier.h>
 #include <asm/cpufeature.h>
@@ -63,12 +63,8 @@ typedef void (*free_contig_fn)(unsigned long pfn, unsigned long nr_pages);
 typedef int (*pud_alloc_fn)(struct mm_struct *mm, p4d_t *p4d, unsigned long address);
 static alloc_contig_fn p_alloc_contig;
 static free_contig_fn p_free_contig;
-/* alloc_contig_range(): its third argument is acr_flags_t from 6.17 (ACR_FLAGS_CMA), a migrate type before */
+/* alloc_contig_range(): its third argument is acr_flags_t from 6.17 (ACR_FLAGS_NONE), a migrate type before */
 static int (*p_alloc_contig_range)(unsigned long start, unsigned long end, unsigned int how, gfp_t gfp);
-struct cma;
-static struct cma **p_cma_area;	/* the default CMA area (cma= on the command line), if any */
-static struct page *(*p_cma_alloc)(struct cma *, unsigned long, unsigned int, bool);	/* not exported on every kernel */
-static bool (*p_cma_release)(struct cma *, const struct page *, unsigned long);
 static set_memory_fn p_set_memory_x, p_set_memory_nx;
 static unsigned long p_stext, p_end;
 static u64 *p_kimage_voffset;
@@ -99,9 +95,6 @@ static int fki_resolve(void)
 	p_alloc_contig_range = (void *)lookup("alloc_contig_range_noprof");
 	if (!p_alloc_contig_range)
 		p_alloc_contig_range = (void *)lookup("alloc_contig_range");
-	p_cma_area = (struct cma **)lookup("dma_contiguous_default_area");
-	p_cma_alloc = (void *)lookup("cma_alloc");
-	p_cma_release = (void *)lookup("cma_release");
 	p_set_memory_nx = (set_memory_fn)lookup("set_memory_nx");
 	p_stext = lookup("_stext");
 	p_end = lookup("_end");
@@ -332,34 +325,42 @@ fki_u64 fki_phys_peek(fki_u64 pa)
 }
 EXPORT_SYMBOL(fki_phys_peek);
 
-/* ---- contiguous memory and the top foreign window ---- */
+/* ---- a foreign kernel's memory and the top foreign window ---- */
 
-static unsigned long carve_base, carve_mb, reserve_mb;
+static unsigned long carve_base, carve_mb;
 module_param(carve_base, ulong, 0444);
 module_param(carve_mb, ulong, 0444);
-module_param(reserve_mb, ulong, 0444);
 /*
- * The reservation (reserve_mb): pages of the CMA area that are fki's in the area's own record from its load to its unload,
- * so that no driver's cma_alloc() gets them. A foreign kernel has a part of it while it runs (resv_run_n pages from
- * resv_run_first). The rest, and all of it while none runs, is lent to Linux, which puts only movable pages there
- * (fki_resv_idle), as is what the foreign kernel lends of its own (fki_mem_give). resv_lent has a bit for each page
- * lent, set and read under carve_lock (fki_foreign_live gives no host service a lent page); all of it changes under
- * fki_mem_lock.
+ * A foreign kernel's memory (fki_mem_open): a range of physical addresses, and which of its pages are the foreign
+ * kernel's now. fki takes those out of Linux's hands with alloc_contig_range(), as virtio-mem does, so each has its one
+ * reference, and gives them back with free_contig_range(). The others are Linux's like any page of its memory: fki
+ * keeps nothing of them but their absence from the map. The carve-out is a range too, all of it the foreign kernel's.
+ * The list and the maps change under fki_mem_lock and fki_mems_lock both, and are read under either.
  */
-static struct page *resv_pg;
-static unsigned long resv_cnt, resv_run_first, resv_run_n;
-static bool carve_used;
-static unsigned long *resv_lent, resv_lent_n;
+struct fki_mem {
+	struct list_head list;
+	unsigned long first, n;		/* the range: its first page frame, and pages */
+	unsigned long *held;		/* a bit for each page that is the foreign kernel's; NULL: the carve-out */
+	unsigned long held_n;
+};
+static LIST_HEAD(fki_mems);
+static DEFINE_SPINLOCK(fki_mems_lock);
 static DEFINE_MUTEX(fki_mem_lock);
 
-/* What is there, to read: MiB reserved (0: the area could not give reserve_mb), and MiB of them Linux has now. */
-static int fki_pages_get(char *buf, const struct kernel_param *kp)
+/* To read: MiB of Linux's memory that foreign kernels have now */
+static int fki_held_get(char *buf, const struct kernel_param *kp)
 {
-	return sysfs_emit(buf, "%lu\n", READ_ONCE(*(unsigned long *)kp->arg) >> (20 - PAGE_SHIFT));
+	unsigned long n = 0;
+	struct fki_mem *m;
+
+	spin_lock(&fki_mems_lock);
+	list_for_each_entry(m, &fki_mems, list)
+		n += m->held_n;
+	spin_unlock(&fki_mems_lock);
+	return sysfs_emit(buf, "%lu\n", n >> (20 - PAGE_SHIFT));
 }
-static const struct kernel_param_ops fki_pages_ops = { .get = fki_pages_get };
-module_param_cb(reserved_mb, &fki_pages_ops, &resv_cnt, 0444);
-module_param_cb(lent_mb, &fki_pages_ops, &resv_lent_n, 0444);
+static const struct kernel_param_ops fki_held_ops = { .get = fki_held_get };
+module_param_cb(held_mb, &fki_held_ops, NULL, 0444);
 
 static int fki_carve_check(unsigned long base, unsigned long len)
 {
@@ -410,73 +411,32 @@ static int fki_carve_check(unsigned long base, unsigned long len)
 /* The carve-out with struct pages, kept until fki goes: a driver may still hold pages of an earlier run. */
 static struct dev_pagemap carve_pgmap;
 static void *carve_va;
-static DEFINE_SPINLOCK(carve_lock);
-static unsigned long carve_live;	/* bytes of it a foreign kernel has now */
-/*
- * The foreign kernel's memory from the host's own pages (the reservation, CMA, a contiguous allocation), each page with
- * its one reference from the allocator: given to host services like the carve-out's. A region from the reservation
- * stays fki's until fki goes; one that goes back to Linux goes only when no one holds its pages (fki_contig_free).
- */
-#define FKI_LIVE_MAX 4
-static struct { unsigned long pa, len; } fki_live[FKI_LIVE_MAX];
 
-static void fki_live_set(unsigned long pa, unsigned long len)
-{
-	int i;
-
-	spin_lock(&carve_lock);
-	for (i = 0; i < FKI_LIVE_MAX && fki_live[i].len; i++)
-		;
-	if (i < FKI_LIVE_MAX) {
-		fki_live[i].pa = pa;
-		fki_live[i].len = len;
-	}
-	spin_unlock(&carve_lock);
-	if (i == FKI_LIVE_MAX)
-		pr_warn("fki: more than %d regions of the foreign kernel's: the one at %#lx is not given to host services\n",
-			FKI_LIVE_MAX, pa);
-}
-
-static void fki_live_clear(unsigned long pa)
-{
-	int i;
-
-	spin_lock(&carve_lock);
-	for (i = 0; i < FKI_LIVE_MAX; i++)
-		if (fki_live[i].len && fki_live[i].pa == pa)
-			fki_live[i].len = 0;
-	spin_unlock(&carve_lock);
-}
-
-/* Whether pa is a page of the foreign kernel's memory now (the carve-out's or the host's pages); under carve_lock. */
+/* Whether pa is a page some foreign kernel has now; under fki_mems_lock. */
 static bool fki_foreign_live(unsigned long pa)
 {
-	int i;
+	unsigned long pfn = PHYS_PFN(pa);
+	struct fki_mem *m;
 
 	if (pa & ~PAGE_MASK)
 		return false;
-	if (pa >= carve_base && pa - carve_base < carve_live)
-		return true;
-	if (resv_lent_n && resv_pg && pa >= page_to_phys(resv_pg) && pa - page_to_phys(resv_pg) < resv_cnt << PAGE_SHIFT &&
-	    test_bit((pa - page_to_phys(resv_pg)) >> PAGE_SHIFT, resv_lent))
-		return false;	/* Linux's while it is lent */
-	for (i = 0; i < FKI_LIVE_MAX; i++)
-		if (fki_live[i].len && pa >= fki_live[i].pa && pa - fki_live[i].pa < fki_live[i].len)
+	list_for_each_entry(m, &fki_mems, list)
+		if (pfn >= m->first && pfn - m->first < m->n && (!m->held || test_bit(pfn - m->first, m->held)))
 			return true;
 	return false;
 }
 
-/* The foreign kernel's page at pa, with a reference; NULL for an address outside the memory it has now. */
+/* The foreign kernel's page at pa, with a reference; NULL for an address outside the memory one has now. */
 struct page *fki_foreign_page(unsigned long pa)
 {
 	struct page *pg = NULL;
 
-	spin_lock(&carve_lock);
+	spin_lock(&fki_mems_lock);
 	if (fki_foreign_live(pa)) {
 		pg = pfn_to_page(PHYS_PFN(pa));
 		get_page(pg);
 	}
-	spin_unlock(&carve_lock);
+	spin_unlock(&fki_mems_lock);
 	return pg;
 }
 
@@ -485,10 +445,10 @@ int fki_foreign_held(unsigned long pa)
 {
 	int held = -EFAULT;
 
-	spin_lock(&carve_lock);
+	spin_lock(&fki_mems_lock);
 	if (fki_foreign_live(pa))
 		held = page_count(pfn_to_page(PHYS_PFN(pa))) > 1;
-	spin_unlock(&carve_lock);
+	spin_unlock(&fki_mems_lock);
 	return held;
 }
 
@@ -522,334 +482,384 @@ static void *fki_carve_map(void)
 }
 
 /*
- * Lending: the reservation's pages go back to its CMA area, where Linux puts only movable pages, and stay allocated in
- * the area's own record; taking them back migrates what Linux put there (alloc_contig_range, as virtio-mem takes memory
- * back) and gives fki the pages again, each with its one reference, as cma_alloc() gave them. These work on n pages of
- * the reservation from its first-th, under fki_mem_lock.
+ * Pages of Linux's, and back: n of them from the frame pfn on, all of one zone. Taking them moves out what Linux has there,
+ * which can sleep and take long; -EBUSY says it could not be moved now. They come cleared, as Linux's data is not the
+ * foreign kernel's to read.
  */
-static int fki_resv_give(unsigned long first, unsigned long n)
+#ifdef ACR_FLAGS_NONE
+#define FKI_CONTIG_HOW (__force unsigned int)ACR_FLAGS_NONE
+#else
+#define FKI_CONTIG_HOW MIGRATE_MOVABLE
+#endif
+static int fki_pages_take(unsigned long pfn, unsigned long n)
 {
 	unsigned long i;
-	int err = 0;
 
-	spin_lock(&carve_lock);
-	for (i = 0; i < n && !err; i++)
-		if (page_count(pfn_to_page(page_to_pfn(resv_pg) + first + i)) != 1)
-			err = -EBUSY;		/* a host service holds it (fki_foreign_page) */
-	if (!err) {
-		bitmap_set(resv_lent, first, n);	/* from here fki_foreign_page refuses them */
-		resv_lent_n += n;
-	}
-	spin_unlock(&carve_lock);
-	if (!err)
-		p_free_contig(page_to_pfn(resv_pg) + first, n);
-	return err;
-}
-
-/* All n of them lent. zero: what Linux left in them is not the foreign kernel's to read (false: the caller clears them) */
-static int fki_resv_take(unsigned long first, unsigned long n, bool zero)
-{
-	unsigned long pfn = page_to_pfn(resv_pg) + first, i;
-	int err;
-
-#ifdef ACR_FLAGS_CMA
-	err = p_alloc_contig_range(pfn, pfn + n, (__force unsigned int)ACR_FLAGS_CMA, GFP_KERNEL | __GFP_NOWARN);
-#elif defined(CONFIG_CMA)
-	err = p_alloc_contig_range(pfn, pfn + n, MIGRATE_CMA, GFP_KERNEL | __GFP_NOWARN);
-#else
-	err = -EOPNOTSUPP;	/* (no CMA: there is no reservation to have lent from) */
-#endif
-	if (err)
-		return -EBUSY;		/* a page Linux could not move now (pinned for a moment): again later */
-	for (i = 0; zero && i < n; i++)
+	if (p_alloc_contig_range(pfn, pfn + n, FKI_CONTIG_HOW, GFP_KERNEL | __GFP_NOWARN))
+		return -EBUSY;
+	for (i = 0; i < n; i++)
 		clear_highpage(pfn_to_page(pfn + i));
-	spin_lock(&carve_lock);
-	bitmap_clear(resv_lent, first, n);
-	resv_lent_n -= n;
-	spin_unlock(&carve_lock);
 	return 0;
 }
 
-/*
- * The whole reservation is lent and taken back in chunks, so that a page Linux cannot move costs the one it is in. A
- * chunk ends on a multiple of 32 MiB: a block of the foreign kernel's with 16 KiB pages (PMD_SIZE), 16 with 4 KiB ones.
- */
-static unsigned long fki_resv_chunk_end(unsigned long first)
+/* The zone of the n pages from pfn on, where all of them are memory Linux has mapped, of one zone; else NULL. */
+static struct zone *fki_pages_zone(unsigned long pfn, unsigned long n)
 {
-	unsigned long base = page_to_pfn(resv_pg);
+	struct page *pg = pfn_to_online_page(pfn);
+	struct zone *zone = pg ? page_zone(pg) : NULL;
+	unsigned long i;
 
-	return min(ALIGN(base + first + 1, SZ_32M >> PAGE_SHIFT) - base, resv_cnt);
-}
-
-/* What is not lent of the pages from first to end, lent; false when the host holds some of it */
-static bool fki_resv_give_rest(unsigned long first, unsigned long end)
-{
-	bool all = true;
-	unsigned long to;
-
-	for (; (first = find_next_zero_bit(resv_lent, end, first)) < end; first = to) {
-		to = find_next_bit(resv_lent, end, first);
-		if (fki_resv_give(first, to - first))
-			all = false;
+	/* (a frame with no memory, or memory the firmware keeps from Linux, is reserved; so is the kernel's own image) */
+	for (i = 0; zone && i < n; i++) {
+		pg = pfn_to_page(pfn + i);
+		if (page_zone(pg) != zone || (PageReserved(pg) && !pfn_is_map_memory(pfn + i)))
+			zone = NULL;
 	}
-	return all;
-}
-
-/* What is lent of the pages from first to end, back; false when Linux could not move some of it */
-static bool fki_resv_take_rest(unsigned long first, unsigned long end)
-{
-	unsigned long to;
-
-	for (; (first = find_next_bit(resv_lent, end, first)) < end; first = to) {
-		to = find_next_zero_bit(resv_lent, end, first);
-		if (fki_resv_take(first, to - first, false))
-			return false;
-	}
-	return true;
-}
-
-/* What no foreign kernel has of the reservation, lent; what the host still holds of a run that ended, a little later. */
-static void fki_resv_idle(void);
-static void fki_resv_idle_fn(struct work_struct *work)
-{
-	mutex_lock(&fki_mem_lock);
-	fki_resv_idle();
-	mutex_unlock(&fki_mem_lock);
-}
-static DECLARE_DELAYED_WORK(fki_resv_idle_work, fki_resv_idle_fn);
-
-static void fki_resv_idle(void)
-{
-	unsigned long first, end;
-	bool all = true;
-
-	if (!p_free_contig || !p_alloc_contig_range)
-		return;			/* lent pages could not be taken back */
-	for (first = 0; first < resv_cnt; first = end) {
-		end = fki_resv_chunk_end(first);
-		if (resv_run_n && first >= resv_run_first && first < resv_run_first + resv_run_n) {
-			end = resv_run_first + resv_run_n;
-			continue;
-		}
-		if (resv_run_n && first < resv_run_first)
-			end = min(end, resv_run_first);
-		if (!fki_resv_give_rest(first, end))
-			all = false;
-		cond_resched();
-	}
-	if (!all)
-		schedule_delayed_work(&fki_resv_idle_work, 5 * HZ);
+	return zone;
 }
 
 /*
- * A foreign kernel's part of the reservation, taken back from Linux: size bytes in one piece from a block's boundary
- * (PMD_SIZE: 2 MiB with 4 KiB pages; 32 MiB with 16 KiB ones, more than CMA aligns to), since it maps its memory in
- * blocks. A page Linux cannot move at first is mostly one under I/O: chunks are tried again for some seconds, those that
- * are back already kept meanwhile. Then the largest piece is given, where it is min bytes or more. -ENOSPC: the
- * reservation is smaller than min; -EBUSY: Linux's pages leave no such piece.
+ * Where a foreign kernel's memory is looked for: the longest stretch of Linux's memory in one zone, in ZONE_MOVABLE where
+ * there is one (movablecore= on the command line), which has only pages Linux can move. The foreign kernel maps all of
+ * its range, so there is nothing in it that Linux does not map itself: a device's memory, or the firmware's.
  */
-#define FKI_RESV_TRIES 20
-static int fki_resv_claim(unsigned long min, unsigned long size)
+static void fki_mem_stretch(unsigned long *first, unsigned long *n)
 {
-	unsigned long base = page_to_pfn(resv_pg), least = ALIGN(min, SZ_2M) >> PAGE_SHIFT;
-	unsigned long begin = ALIGN(base, PMD_SIZE >> PAGE_SHIFT) - base, want, best, best_first, start, first, end;
-	int try, err = 0;
+	unsigned long step = SZ_2M >> PAGE_SHIFT, pfn, from = 0;
+	bool movable = false;
+	int nid;
 
-	mutex_lock(&fki_mem_lock);
-	if (resv_run_n || begin >= resv_cnt || least > resv_cnt - begin) {
-		mutex_unlock(&fki_mem_lock);
-		return -ENOSPC;
-	}
-	want = min(ALIGN(size, SZ_2M) >> PAGE_SHIFT, resv_cnt - begin);
-	for (try = 1; ; try++) {
-		best = best_first = 0;
-		for (start = first = begin; first < resv_cnt && best < want; first = end) {
-			end = fki_resv_chunk_end(first);
-			if (!fki_resv_take_rest(first, end)) {
-				start = end;
-			} else if (end - start > best) {
-				best = min(end - start, want);
-				best_first = start;
+	*n = 0;
+	for_each_online_node(nid) {
+		unsigned long end = pgdat_end_pfn(NODE_DATA(nid));
+		struct zone *was = NULL, *zone;
+
+		for (pfn = ALIGN(NODE_DATA(nid)->node_start_pfn, step); pfn + step <= end; pfn += step) {
+			zone = fki_pages_zone(pfn, step);
+			if (zone != was)
+				from = pfn;
+			was = zone;
+			if (zone && (zone_idx(zone) == ZONE_MOVABLE) >= movable &&
+			    ((zone_idx(zone) == ZONE_MOVABLE) > movable || pfn + step - from > *n)) {
+				movable = zone_idx(zone) == ZONE_MOVABLE;
+				*first = from;
+				*n = pfn + step - from;
 			}
 			cond_resched();
 		}
-		if (best == want || try == FKI_RESV_TRIES || fatal_signal_pending(current))
-			break;
-		msleep(250);
 	}
-	if (best < want)
-		pr_warn("fki: Linux has pages in the reservation it cannot move now: %lu MiB of it in one piece, not %lu\n",
-			best >> (20 - PAGE_SHIFT), want >> (20 - PAGE_SHIFT));
-	if (best && best >= least) {
-		resv_run_first = best_first;
-		resv_run_n = best;
-	} else {
-		err = -EBUSY;
-	}
-	fki_resv_idle();
-	mutex_unlock(&fki_mem_lock);
-	return err;
 }
 
-static void fki_reserve(void)
+static void fki_mem_map(struct fki_mem *m, unsigned long pfn, unsigned long n, bool held)
 {
-	unsigned long cnt = ALIGN(reserve_mb << 20, SZ_2M) >> PAGE_SHIFT;
-	int try;
-
-	if (carve_mb)
-		pr_info("fki: %lu MiB at %#lx for the foreign kernel's DRAM (outside the host's memory)\n", carve_mb, carve_base);
-	if (!reserve_mb || fki_resolve() || !p_cma_area || !*p_cma_area || !p_cma_alloc || !p_cma_release)
-		return;
-	resv_lent = kvcalloc(BITS_TO_LONGS(cnt), sizeof(long), GFP_KERNEL);
-	if (!resv_lent) {
-		pr_err("fki: no memory for the reservation's record of lent pages\n");
-		return;
+	spin_lock(&fki_mems_lock);
+	if (held) {
+		bitmap_set(m->held, pfn - m->first, n);
+		m->held_n += n;
+	} else {
+		bitmap_clear(m->held, pfn - m->first, n);
+		m->held_n -= n;
 	}
-	for (try = 1; ; try++) {	/* (as in fki_resv_claim: a page that cannot be moved at that moment) */
-		resv_pg = p_cma_alloc(*p_cma_area, cnt, get_order(SZ_2M), true);
-		if (resv_pg || try == 10)
-			break;
-		msleep(200);
-	}
-	pr_info("fki: %lu MiB for the foreign kernel's DRAM %s\n", reserve_mb, resv_pg ? "reserved" : "NOT reserved (CMA)");
-	if (!resv_pg) {
-		kvfree(resv_lent);
-		resv_lent = NULL;
-		return;
-	}
-	mutex_lock(&fki_mem_lock);
-	resv_cnt = cnt;
-	fki_resv_idle();
-	mutex_unlock(&fki_mem_lock);
+	spin_unlock(&fki_mems_lock);
 }
 
 /*
- * The reservation back to the CMA area, at fki's unload. A chunk whose pages Linux cannot move stays Linux's, and
- * recorded in the area as allocated: Linux goes on using it, and no driver gets it until the next boot.
+ * What is taken at a time: a page Linux cannot move costs the piece it is in, and each call waits for every CPU. Outside
+ * ZONE_MOVABLE Linux gives up nothing of a pageblock (16 or 32 MiB with 16 KiB pages, mostly 2 with 4 KiB ones) with a page in
+ * it that it cannot move, and the foreign kernel's pages are such: there a pageblock is taken whole, or the rest of it is out
+ * of reach.
  */
-static void fki_unreserve(void)
-{
-	unsigned long first, end, left = 0, until = jiffies + 10 * HZ;
-	unsigned int n = 0;
-	bool back;
+#define FKI_CHUNK (SZ_32M >> PAGE_SHIFT)
+#define FKI_PIECE (SZ_2M >> PAGE_SHIFT)
 
-	cancel_delayed_work_sync(&fki_resv_idle_work);
-	if (!resv_pg)
-		return;
-	mutex_lock(&fki_mem_lock);
-	for (first = 0; first < resv_cnt; first = end) {
-		end = fki_resv_chunk_end(first);
-		while (!(back = fki_resv_take_rest(first, end)) && time_before(jiffies, until))
-			msleep(100);
-		if (back) {
-			/* a driver's pin outlives the file that gave it the page: CMA takes back only pages no one holds */
-			while (fki_pages_held(page_to_pfn(resv_pg) + first, page_to_pfn(resv_pg) + end - 1)) {
-				if (n++ % 100 == 0)
-					pr_warn("fki: the host still holds pages of the reservation; waiting for them\n");
-				msleep(100);
-			}
-			p_cma_release(*p_cma_area, pfn_to_page(page_to_pfn(resv_pg) + first), end - first);
-			continue;
+/* The range's first head pages, taken: from the first place on, on a chunk's boundary, where Linux gives them all up. */
+static int fki_mem_head(struct fki_mem *m, unsigned long head)
+{
+	unsigned long end = m->first + m->n, base, pfn, to;
+
+	for (base = ALIGN(m->first, FKI_CHUNK); base + head <= end; base = ALIGN(to, FKI_CHUNK)) {
+		for (pfn = base; pfn < base + head; pfn = to) {
+			to = min(ALIGN(pfn + 1, FKI_CHUNK), base + head);
+			if (fatal_signal_pending(current) || fki_pages_take(pfn, to - pfn))
+				break;
+			cond_resched();
 		}
-		while (!fki_resv_give_rest(first, end)) {
-			if (n++ % 100 == 0)
-				pr_warn("fki: the host still holds pages of the reservation; waiting for them\n");
-			msleep(100);
+		if (pfn >= base + head) {
+			m->first = base;
+			m->n = end - base;
+			return 0;
 		}
-		left += end - first;
+		if (pfn > base)
+			p_free_contig(base, pfn - base);
+		if (fatal_signal_pending(current))
+			return -EINTR;
 	}
-	mutex_unlock(&fki_mem_lock);
-	if (left)
-		pr_warn("fki: Linux has pages it cannot move in %lu MiB of the reservation: they stay in use, and no driver's nor a later fki.ko's until the next boot\n",
-			left >> (20 - PAGE_SHIFT));
-	kvfree(resv_lent);
+	return -EBUSY;
 }
 
-/* The foreign kernel's own lending (fki.h): of its part of the reservation. */
-static int fki_mem_range(fki_u64 pa, fki_u64 len, unsigned long *first, unsigned long *n)
+/* More of the range, from its start on, until want pages or some more are held: what Linux gives up now, in such pieces. */
+static void fki_mem_fill(struct fki_mem *m, unsigned long want, unsigned long piece)
 {
-	unsigned long base = resv_run_n ? page_to_phys(resv_pg) + (resv_run_first << PAGE_SHIFT) : 0;
-	unsigned long size = resv_run_n << PAGE_SHIFT;
+	unsigned long i, to, n;
 
-	if (!len || ((pa | len) & ~PAGE_MASK))
-		return -EINVAL;
-	if (!size || pa < base || pa - base >= size || len > size - (pa - base)) {
-		bool foreign;
-
-		spin_lock(&carve_lock);
-		foreign = fki_foreign_live(pa);
-		spin_unlock(&carve_lock);
-		return foreign ? -EOPNOTSUPP : -EFAULT;	/* the foreign kernel's, but not from the reservation */
+	for (i = 0; m->held_n < want && !fatal_signal_pending(current); i = to) {
+		i = find_next_zero_bit(m->held, m->n, i);
+		if (i >= m->n)
+			break;
+		to = min(ALIGN(m->first + i + 1, piece) - m->first, m->n);
+		to = find_next_bit(m->held, to, i);
+		n = to - i;
+		if (!fki_pages_take(m->first + i, n))
+			fki_mem_map(m, m->first + i, n, true);
+		cond_resched();
 	}
-	*first = resv_run_first + ((pa - base) >> PAGE_SHIFT);
-	*n = len >> PAGE_SHIFT;
+}
+
+/* The pages that are the foreign kernel's back to Linux: those a host service still holds when it lets go of them. */
+static void fki_mem_release(struct fki_mem *m)
+{
+	unsigned long i, to;
+	unsigned int n = 0;
+
+	for (i = 0; (i = find_next_bit(m->held, m->n, i)) < m->n; i = to) {
+		to = find_next_zero_bit(m->held, m->n, i);
+		to = min(to, i + FKI_CHUNK);
+		while (fki_pages_held(m->first + i, m->first + to - 1)) {
+			if (n++ % 100 == 0)
+				pr_warn("fki: the host still holds pages of a foreign kernel's memory; waiting for them\n");
+			msleep(100);
+		}
+		p_free_contig(m->first + i, to - i);
+		cond_resched();
+	}
+}
+
+static int fki_mem_from_linux(struct fki_mem *m, unsigned long head, unsigned long min, unsigned long want, unsigned long max)
+{
+	unsigned long *map, piece = FKI_PIECE;
+	int err, try;
+
+	if (!p_alloc_contig_range || !p_free_contig)
+		return -ENOENT;
+	fki_mem_stretch(&m->first, &m->n);
+	/* a page Linux cannot move at first is mostly one under I/O: again, for some seconds */
+	for (try = 1; (err = fki_mem_head(m, head)) == -EBUSY && try < 10; try++)
+		msleep(250);
+	if (err) {
+		pr_warn("fki: Linux has no %lu MiB in one piece to give up, of %lu MiB from %#lx on\n", head >> (20 - PAGE_SHIFT),
+			m->n >> (20 - PAGE_SHIFT), m->first << PAGE_SHIFT);
+		return err;
+	}
+	m->n = min(m->n, max);
+	map = kvcalloc(BITS_TO_LONGS(m->n), sizeof(long), GFP_KERNEL);
+	if (!map) {
+		p_free_contig(m->first, head);
+		return -ENOMEM;
+	}
+	m->held = map;
+	fki_mem_map(m, m->first, head, true);
+	if (page_zonenum(pfn_to_page(m->first)) != ZONE_MOVABLE)
+		piece = max(piece, pageblock_nr_pages);
+	fki_mem_fill(m, want, FKI_CHUNK);
+	for (try = 1; m->held_n < want && try < 4; try++) {
+		fki_mem_fill(m, want, piece);
+		if (m->held_n < want)
+			msleep(250);
+	}
+	if (m->held_n < min || fatal_signal_pending(current)) {
+		pr_warn("fki: Linux gives up %lu MiB of the %lu from %#lx on, and the foreign kernel starts with %lu or more\n",
+			m->held_n >> (20 - PAGE_SHIFT), m->n >> (20 - PAGE_SHIFT), m->first << PAGE_SHIFT, min >> (20 - PAGE_SHIFT));
+		fki_mem_release(m);
+		kvfree(map);
+		return -EBUSY;
+	}
 	return 0;
 }
 
-static int fki_mem_give_body(fki_u64 pa, fki_u64 len)
+static int fki_mem_from_carve(struct fki_mem *m, unsigned long min, unsigned long max)
 {
-	unsigned long first, n;
 	int err;
 
+	if (carve_base & (PMD_SIZE - 1)) {
+		pr_err("fki: carve_base %#lx is not on a boundary of %lu MiB\n", carve_base, PMD_SIZE >> 20);
+		return -EINVAL;
+	}
+	err = fki_carve_check(carve_base, carve_mb << 20);
+	if (err)
+		return err;
+	if (!fki_carve_map())
+		return -ENOMEM;
+	m->first = PHYS_PFN(carve_base);
+	m->n = min(PHYS_PFN(range_len(&carve_pgmap.range)), max);
+	if (m->n < min)
+		return -ENOSPC;
+	memset(carve_va, 0, m->n << PAGE_SHIFT);
+	return 0;
+}
+
+static bool fki_carve_used(void)
+{
+	struct fki_mem *m;
+
+	list_for_each_entry(m, &fki_mems, list)
+		if (!m->held)
+			return true;
+	return false;
+}
+
+int fki_mem_open(unsigned long head, unsigned long min, unsigned long want, unsigned long max, struct fki_region *r)
+{
+	struct fki_mem *m;
+	int err = fki_resolve();
+
+	if (err)
+		return err;
+	if (!head || head > min || min > want || want > max || max > ULONG_MAX - SZ_2M)
+		return -EINVAL;
+	head = ALIGN(head, SZ_2M) >> PAGE_SHIFT;
+	min = ALIGN(min, SZ_2M) >> PAGE_SHIFT;
+	want = ALIGN(want, SZ_2M) >> PAGE_SHIFT;
+	max = ALIGN(max, SZ_2M) >> PAGE_SHIFT;
+	head = min(ALIGN(head, FKI_CHUNK), max);
+	min = max(min, head);
+	want = max(want, head);
+	m = kzalloc(sizeof(*m), GFP_KERNEL);
+	if (!m)
+		return -ENOMEM;
 	mutex_lock(&fki_mem_lock);
-	err = fki_mem_range(pa, len, &first, &n);
-	if (!err && (!p_free_contig || !p_alloc_contig_range))
-		err = -EOPNOTSUPP;	/* lent pages could not be taken back */
-	if (!err && find_next_bit(resv_lent, first + n, first) < first + n)
-		err = -EINVAL;		/* some of it lent already */
-	if (!err)
-		err = fki_resv_give(first, n);
+	err = carve_mb && !fki_carve_used() ? fki_mem_from_carve(m, min, max) : fki_mem_from_linux(m, head, min, want, max);
+	if (err) {
+		mutex_unlock(&fki_mem_lock);
+		kfree(m);
+		return err;
+	}
+	spin_lock(&fki_mems_lock);
+	list_add(&m->list, &fki_mems);
+	spin_unlock(&fki_mems_lock);
 	mutex_unlock(&fki_mem_lock);
+	r->va = page_address(pfn_to_page(m->first));
+	r->pa = PFN_PHYS(m->first);
+	r->size = m->n << PAGE_SHIFT;
+	r->handle = m;
+	return 0;
+}
+EXPORT_SYMBOL(fki_mem_open);
+
+void fki_mem_close(struct fki_region *r)
+{
+	struct fki_mem *m = r->handle;
+
+	mutex_lock(&fki_mem_lock);
+	spin_lock(&fki_mems_lock);
+	list_del(&m->list);	/* no new holders from here */
+	spin_unlock(&fki_mems_lock);
+	mutex_unlock(&fki_mem_lock);
+	if (m->held)
+		fki_mem_release(m);
+	kvfree(m->held);
+	kfree(m);
+}
+EXPORT_SYMBOL(fki_mem_close);
+
+/* (no lock: only the foreign kernel's own calls, which ask this, change its map) */
+int fki_mem_held(const struct fki_region *r, fki_u64 pa, fki_u64 *len)
+{
+	const struct fki_mem *m = r->handle;
+	unsigned long i, end;
+	bool held;
+
+	if (pa < r->pa || pa - r->pa >= r->size)
+		return -EFAULT;
+	i = (pa - r->pa) >> PAGE_SHIFT;
+	held = !m->held || test_bit(i, m->held);
+	end = !m->held ? m->n : held ? find_next_zero_bit(m->held, m->n, i) : find_next_bit(m->held, m->n, i);
+	*len = r->pa + ((fki_u64)end << PAGE_SHIFT) - pa;
+	return held;
+}
+EXPORT_SYMBOL(fki_mem_held);
+
+static int fki_mem_give_body(struct fki_mem *m, unsigned long pfn, unsigned long n)
+{
+	unsigned long i;
+
+	if (page_zonenum(pfn_to_page(pfn)) != ZONE_MOVABLE && !IS_ALIGNED(pfn | n, pageblock_nr_pages))
+		return -EOPNOTSUPP;		/* Linux could not give it back beside the rest of its pageblock (FKI_CHUNK) */
+	for (i = pfn - m->first; i < pfn - m->first + n; i++)
+		if (!test_bit(i, m->held))
+			return -EINVAL;		/* some of it Linux's already */
+	spin_lock(&fki_mems_lock);
+	for (i = 0; i < n; i++)
+		if (page_count(pfn_to_page(pfn + i)) != 1) {
+			spin_unlock(&fki_mems_lock);
+			return -EBUSY;		/* a host service holds it (fki_foreign_page) */
+		}
+	bitmap_clear(m->held, pfn - m->first, n);	/* from here fki_foreign_page refuses them */
+	m->held_n -= n;
+	spin_unlock(&fki_mems_lock);
+	p_free_contig(pfn, n);
+	return 0;
+}
+
+static int fki_mem_take_body(struct fki_mem *m, unsigned long pfn, unsigned long n)
+{
+	unsigned long i = pfn - m->first;
+	int err;
+
+	if (find_next_bit(m->held, i + n, i) < i + n)
+		return -EINVAL;			/* some of it the foreign kernel's already */
+	err = fki_pages_take(pfn, n);
+	if (!err)
+		fki_mem_map(m, pfn, n, true);
 	return err;
 }
 
-static int fki_mem_take_body(fki_u64 pa, fki_u64 len)
-{
-	unsigned long first, n;
-	int err;
-
-	mutex_lock(&fki_mem_lock);
-	err = fki_mem_range(pa, len, &first, &n);
-	if (!err && find_next_zero_bit(resv_lent, first + n, first) < first + n)
-		err = -EINVAL;		/* not all of it lent */
-	if (!err)
-		err = fki_resv_take(first, n, true);
-	mutex_unlock(&fki_mem_lock);
-	return err;
-}
-
-struct fki_mem_args { fki_u64 pa, len; int take, ret; };
+struct fki_mem_args { struct fki_region *r; fki_u64 pa, len; int take, ret; };
 
 static void fki_mem_thunk(void *p)
 {
 	struct fki_mem_args *a = p;
+	struct fki_mem *m = a->r->handle;
 
+	if (!a->len || ((a->pa | a->len) & ~PAGE_MASK)) {
+		a->ret = -EINVAL;
+		return;
+	}
+	if (a->pa < a->r->pa || a->pa - a->r->pa >= a->r->size || a->len > a->r->size - (a->pa - a->r->pa)) {
+		a->ret = -EFAULT;
+		return;
+	}
+	if (!m->held) {
+		a->ret = -EOPNOTSUPP;		/* the carve-out is no memory of Linux's */
+		return;
+	}
 	local_irq_enable();
 	preempt_enable();
-	a->ret = a->take ? fki_mem_take_body(a->pa, a->len) : fki_mem_give_body(a->pa, a->len);
+	mutex_lock(&fki_mem_lock);
+	a->ret = a->take ? fki_mem_take_body(m, PHYS_PFN(a->pa), PHYS_PFN(a->len)) : fki_mem_give_body(m, PHYS_PFN(a->pa), PHYS_PFN(a->len));
+	mutex_unlock(&fki_mem_lock);
 	preempt_disable();
 	local_irq_disable();
 }
 
-int fki_mem_give(fki_u64 pa, fki_u64 len)
+int fki_mem_give(struct fki_region *r, fki_u64 pa, fki_u64 len)
 {
-	struct fki_mem_args a = { pa, len, 0, -EIO };
+	struct fki_mem_args a = { r, pa, len, 0, -EIO };
 
 	fki_linux_runs_ext(fki_mem_thunk, &a);
 	return a.ret;
 }
 EXPORT_SYMBOL(fki_mem_give);
 
-int fki_mem_take(fki_u64 pa, fki_u64 len)
+int fki_mem_take(struct fki_region *r, fki_u64 pa, fki_u64 len)
 {
-	struct fki_mem_args a = { pa, len, 1, -EIO };
+	struct fki_mem_args a = { r, pa, len, 1, -EIO };
 
 	fki_linux_runs_ext(fki_mem_thunk, &a);
 	return a.ret;
 }
 EXPORT_SYMBOL(fki_mem_take);
 
-int fki_contig_alloc_min(unsigned long min, unsigned long size, struct fki_region *r)
+int fki_contig_alloc(unsigned long size, struct fki_region *r)
 {
 	unsigned long n = 1;
 	struct page *pg;
@@ -857,57 +867,7 @@ int fki_contig_alloc_min(unsigned long min, unsigned long size, struct fki_regio
 
 	if (err)
 		return err;
-	if (carve_mb && !carve_used && ALIGN(size, PMD_SIZE) <= carve_mb << 20 && !(carve_base & (PMD_SIZE - 1))) {
-		unsigned long clen = ALIGN(size, PMD_SIZE);
-		void *va;
-
-		err = fki_carve_check(carve_base, clen);
-		if (err)
-			return err;
-		va = fki_carve_map();
-		if (va) {
-			carve_used = true;
-			r->va = va;
-			r->size = clen;
-			memset(r->va, 0, r->size);
-			r->pa = carve_base;
-			r->handle = (void *)4UL;	/* bit 2: the carve-out */
-			spin_lock(&carve_lock);
-			carve_live = min(clen, (unsigned long)range_len(&carve_pgmap.range));
-			spin_unlock(&carve_lock);
-			return 0;
-		}
-		pr_warn("fki: carve-out at %#lx not mappable\n", carve_base);
-	}
-	if (resv_pg) {
-		err = fki_resv_claim(min, size);
-		if (!err) {
-			r->va = page_address(pfn_to_page(page_to_pfn(resv_pg) + resv_run_first));
-			r->size = resv_run_n << PAGE_SHIFT;
-			memset(r->va, 0, r->size);
-			r->pa = page_to_phys(resv_pg) + (resv_run_first << PAGE_SHIFT);
-			r->handle = (void *)((unsigned long)resv_pg | 2);	/* bit 1: the reservation, kept when freed */
-			fki_live_set(r->pa, r->size);
-			return 0;
-		}
-		if (err != -ENOSPC)
-			return err;
-	}
-	if (size >= (64UL << 20) && p_cma_area && *p_cma_area && p_cma_alloc && p_cma_release) {
-		unsigned long cnt = ALIGN(size, PMD_SIZE) >> PAGE_SHIFT;
-		/* aligned to a block of the host's granule (32 MiB with 16 KiB pages): the foreign kernel maps it in blocks */
-		pg = p_cma_alloc(*p_cma_area, cnt, get_order(PMD_SIZE), true);
-		if (pg) {
-			r->va = page_address(pg);
-			memset(r->va, 0, cnt << PAGE_SHIFT);
-			r->pa = page_to_phys(pg);
-			r->size = cnt << PAGE_SHIFT;
-			r->handle = (void *)((unsigned long)pg | 1);
-			fki_live_set(r->pa, r->size);
-			return 0;
-		}
-	}
-	if (!p_alloc_contig)
+	if (!p_alloc_contig || !p_free_contig)
 		return -ENOENT;
 	while ((n << PAGE_SHIFT) < size)
 		n <<= 1;
@@ -919,48 +879,13 @@ int fki_contig_alloc_min(unsigned long min, unsigned long size, struct fki_regio
 	r->pa = page_to_phys(pg);
 	r->size = n << PAGE_SHIFT;
 	r->handle = pg;
-	fki_live_set(r->pa, r->size);
 	return 0;
-}
-EXPORT_SYMBOL(fki_contig_alloc_min);
-
-int fki_contig_alloc(unsigned long size, struct fki_region *r)
-{
-	return fki_contig_alloc_min(size, size, r);
 }
 EXPORT_SYMBOL(fki_contig_alloc);
 
 void fki_contig_free(struct fki_region *r)
 {
-	unsigned int n;
-
-	if ((unsigned long)r->handle == 4) {
-		spin_lock(&carve_lock);
-		carve_live = 0;
-		spin_unlock(&carve_lock);
-		carve_used = false;
-		return;
-	}
-	fki_live_clear(r->pa);	/* no new holders from here */
-	if ((unsigned long)r->handle & 2) {
-		mutex_lock(&fki_mem_lock);
-		resv_run_n = 0;
-		fki_resv_idle();	/* Linux's until the next run */
-		mutex_unlock(&fki_mem_lock);
-		return;
-	}
-	n = 0;
-	while (fki_pages_held(PHYS_PFN(r->pa), PHYS_PFN(r->pa + r->size) - 1)) {	/* back to Linux only unheld */
-		if (n++ % 100 == 0)
-			pr_warn("fki: the host still holds pages of the foreign kernel's memory at %#lx; waiting for them\n", r->pa);
-		msleep(100);
-	}
-	if ((unsigned long)r->handle & 1) {
-		p_cma_release(*p_cma_area, (struct page *)((unsigned long)r->handle & ~1UL), r->size >> PAGE_SHIFT);
-		return;
-	}
-	if (p_free_contig)
-		p_free_contig(page_to_pfn((struct page *)r->handle), r->size >> PAGE_SHIFT);
+	p_free_contig(page_to_pfn((struct page *)r->handle), r->size >> PAGE_SHIFT);
 }
 EXPORT_SYMBOL(fki_contig_free);
 
@@ -1318,13 +1243,13 @@ int fki_arch_init(void)
 		}
 		fki_alt_stack[cpu] = page_address(pg);
 	}
-	fki_reserve();
+	if (carve_mb)
+		pr_info("fki: %lu MiB at %#lx for a foreign kernel's memory (outside the host's)\n", carve_mb, carve_base);
 	return 0;
 }
 
 void fki_arch_exit(void)
 {
-	fki_unreserve();
 	if (carve_va) {
 		unsigned int n = 0;
 
