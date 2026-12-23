@@ -3,7 +3,9 @@
  * The hosted system's /sbin/launchd for run-xnu.sh: no dyld and no libSystem, Darwin system calls only. It writes to the
  * console, forks, waits for the child and halts, so every line it prints is a step of XNU's user space that worked: exec
  * of a static image, EL0 entry, system calls, a second address space, exit and wait4.
- * With LINGER it stays that many seconds before it halts, for what the host does with a system that is up.
+ * With LINGER it stays that many seconds before it halts, for what the host does with a system that is up. With SPIN too
+ * a child keeps a CPU busy meanwhile, and it says how long that was on the wall clock and on mach_absolute_time(), which
+ * does not count the host's sleep.
  * Pure PC-relative code (no fixups): mkstatic.py makes the linked image static.
  */
 static long sys(long n, long a, long b, long c)
@@ -37,6 +39,19 @@ static void linger(void)		/* select(0, NULL, NULL, NULL, &tv) */
 static unsigned long len(const char *s) { unsigned long n = 0; while (s[n]) n++; return n; }
 static void put(long fd, const char *s) { sys(4, fd, (long)s, len(s)); }
 
+#ifdef SPIN
+struct times { long wall_ms, awake_ms; };
+static struct times now(void)		/* gettimeofday(&tv, NULL, &abs): the hosted clock is 24 MHz whatever the host's is */
+{
+	struct { long sec; int usec, pad; } tv = { 0, 0, 0 };
+	unsigned long abs = 0;
+
+	sys(116, (long)&tv, 0, (long)&abs);
+	return (struct times){ tv.sec * 1000 + tv.usec / 1000, (long)(abs / 24000) };
+}
+static char *digits(char *end, long v) { *--end = 0; do *--end = '0' + v % 10; while (v /= 10); return end; }
+#endif
+
 /*
  * The entry: XNU leaves sp at the argument block of a static image (argc, argv, envp, the apple strings), which is 8- or
  * 16-byte aligned by how many pointers that block has, and the C code below needs 16 (an sp-relative access with sp
@@ -58,8 +73,24 @@ void launchd_main(void)
 		sys(1, 0, 0, 0);
 	}
 	sys(7, pid, (long)&status, 0);	/* wait4 */
+#ifdef SPIN
+	char b[24], *e = b + sizeof(b);
+	struct times t0 = now(), t1;
+
+	xfork(&child);
+	if (child)
+		for (;;) sys(20, 0, 0, 0);
+#endif
 #ifdef LINGER
 	linger();
+#endif
+#ifdef SPIN
+	t1 = now();
+	put(fd, "EL0HELLO: ms awake: ");
+	put(fd, digits(e, t1.awake_ms - t0.awake_ms));
+	put(fd, "\nEL0HELLO: ms on the wall clock: ");
+	put(fd, digits(e, t1.wall_ms - t0.wall_ms));
+	put(fd, "\n");
 #endif
 	put(fd, "EL0HELLO: parent reaped child; halting\n");
 	sys(55, 0x8, 0, 0);		/* reboot(RB_HALT): the hosted system ends */

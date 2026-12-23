@@ -81,6 +81,35 @@ static __attribute__((unused)) void show(const char *path)
 
 static __attribute__((unused)) long unload(const char *name) { return sc(SYS_delete_module, (long)name, 0, 0, 0, 0); }
 
+static __attribute__((unused)) long put(const char *path, const char *s)	/* what the write says */
+{
+	long fd = sc(SYS_openat, AT_FDCWD, (long)path, 1, 0, 0), r;
+
+	if (fd < 0) return fd;
+	r = sc(SYS_write, fd, (long)s, len(s), 0, 0);
+	sc(SYS_close, fd, 0, 0, 0, 0);
+	return r;
+}
+
+static __attribute__((unused)) void pause_ms(long ms)
+{
+	const long t[2] = { ms / 1000, ms % 1000 * 1000000 };
+
+	sc(SYS_nanosleep, (long)t, 0, 0, 0, 0);
+}
+
+/* Linux suspended to idle until its clock wakes it 4 s later: what the write to /sys/power/state says (6: it has slept) */
+static __attribute__((unused)) long sleep_once(void)
+{
+	long r;
+
+	put("/sys/class/rtc/rtc0/wakealarm", "0");
+	put("/sys/class/rtc/rtc0/wakealarm", "+4");
+	r = put("/sys/power/state", "freeze");
+	pause_ms(300);		/* the kernel's own lines first: the console is one */
+	return r;
+}
+
 static void __attribute__((noreturn)) power_off(void)
 {
 	say("INIT: done\n");

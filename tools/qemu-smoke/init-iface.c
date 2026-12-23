@@ -7,23 +7,6 @@
  */
 #include "sys.h"
 
-static long put(const char *path, const char *s)	/* what the write says */
-{
-	long fd = sc(SYS_openat, AT_FDCWD, (long)path, 1, 0, 0), r;
-
-	if (fd < 0) return fd;
-	r = sc(SYS_write, fd, (long)s, len(s), 0, 0);
-	sc(SYS_close, fd, 0, 0, 0, 0);
-	return r;
-}
-
-static void pause_ms(long ms)
-{
-	const long t[2] = { ms / 1000, ms % 1000 * 1000000 };
-
-	sc(SYS_nanosleep, (long)t, 0, 0, 0, 0);
-}
-
 /* A host service that takes a second and a half for each request */
 static void service(void)
 {
@@ -35,17 +18,6 @@ static void service(void)
 		sc(SYS_write, fd, (long)b, n, 0, 0);
 	}
 	sc(93 /* exit */, 1, 0, 0, 0, 0);
-}
-
-static long sleep_once(void)		/* for 4 s: what the write to /sys/power/state says (6: the host has slept) */
-{
-	long r;
-
-	put("/sys/class/rtc/rtc0/wakealarm", "0");
-	put("/sys/class/rtc/rtc0/wakealarm", "+4");
-	r = put("/sys/power/state", "freeze");
-	pause_ms(300);		/* the kernel's own lines first: the console is one */
-	return r;
 }
 
 static void suspended(const char *args, int times, int hostcalls)

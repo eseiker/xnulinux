@@ -5,6 +5,8 @@
  * boots XNU from that disk and returns when the hosted system ends; then whose the memory is, xnu.ko unloaded.
  * With BALLOON (MiB, the balloon_mb XNU_ARGS has), a second process waits until XNU has lent that much, asks for none and
  * waits until XNU has it all back, while the hosted system runs.
+ * With SUSPEND (how many times), a second process suspends Linux that often once the hosted system's user space is up, and
+ * waits each time until its kernel has said that it is awake again.
  * Built with PART_OFF and PART_LEN (bytes), FKI_ARGS and XNU_ARGS (module parameters).
  */
 #include "sys.h"
@@ -84,10 +86,41 @@ static long balloon(void)	/* (no line of its own: the console is XNU's now) 1: n
 }
 #endif
 
+#ifdef SUSPEND
+static void wait_log(long fd, const char *what)	/* until a record of the kernel's log has it: XNU's console goes there */
+{
+	long n, w = len(what);
+
+	for (;;) {
+		n = sc(SYS_read, fd, (long)buf, sizeof(buf), 0, 0);	/* one record (< 0: some were overwritten, the next is there) */
+		for (long i = 0; i + w <= n; i++) {
+			long k = 0;
+
+			while (k < w && buf[i + k] == what[k]) k++;
+			if (k == w) return;
+		}
+	}
+}
+
+static long suspends(void)	/* how many went through before one did not */
+{
+	long fd = sc(SYS_openat, AT_FDCWD, (long)"/dev/kmsg", 0, 0, 0);
+	int n = 0;
+
+	if (fd < 0) return 100;
+	wait_log(fd, "EL0HELLO: child after fork");
+	while (n < SUSPEND && sleep_once() == 6) {
+		wait_log(fd, "linux64: awake again");
+		n++;
+	}
+	return n;
+}
+#endif
+
 void _start(void)
 {
 	long r;
-#ifdef BALLOON
+#if defined(BALLOON) || defined(SUSPEND)
 	long pid;
 	int status = -1;
 #endif
@@ -105,12 +138,22 @@ void _start(void)
 			if (pid == 0)
 				sc(93 /* exit */, balloon(), 0, 0, 0, 0);
 #endif
+#ifdef SUSPEND
+			pid = sc(SYS_clone, 17, 0, 0, 0, 0);
+			if (pid == 0)
+				sc(93, suspends(), 0, 0, 0, 0);
+#endif
 			report("xnu.ko", load("/xnu.ko", XNU_ARGS));
 #ifdef BALLOON
 			sc(129 /* kill */, pid, 9, 0, 0, 0);	/* (where the system ended before the balloon had moved) */
 			sc(SYS_wait4, pid, (long)&status, 0, 0, 0);
 			report("balloon lent and back", status & 0x7f ? -(status & 0x7f) : status >> 8);
 			show(XNU_PARAM "balloon_lent_mb");
+#endif
+#ifdef SUSPEND
+			sc(129, pid, 9, 0, 0, 0);	/* (where the system ended first) */
+			sc(SYS_wait4, pid, (long)&status, 0, 0, 0);
+			report("suspends with XNU running", status & 0x7f ? -(status & 0x7f) : status >> 8);
 #endif
 			report("xnu.ko unloaded", unload("xnu"));
 			show("/sys/module/fki/parameters/lent_mb");

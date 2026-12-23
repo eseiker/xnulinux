@@ -224,6 +224,13 @@ static volatile unsigned int xnu_chans;
  * go into its linux64_host_events and that CPU's linux64_ipi_pending word is set (linux64_abi.h).
  */
 static volatile unsigned int *xnu_host_events, *xnu_ipi_pending;
+/*
+ * The host's sleep. With suspend=1 the host can be suspended while XNU runs: fki stops all of XNU's CPUs first, and after
+ * the resume xnu_slept() puts XNU's clock right before they go on. Without it fki refuses the suspend while XNU runs.
+ */
+static int suspend;
+module_param(suspend, int, 0444);
+static void (*xnu_host_slept)(u64_t from, u64_t to);	/* linux64_host_slept */
 _Static_assert(FKI_CHANNELS <= LINUX64_CHANNELS && FKI_EVENT_CHAN(1) == LINUX64_EVENT_CHAN(1) &&
 	       FKI_CHAN_OPEN == LINUX64_CHAN_OPEN && FKI_CHAN_HUP == LINUX64_CHAN_HUP, "fki's channels are linux64_abi.h's");
 /*
@@ -716,6 +723,17 @@ static void host_events_post(unsigned slot)
 	/* XNU takes the events on whichever of its CPUs gets to them first (an exchange with 0): or them in, in one step */
 	__atomic_fetch_or(xnu_host_events, ev, __ATOMIC_RELEASE);
 	__atomic_store_n(&xnu_ipi_pending[slot], 1, __ATOMIC_RELEASE);
+}
+
+/*
+ * After the host's sleep (fki_suspend_register), on the first of XNU's CPUs to go on: no other one is in XNU yet, so its
+ * clock changes under nobody. This CPU takes the event, which is for a thread of XNU's, with its next interrupts.
+ */
+static void xnu_slept(fki_u64 from, fki_u64 to)
+{
+	xnu_host_slept(from, to);
+	__atomic_fetch_or(xnu_host_events, LINUX64_EVENT_SLEPT, __ATOMIC_RELEASE);
+	__atomic_store_n(&xnu_ipi_pending[this_slot()], 1, __ATOMIC_RELEASE);
 }
 
 /*
@@ -2407,7 +2425,8 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	      a_el0_caps = macho_sym(&img, "_linux64_el0_caps"),
 	      a_abi = macho_sym(&img, "_linux64_abi_version"),
 	      a_host_abi = macho_sym(&img, "_linux64_host_abi_version"),
-	      a_events = macho_sym(&img, "_linux64_host_events"), a_pending = macho_sym(&img, "_linux64_ipi_pending");
+	      a_events = macho_sym(&img, "_linux64_host_events"), a_pending = macho_sym(&img, "_linux64_ipi_pending"),
+	      a_slept = macho_sym(&img, "_linux64_host_slept");
 	logkv("xnu: arm_init at", a_init);
 	if (!a_init || !a_hook || !a_slide) { logs("xnu: arm_init or linux64_hook missing (kernel without the LINUX64 patch?)"); return -2; }
 	if ((a_init & 3) || !va_in_loaded_segs_prot(&img, a_init, 4, 5) ||
@@ -2446,6 +2465,11 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	}
 	xnu_host_events = (volatile unsigned int *)a_events;
 	xnu_ipi_pending = (volatile unsigned int *)a_pending;
+	if (!a_slept || (a_slept & 3) || !va_in_loaded_segs_prot(&img, a_slept, 4, 5)) {
+		logs("xnu: _linux64_host_slept missing or invalid (stale kernel incompatible with host ABI)");
+		return -22;
+	}
+	xnu_host_slept = (void *)a_slept;
 	if (el0_mode) {
 		if (!a_el0 || !a_el0_caps ||
 		    (a_el0 & 3) || !va_in_loaded_segs_prot(&img, a_el0, 4, 3) ||
@@ -2566,6 +2590,10 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		cpu_thread[c] = fki_thread_start(cpu_fn, (void *)(unsigned long)c, c, "xnu-cpu");
 		if (!cpu_thread[c]) { logkv("xnu: cannot make a thread for CPU, running with CPUs below it:", (u64_t)c); cpus = c; }
 	}
+	if (suspend) {
+		int serr = fki_suspend_register(xnu_slept);
+		if (serr) logkv("xnu: the host refuses to suspend while XNU runs, err", (u64_t)serr);
+	}
 	logs("xnu: entering arm_init");
 	stop_state = STOP_ACTIVE_ONE;
 	cpu_hot[0].in_xnu_state = 1;
@@ -2579,6 +2607,8 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		fki_thread_stop(cpu_thread[c]);
 		cpu_thread[c] = 0;
 	}
+	if (suspend)
+		fki_suspend_unregister();	/* no CPU is in XNU any more: a sleep from now on is nothing to it */
 	xnu_host_events = 0;
 	xnu_ipi_pending = 0;
 	xnu_chans_close();

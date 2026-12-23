@@ -5,9 +5,10 @@
 # partition whose /sbin/launchd is launchd.c. XNU boots from that disk and runs launchd at EL0, which prints EL0HELLO
 # lines; each of them must appear at both exception levels when KC's kernel was built for the guest kernel's translation
 # page size (XNU_PAGE), and xnu.ko must refuse it when it was not.
-#   run-xnu.sh KDIR KC 4k|16k WORK [CPUS (1) [cma]]  (4k|16k: the XNU_PAGE KC was built with, 4096 or 16384)
+#   run-xnu.sh KDIR KC 4k|16k WORK [CPUS (1) [cma|suspend]]  (4k|16k: the XNU_PAGE KC was built with, 4096 or 16384)
 # XNU's memory is a carve-out, which Linux does not have; with cma it is fki.ko's reservation, which Linux has before and
-# after the run; XnuBalloon lends 256 MiB of it while XNU runs, and takes them back.
+# after the run; XnuBalloon lends 256 MiB of it while XNU runs, and takes them back. With suspend (a carve-out) Linux is
+# suspended to idle twice while XNU runs, 4 s each, and XNU goes on after each, its clocks right.
 # Needs clang, ld64.lld (LD64 to name it), mkfs.hfsplus, sgdisk and cpio. The init program is built with $CC (default cc).
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd); P=$(cd "$D/../.." && pwd)
@@ -27,7 +28,9 @@ case $MEMORY in
   carve) linux_mem=mem=3G; fki_args="carve_base=0x100000000 carve_mb=4096"; more=; launchd=(); init=() ;;
   cma) linux_mem=cma=4608M@0x100000000; fki_args="reserve_mb=$RESERVE_MB"; more=" ram_min_mb=2048 balloon_mb=$BALLOON_MB"
        launchd=(-DLINGER=30); init=(-DBALLOON=$BALLOON_MB) ;;
-  *) echo "XNU's memory: cma or nothing, not $MEMORY" >&2; exit 1 ;;
+  suspend) linux_mem=mem=3G; fki_args="carve_base=0x100000000 carve_mb=4096"; more=" suspend=1"
+       launchd=(-DLINGER=60 -DSPIN); init=(-DSUSPEND=2) ;;
+  *) echo "cma, suspend or nothing, not $MEMORY" >&2; exit 1 ;;
 esac
 
 # launchd: a static image (mkstatic.py) of ld64.lld's ad-hoc signed output
@@ -82,6 +85,21 @@ for el in 1 2; do
     grep -qx "INIT: balloon lent and back = 0" "$log" || { echo "EL$el: XNU did not lend $BALLOON_MB MiB and take them back"; grep XnuBalloon "$log" || true; bad=1; }
     ! grep -qE 'BUG:|WARNING:|Bad page' "$log" || { echo "EL$el: the kernel warned"; grep -m3 -A8 -E 'BUG:|WARNING:|Bad page' "$log"; bad=1; }
     grep -E '^INIT: (.*_mb|balloon .*) = ' "$log" | sed "s/^INIT:/  EL$el/"
+  fi
+  if [ $MEMORY = suspend ]; then
+    grep -qx "INIT: suspends with XNU running = 2" "$log" || { echo "EL$el: XNU did not go through two suspends"; bad=1; }
+    # each sleep as XNU's kernel measured it, and the 60 s of launchd's: all of them awake, and the sleeps on the wall clock
+    slept=$(sed -nE 's/.*linux64: awake again: the host slept ([0-9]+) ms.*/\1/p' "$log" | awk '$1 >= 2000 { n++; s += $1 } END { if (n == 2) print s }')
+    awake=$(sed -nE 's/.*EL0HELLO: ms awake: ([0-9]+).*/\1/p' "$log"); wall=$(sed -nE 's/.*EL0HELLO: ms on the wall clock: ([0-9]+).*/\1/p' "$log")
+    if [ -n "$slept" ] && [ "${awake:-0}" -ge 60000 ] && [ "$awake" -lt 65000 ] &&
+       [ $((wall - awake - slept)) -ge -100 ] && [ $((wall - awake - slept)) -le 100 ]; then
+      echo "EL$el: XNU's clocks over two suspends: ok"
+    else
+      echo "EL$el: XNU's clocks over two suspends: wrong"; bad=1
+    fi
+    echo "  EL$el slept ${slept:-?} ms, launchd's wait ${awake:-?} ms awake and ${wall:-?} ms on the wall clock"
+    grep -E 'awake again|foreign kernel|PM: suspend|suspends with XNU' "$log" | sed "s/^/  EL$el /" || true
+    ! grep -qE 'BUG:|WARNING:|Bad page|Kernel panic|panic\(cpu' "$log" || { echo "EL$el: a kernel warned"; grep -m3 -A20 -E 'BUG:|WARNING:|Bad page|Kernel panic|panic\(cpu' "$log"; bad=1; }
   fi
   grep -E "^fki: xnu: monitor" "$log" | tail -1 | grep -oE "el0exc=[0-9]+ kfaults=[0-9]+" | sed "s/^/  EL$el /" || true
   ! grep -q 'Internal error: Oops' "$log" || { echo "EL$el: kernel oops"; grep -A20 'Internal error: Oops' "$log" | head -30; bad=1; }

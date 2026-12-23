@@ -98,6 +98,9 @@ void fki_kick_cpu(int cpu) { if (cpu >= 0 && cpu < 32) host_kicked_mask |= 1u <<
 void fki_idle_until(fki_u64 deadline, fki_u64 max_ns, const volatile unsigned int *wake) {}
 void fki_yield(void) {}
 static unsigned int *host_beat;	/* a word a host program counts in while a helper sleeps */
+static void (*host_slept)(fki_u64 from, fki_u64 to);	/* fki_suspend_register's: what fki calls after a sleep */
+int fki_suspend_register(void (*slept)(fki_u64 from, fki_u64 to)) { if (host_slept) return -16; host_slept = slept; return 0; }
+void fki_suspend_unregister(void) { host_slept = 0; }
 void fki_msleep(unsigned int ms) { if (host_beat) ++*host_beat; }
 void fki_icache_flush(unsigned long va, unsigned long size) {}
 int fki_fault_register(unsigned long lo, unsigned long hi, int (*h)(unsigned long, unsigned long, void *)) { return 0; }
@@ -424,6 +427,7 @@ static void kernel(u64_t ts_addr, u32_t fixup)
 	sym("_linux64_el0_caps", KV + 2 * PG + 28);
 	sym("_linux64_host_events", KV + EVENTS);
 	sym("_linux64_ipi_pending", KV + PENDING);
+	sym("_linux64_host_slept", TARGET);
 	memcpy(file + 0x1000, ts, sizeof(ts));
 	*(u32_t *)(file + PG + 0x100) = LINUX64_ABI_VERSION;
 	*(u64_t *)(file + FIXUP) = ptr | 2ULL << 51;	/* the next one two strides on */
@@ -1462,6 +1466,51 @@ static int c_no_events(void)
 }
 
 /*
+ * The host's sleep: with suspend=1 fki has a function to call while XNU runs, and none after the run. It gives XNU the
+ * two counts, then its event, with the pending word of the CPU it is called on. By default fki has none, and refuses.
+ */
+static fki_u64 slept_from, slept_to;
+static void xnu_side_slept(u64_t from, u64_t to)
+{
+	slept_from = from; slept_to = to;
+	run_bad |= *(volatile unsigned int *)(region.va + EVENTS) != 0;	/* the clock before the event */
+}
+static void slept_in_run(void)
+{
+	volatile unsigned int *events = (void *)(region.va + EVENTS), *pending = (void *)(region.va + PENDING);
+	int bad = 0;
+
+	CK(host_slept, "suspend=1, and fki was not given a function");
+	if (host_slept) {
+		CK((unsigned long)xnu_host_slept == TARGET + img.slide, "linux64_host_slept is taken to be at %#lx", (unsigned long)xnu_host_slept);
+		xnu_host_slept = xnu_side_slept;
+		run_bad = 0;
+		host_slept(1000, 5000);
+		bad |= run_bad;
+		CK(slept_from == 1000 && slept_to == 5000, "XNU was told %llu to %llu", slept_from, slept_to);
+		CK(*events == LINUX64_EVENT_SLEPT && pending[0] == 1, "after a sleep: events %#x, pending %u", *events, pending[0]);
+	}
+	run_bad = bad;
+}
+static void no_sleep_in_run(void) { run_bad = host_slept != 0; }
+static int slept_after(void)
+{
+	int bad = run_bad;
+
+	CK(!host_slept, "the run is over, and fki still has the function");
+	return bad;
+}
+static int c_slept(void) { small(); suspend = 1; in_run = slept_in_run; return insmod(0, slept_after); }
+static int c_no_sleep(void) { small(); in_run = no_sleep_in_run; return insmod(0, slept_after); }
+static int c_no_slept(void)
+{
+	small();
+	for (char *n = (char *)file + st->stroff; n < (char *)file + st->stroff + st->strsize; n += strlen(n) + 1)
+		if (!strcmp(n, "_linux64_host_slept")) n[1] = 'L';
+	return insmod(-22, 0) || !strstr(last_log, "_linux64_host_slept");
+}
+
+/*
  * A CPU ending the run via LINUX64_CALL_PANIC sets stop_run, commits the stop, and kicks every other running CPU so
  * another CPU's next upcall (such as linux64_spin_relax's LINUX64_CALL_PREEMPTED) returns 1 immediately.
  */
@@ -2069,6 +2118,9 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "XNU's balloon: the target as balloon_mb has it, XNU's spare memory kept, pages lent and back as the host answers", c_balloon },
 	{ "the host's events: XNU's channels' only, to XNU's memory at the return of any call on its CPU 0", c_events },
 	{ "a kernel without linux64_host_events is refused, and said", c_no_events },
+	{ "the host's sleep with suspend=1: XNU's clock first, then its event; nothing registered after the run", c_slept },
+	{ "without suspend=1 fki is given nothing to call, so it refuses to suspend", c_no_sleep },
+	{ "a kernel without linux64_host_slept is refused, and said", c_no_slept },
 	{ "panic sets stop_run, commits stop, kicks other CPUs, and ends subsequent upcalls", c_panic_stops_all },
 	{ "a kernel without linux64_stack_align is refused, and said", c_no_stack_align },
 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },

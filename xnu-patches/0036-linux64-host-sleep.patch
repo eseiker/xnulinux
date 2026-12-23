@@ -1,0 +1,112 @@
+From: xnulinux
+Subject: [PATCH] linux64: XNU's clock over a suspend of the host
+
+The host can be suspended with XNU in memory: fki.ko stops every CPU of XNU's first, and they go on after the resume. The
+counter XNU's clock is made of runs on through it, so XNU found all that time gone by at once: every timer due, timeouts
+and watchdogs expired, and mach_absolute_time(), which does not count sleep on a Mac, had counted it.
+
+The host calls linux64_host_slept() before any CPU goes on: the time asleep comes off rtclock_base_abstime, off each CPU's
+base and off the offset user space reads the clock with. LINUX64_EVENT_SLEPT then has a thread do what IOPMrootDomain has
+done at a Mac's wake, clock_wakeup_calendar(): the calendar from the host's clock, and the time asleep into
+mach_continuous_time().
+
+User space is not told of a sleep (IOPMrootDomain has not made one).
+---
+diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+index 38f1e31..e7a30f3 100644
+--- a/bsd/kern/linux64_host.c
++++ b/bsd/kern/linux64_host.c
+@@ -29,6 +29,7 @@
+ #include <kern/kalloc.h>
+ #include <kern/locks.h>
+ #include <mach/vm_param.h>
++#include <kern/clock.h>
+ #include <kern/thread_call.h>
+ #include <os/atomic_private.h>
+ #include <linux64/linux64.h>
+@@ -232,6 +233,29 @@ linux64_chan_event(thread_call_param_t param0, __unused thread_call_param_t para
+ 	}
+ }
+ 
++/*
++ * After the host's sleep: mach_absolute_time() did not count it (linux64_host_slept), and the calendar is behind by as much.
++ * As at a Mac's wake (IOPMrootDomain): the calendar from the host's clock, and mach_continuous_time() on by the time asleep.
++ */
++static thread_call_t linux64_slept_call;
++
++static void
++linux64_slept_event(__unused thread_call_param_t param0, __unused thread_call_param_t param1)
++{
++	uint64_t before = mach_absolutetime_asleep, ns;
++
++	clock_wakeup_calendar();
++	absolutetime_to_nanoseconds(mach_absolutetime_asleep - before, &ns);
++	printf("linux64: awake again: the host slept %llu ms\n", ns / NSEC_PER_MSEC);
++}
++
++static void
++linux64_slept_init(void)
++{
++	linux64_slept_call = thread_call_allocate(linux64_slept_event, NULL);
++}
++STARTUP(THREAD_CALL, STARTUP_RANK_MIDDLE, linux64_slept_init);
++
+ /*
+  * The host's events, where a CPU takes its interrupts (linux64_ipi_take), interrupts off: each channel's goes to its
+  * thread call. One that is pending or running already runs once more, not once for every event. (Any CPU: the exchange.)
+@@ -241,6 +265,10 @@ linux64_host_events_take(void)
+ {
+ 	unsigned int events = os_atomic_xchg(&linux64_host_events, 0, acquire);
+ 
++	if ((events & LINUX64_EVENT_SLEPT) != 0 && linux64_slept_call != NULL) {
++		(void)thread_call_enter(linux64_slept_call);
++	}
++
+ 	for (unsigned int chan = 0; chan < LINUX64_CHANNELS; chan++) {
+ 		thread_call_t call = os_atomic_load(&linux64_chans[chan].call, acquire);
+ 
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index d3f9a73..979e716 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -41,6 +41,7 @@
+ #include <arm/rtclock.h>
+ #include <arm/cpuid_internal.h>
+ #include <arm/cpu_capabilities.h>
++#include <machine/commpage.h>
+ #include <console/serial_protos.h>
+ #include <kern/machine.h>
+ #include <kern/misc_protos.h>
+@@ -2580,6 +2581,32 @@ timebase_from_counter(uint64_t counter)
+ 	return counter / den * num + counter % den * num / den;
+ }
+ 
++/*
++ * LINUX64 (xnulinux): the host was suspended with this system stopped, from one value of its counter to another. Called by
++ * xnu.ko (linux64/linux64_abi.h, LINUX64_EVENT_SLEPT) in the host's context, on one CPU with interrupts off, while no CPU
++ * runs XNU: nothing here may need a thread or a lock. mach_absolute_time() goes on from where it stopped, as it does when a
++ * Mac wakes (cpu_timebase_init): the time asleep is taken from the base of every CPU that has one, and from user space's.
++ * Without it every timer, timeout and watchdog would find that long a time gone by at once.
++ */
++void
++linux64_host_slept(uint64_t from, uint64_t to)
++{
++	const uint64_t slept = timebase_from_counter(to) - timebase_from_counter(from);
++
++	if (rtclock_base_abstime == 0) {
++		return;		/* so early in the boot that the clock is still the bare counter: it starts at 0 later */
++	}
++	rtclock_base_abstime -= slept;
++	for (unsigned int cpu = 0; cpu < MAX_CPUS; cpu++) {
++		cpu_data_t *cdp = CpuDataEntries[cpu].cpu_data_vaddr;
++
++		if (cdp != NULL && cdp->cpu_base_timebase != 0) {
++			cdp->cpu_base_timebase = rtclock_base_abstime;
++		}
++	}
++	commpage_update_timebase();
++}
++
+ /*
+  * Assumes fiq, irq disabled.
+  */

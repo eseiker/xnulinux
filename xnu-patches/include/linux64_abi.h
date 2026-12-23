@@ -23,7 +23,7 @@
 #ifndef _LINUX64_ABI_H_
 #define _LINUX64_ABI_H_
 
-#define LINUX64_ABI_VERSION 13	/* 13: the balloon's TARGET reports XNU's spare memory (12: LINUX64_CALL_BALLOON) */
+#define LINUX64_ABI_VERSION 14	/* 14: linux64_host_slept, LINUX64_EVENT_SLEPT (13: the balloon's TARGET reports XNU's spare memory) */
 
 enum linux64_call {
 	LINUX64_CALL_KERNEL_TABLES  = 210,	/* boot: a1 = XNU's kernel L1 table; the host installs its kernel-range entries */
@@ -262,6 +262,12 @@ struct linux64_balloon_req {
  * behind it.
  */
 #define LINUX64_EVENT_CHAN(n) (1U << (n))
+/*
+ * The host was suspended, and XNU with it, stopped on all its CPUs. Before any of them goes on the host has called
+ * linux64_host_slept(from, to), with its counter (CNTVCT_EL0) at the stop and now: mach_absolute_time() does not count the
+ * time between. The event is for what needs a thread: the calendar and mach_continuous_time() do count it.
+ */
+#define LINUX64_EVENT_SLEPT (1U << 31)
 
 struct linux64_assert_info {
 	const char *file;

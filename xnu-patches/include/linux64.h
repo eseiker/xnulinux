@@ -135,6 +135,8 @@ void linux64_assert_report(const char *file, int line, const char *expr);
 void linux64_ipi_take(void);
 /* bsd/kern/linux64_host.c: the host's events, from linux64_ipi_take: each to the thread call of what waits for it */
 void linux64_host_events_take(void);
+/* osfmk/arm64/machine_routines.c: called by the host after its sleep, before XNU goes on (LINUX64_EVENT_SLEPT) */
+void linux64_host_slept(__UINT64_TYPE__ from, __UINT64_TYPE__ to);
 /* signal a CPU (kexts/XnuCPU's IOCPU::signalCPU): its logical number */
 void linux64_cpu_signal(unsigned int cpu);
 /* bsd/kern/kern_trustcache.c, libkern/amfi/amfi.c */
