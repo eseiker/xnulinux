@@ -83,7 +83,7 @@ jobs:
           look() { sudo mount ${L}p1 /tmp/esp; "$@"; sudo umount /tmp/esp; }
           fill() { sudo mkdir -p /tmp/esp/loader/entries; printf 'title CentOS\nversion 2\nsort-key bootc-centos-0\nlinux /b/vmlinuz\ninitrd /b/initrd\noptions root=UUID=x composefs=%s rw\n' $X | sudo tee /tmp/esp/loader/entries/bootc_centos-2-1.conf; }
           boot() { sudo EFIVARS=/tmp/host/efivars bash tools/asahi/host/boot-once.sh "$@"; }
-          args() { [ "$(grep -c 'rw movablecore=75%$' /tmp/esp/loader/entries/$1)" = "$2" ]; }
+          args() { [ "$(grep -c 'rw movablecore=50%$' /tmp/esp/loader/entries/$1)" = "$2" ]; }
           look fill; boot
           look args 0-xnulinux.conf 1; look args bootc_centos-2-1.conf 0; look cat /tmp/esp/loader/entries/0-xnulinux.conf
           grep -x 'set-oneshot 0-xnulinux.conf' /tmp/host/bootctl.calls; ! grep -q "${L}p1" /proc/mounts

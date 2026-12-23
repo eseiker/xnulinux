@@ -5,7 +5,7 @@
 Linux, another machine, or a virtual machine. It is one command around scripts that can each be used alone.
 
     tools/xnulinux setup --from DIR    # DIR: what tools/asahi/mac/prepare.sh made in macOS (tools/asahi/README.md)
-    xnulinux boot                      # movablecore=75% in the next boot, once; `boot always`: in every one
+    xnulinux boot                      # movablecore=50% in the next boot, once; `boot always`: in every one
     sudo reboot
     xnulinux start                     # then `xnulinux view`, or `xnulinux vt`; `xnulinux stop`
     xnulinux status                    # what is there and what is missing
@@ -22,7 +22,7 @@ memory Linux never has) are two ways to do the same: one machine takes one of th
 |---|---|
 | packages (`distro.sh`) | `dnf` (Fedora, CentOS, RHEL), `apt` (Debian, Ubuntu), `pacman` (Arch), `zypper` (openSUSE). On another distribution `setup` names what is missing and goes on once it is there |
 | the modules | DKMS (`tools/dkms/install.sh`), with the headers of the running kernel and, where they are a package of their own, of the ones after it. Where `/usr` is an image's: `tools/bootc/install.sh` |
-| boot arguments (`tools/asahi/host/boot-once.sh`) | `movablecore=75%`, and on a Mac `xhci_hcd.quirks=0x80` (USB drives outlast a sleep). GRUB with grubby (Fedora, CentOS), GRUB with a generated menu (Debian, Ubuntu, Arch, openSUSE: `grub.sh`), systemd-boot and boot loaders compatible with it (`entries.sh`). With another one it says what to add by hand |
+| boot arguments (`tools/asahi/host/boot-once.sh`) | `movablecore=50%`, and on a Mac `xhci_hcd.quirks=0x80` (USB drives outlast a sleep). GRUB with grubby (Fedora, CentOS), GRUB with a generated menu (Debian, Ubuntu, Arch, openSUSE: `grub.sh`), systemd-boot and boot loaders compatible with it (`entries.sh`). With another one it says what to add by hand |
 | Secure Boot | is said, not worked around: Linux loads modules built here only with DKMS's key enrolled |
 
 What has run: `setup` in containers of CentOS Stream 10, Fedora 44, Debian 13 and openSUSE Tumbleweed, and on Ubuntu 24.04

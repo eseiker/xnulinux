@@ -13,9 +13,11 @@
 # tools/setup/grub.sh. With another boot loader this says what to add to its kernel command line.
 #   boot-once.sh args     what ARGS are for this machine, and nothing else
 #
-# ARGS (movablecore=75%): that share of the memory is only for pages Linux can move, processes'
+# ARGS (movablecore=50%): that share of the memory is only for pages Linux can move, processes'
 # memory and the page cache, and Linux uses all of it for them while no hosted system runs. The kernel's own memory, the
-# drivers' and the GPU's buffers have the rest: ARGS=movablecore=60% on a machine where that is too little. (mem=6G instead
+# drivers' and the GPU's buffers have the rest, and where that is full Linux kills programs, however much is free beside it: a
+# desktop and the hosted system's own drawing filled the quarter that 75% leaves of 32 GB. The hosted system takes half of the
+# memory at most (run.sh's RAM_MB): a larger share is for a larger RAM_MB alone. (mem=6G instead
 # takes the memory above 6 GiB away from Linux, for a carve-out: run.sh. It takes the pages at the top of RAM the Mac's GPU
 # driver needs with it, "ttb at 0x103fff78000 is not mapped", no render node.)
 # A Mac gets xhci_hcd.quirks=0x80 beside them (another xhci_hcd.quirks= in ARGS: that one), XHCI_RESET_ON_RESUME: its USB
@@ -42,7 +44,7 @@ old_unit() {
 
 case ${1:-} in
   ""|always|args)
-    ARGS=${ARGS:-movablecore=75%}
+    ARGS=${ARGS:-movablecore=50%}
     if mac && [[ " $ARGS" != *" xhci_hcd.quirks="* ]]; then ARGS+=" xhci_hcd.quirks=0x80"; fi ;;
   remove)
     if elsewhere; then entries remove

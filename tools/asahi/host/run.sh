@@ -19,14 +19,14 @@
 #   NOTCH (identity.sh: the panel's mode, 3024x1964, where Linux shows it with its notch, else 0) the hosted system's
 #              screen is that panel, from its boot on and at twice the density; 0: a plain rectangle of any mode
 #   BALLOON (auto; off: the hosted system starts with all of RAM_MB, and balloon_mb is left to be set by hand) balloon.sh sizes
-#              the balloon so that the host and the hosted system keep alike headroom
+#              the balloon: what the hosted system does not need is the host's, but for some headroom
 #   SLEEP (block; allow, force) allow: the Mac may be suspended while the hosted system runs, which is stopped before and goes on
 #              after the resume ("Sleep" in README.md: new, save open work first). With DISK on USB only on a boot that resets the
 #              USB controllers after a sleep (boot-once.sh: on a Mac), unless force: else the hosted system can lose its disk in
 #              the sleep, with what it had not written yet
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for fb2png.py and xnu-stream.py
 #   FB_MAX (3840x2400) the largest display mode xnu-vt --mode or fb_mode may ask for (a MacBook's panel: native@2)
-# The hosted system's memory is Linux's, on any boot. Best is one with movablecore=75% (boot-once.sh), where Linux can move
+# The hosted system's memory is Linux's, on any boot. Best is one with movablecore=50% (boot-once.sh), where Linux can move
 # what it has in most of the memory; without it, what a driver or the kernel has somewhere stays, and the longer Linux has
 # run the less it can give up. On a boot with mem=6G it is the stretch of RAM Linux left out, as fki's carve-out, all of it
 # from the start (the Mac's GPU driver does not come up on such a boot).
@@ -234,6 +234,6 @@ else echo "no systemd-inhibit: a suspend is tried and refused while the hosted s
 # (a carve-out is no memory of Linux's, which could be lent)
 if [ -z "$CARVE" ] && [ "${BALLOON:-auto}" != off ]; then
   setsid nohup bash "$H/balloon.sh" > "$H/run/balloon.log" 2>&1 < /dev/null &
-  echo "balloon: sized to keep both systems' headroom alike (run/balloon.log; BALLOON=off: by hand)"
+  echo "balloon: what the hosted system does not need is lent to the host (run/balloon.log; BALLOON=off: by hand)"
 fi
 echo "started: kernel log with journalctl -k -f, stop with sudo bash $H/stop.sh"

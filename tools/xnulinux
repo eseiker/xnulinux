@@ -9,7 +9,7 @@
 #                      place of the release's.
 #                      On an image's Linux (bootc) it installs no package and compiles in a container (podman or docker)
 #   xnulinux boot      the next boot, that one only, with most of the memory where the hosted system can have it, however
-#                      long Linux has run (movablecore=75%; it starts without that too), and on a Mac with USB drives that
+#                      long Linux has run (movablecore=50%; it starts without that too), and on a Mac with USB drives that
 #                      outlast a sleep; `boot always`: every one; `boot remove`: none (tools/asahi/host/boot-once.sh: with GRUB or systemd-boot)
 #   xnulinux start     start it (tools/asahi/host/run.sh: its variables too, as CPU_LIST=6,7 xnulinux start), stop: end it
 #   xnulinux view      its screen in a window (tools/asahi/host/view.sh); vt: on a virtual terminal of its own (tools/hosted/xnu-vt)

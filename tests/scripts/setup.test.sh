@@ -127,7 +127,7 @@ EOF
 
 # ---- boot-once.sh
 B=$P/tools/asahi/host/boot-once.sh; export ENTRIES=$T/entries ALWAYS=$T/always UNIT=$T/xnulinux-fki.service NM=$T/nm; mkdir "$ENTRIES" "$NM"
-stub systemctl <<< ':'; MAC='movablecore=75% xhci_hcd.quirks=0x80'
+stub systemctl <<< ':'; MAC='movablecore=50% xhci_hcd.quirks=0x80'
 /bin/bash "$B" args > "$T/out" 2>&1; check 'what a boot gets: a share of the memory, and on a Mac USB drives that outlast a sleep' [ "$(cat "$T/out")" = "$MAC" ]
 ARGS=movablecore=60% /bin/bash "$B" args > "$T/out" 2>&1; check '... ARGS= in place of the share' [ "$(cat "$T/out")" = "movablecore=60% xhci_hcd.quirks=0x80" ]
 ARGS="movablecore=60% xhci_hcd.quirks=0" /bin/bash "$B" args > "$T/out" 2>&1; check '... and of the other' [ "$(cat "$T/out")" = "movablecore=60% xhci_hcd.quirks=0" ]
@@ -160,9 +160,9 @@ rm -r "$EFIVARS"; echo "composefs=abc rw" > "$CMDLINE"
 printf 'nvidia,dgx\0' > "$DT/compatible"; echo "BOOT_IMAGE=/vmlinuz root=x ro" > "$CMDLINE"; rm "$T/bin/grubby"; echo 'echo "grub $*" >> "$T/calls"' > "$P/tools/setup/grub.sh"
 NOGRUBBY=$T/nogrubby; mkdir "$NOGRUBBY"; for f in /bin/* /usr/bin/* /usr/sbin/*; do case $f in */grubby) ;; *) ln -sf "$f" "$NOGRUBBY/" ;; esac; done
 PATH=$T/bin:$NOGRUBBY boot; s=$?
-check 'a boot loader that is not known: what to add to the command line' eval '[ $s != 0 ] && says "by hand: movablecore=75%"'
+check 'a boot loader that is not known: what to add to the command line' eval '[ $s != 0 ] && says "by hand: movablecore=50%"'
 mkdir "$T/grub"; : > "$T/grub/grub.cfg"; PATH=$T/bin:$NOGRUBBY boot; s=$?	# (one of its two directories is there)
-check 'the GRUB of a distribution without grubby: its own way' eval '[ $s = 0 ] && called "^grub once movablecore=75%$"'
+check 'the GRUB of a distribution without grubby: its own way' eval '[ $s = 0 ] && called "^grub once movablecore=50%$"'
 PATH=$T/bin:$NOGRUBBY boot remove; check '... and taken away again' called "^grub remove$"
 echo 'ExecStart=/usr/sbin/insmod fki.ko carve_base=0x200000000 carve_mb=8156' > "$UNIT"; PATH=$T/bin:$NOGRUBBY boot; s=$?
 check 'the unit of scripts/vm-install-fki-service.sh, of the same name: left as it is' eval '[ $s = 0 ] && grep -q carve_base "$UNIT" && not called "^systemctl"'

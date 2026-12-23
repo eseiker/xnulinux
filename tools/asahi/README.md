@@ -110,14 +110,14 @@ so nothing has to be set aside, no address is given, and Linux's KASLR stays on 
 so (its image and boot data) are in one piece.
 
 Linux can move processes' memory and the page cache, not the kernel's own, a driver's or the GPU's buffers. A boot with
-`movablecore=75%` keeps those out of three quarters of the memory, and the hosted system gets its pages from there however
+`movablecore=50%` keeps those out of half of the memory, and the hosted system gets its pages from there however
 long Linux has run. `sudo bash ~/xnuvm/host/boot-once.sh` (`xnulinux boot`) adds a boot entry with it beside the default one and
 makes that the next boot, once; `boot-once.sh always` puts it on every kernel, the ones installed later too; `boot-once.sh
 remove` takes both away. On a bootc system and with systemd-boot it does the same another way (`tools/setup/README.md`).
 
 | the boot's command line | the hosted system gets | the Mac's GPU in Linux |
 |---|---|---|
-| `movablecore=75%` (`boot-once.sh`) | up to `RAM_MB`, half of the machine's memory unless given | works, and `GPU=auto` |
+| `movablecore=50%` (`boot-once.sh`) | up to `RAM_MB`, half of the machine's memory unless given | works, and `GPU=auto` |
 | nothing | the same right after a boot; the longer Linux has run, the less: a page Linux cannot move keeps the 16 or 32 MiB around it (2 with 4K pages), and at some point there are no 200 MiB in one piece to start with. With 16K pages nothing is lent back while it runs | the same |
 | `mem=6G` (`sudo ARGS=mem=6G bash boot-once.sh`) | a carve-out, 6816 MiB on a 16 GB M1 Pro, always there | no render node: the desktop on llvmpipe, no `GPU=auto` |
 
@@ -129,8 +129,10 @@ remove` takes both away. On a bootc system and with systemd-boot it does the sam
   frame's memory until it lets go of it, and the end does not wait for it: Linux has the rest at once, a next start works, and
   only `fki.ko` cannot be unloaded meanwhile (`stop.sh` says so).
 
-What is outside `movablecore=` is all there is for Linux's kernel, its drivers and the GPU's buffers:
-`ARGS=movablecore=60% xnulinux boot` where a quarter is too little. (A Mac gets `xhci_hcd.quirks=0x80` with either, for USB
+What is outside `movablecore=` is all there is for Linux's kernel, its drivers and the GPU's buffers, those of the hosted
+system's drawing included, and where it is full Linux kills programs, however much is free beside it (the report of the OOM
+killer has `Node 0 DMA free:` below its `min:`). With `movablecore=75%` 32 GB were not enough for that. So the share is
+what `RAM_MB` is at most unless given, and a larger `RAM_MB` takes a larger share: `ARGS=movablecore=60% xnulinux boot`. (A Mac gets `xhci_hcd.quirks=0x80` with either, for USB
 drives over a sleep: "Sleep" below.) A `cma=` area, as an earlier version of these scripts
 used, is no memory the hosted system can have: `boot-once.sh remove` takes it away again, and `always` puts the new argument in
 its place.
@@ -237,9 +239,9 @@ panel's from the start.
   and makes its menu bar as high as the notch: 1512x982 points at twice the density, 32 of them the notch's
   (`NSScreen.safeAreaInsets`).
 - **Memory lent back to Linux.** The hosted system lends Linux what it does not need, and
-  `run.sh` starts `balloon.sh` to size it so that the two keep alike headroom: the host's `MemAvailable` and
-  what macOS has spare (`balloon_spare_mb`, its free, inactive and speculative pages) are moved towards each other
-  while they are more than `BALLOON_SLACK_PCT` (5) percent of the host's memory apart (`run/balloon.log`).
+  `run.sh` starts `balloon.sh` to size it: of the host's `MemAvailable` and what macOS has spare (`balloon_spare_mb`, its
+  free, inactive and speculative pages) together macOS keeps a quarter, `BALLOON_KEEP_PCT` (10) percent of the host's memory
+  at most, and lends the rest (`run/balloon.log`). Linux comes first, as it kills programs where it runs out.
   `kexts/XnuBalloon` moves by 256 MiB a second at most and puts macOS first: it lends only while macOS's memory pressure (the kernel's own level, Activity Monitor's) is
   normal, and takes chunks back whatever it was asked when the pressure rises. `balloon_lent_mb` says how much is lent. `BALLOON=off` leaves the size to the hand:
   `echo 2048 | sudo tee /sys/module/xnu/parameters/balloon_mb`, `echo 0` for it all back. With `movablecore=` Linux puts only movable

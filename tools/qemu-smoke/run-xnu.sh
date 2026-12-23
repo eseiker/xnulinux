@@ -30,11 +30,11 @@ BALLOON_MB=256; ends="parent reaped child; halting"
 CRASHES=(hang wfe null jump stack sp undef illegal vectors panic)
 case $MEMORY in
   carve) linux_args=(mem=3G mem=3G); fki_args="carve_base=0x100000000 carve_mb=4096"; more=; launchd=(); init=() ;;
-  linux) linux_args=(movablecore=75% kpti=1); fki_args=; more=" ram_min_mb=2048 balloon_mb=$BALLOON_MB"
+  linux) linux_args=(movablecore=50% kpti=1); fki_args=; more=" ram_min_mb=2048 balloon_mb=$BALLOON_MB"
        launchd=(-DSTAY); ends="parent reaped child; staying"; init=(-DBALLOON=$BALLOON_MB) ;;
-  suspend) linux_args=(movablecore=75% kpti=1); fki_args=; more=" ram_min_mb=2048 suspend=1"
+  suspend) linux_args=(movablecore=50% kpti=1); fki_args=; more=" ram_min_mb=2048 suspend=1"
        launchd=(-DLINGER=60 -DSPIN); init=(-DSUSPEND=2) ;;
-  crash) linux_args=(movablecore=75% movablecore=75%); fki_args=; more=" ram_min_mb=2048 hang_ms=5000"
+  crash) linux_args=(movablecore=50% movablecore=50%); fki_args=; more=" ram_min_mb=2048 hang_ms=5000"
          launchd=(-DLINGER=20 -DSPIN); init=("-DCRASH=$(printf '"%s",' "${CRASHES[@]}")") ;;
   *) echo "linux, suspend, crash or nothing, not $MEMORY" >&2; exit 1 ;;
 esac

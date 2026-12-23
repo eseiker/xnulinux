@@ -377,7 +377,7 @@ module_param(gpu_model, charp, 0444);
  * LINUX64_CALL_BALLOON): balloon_mb is the MiB of ram_mb Linux is to have, from the start on, and may be written while XNU
  * runs (XNU lends or takes back towards it at its own pace); balloon_lent_mb the MiB of the range Linux has now, those not
  * handed over yet included; balloon_spare_mb the MiB XNU had spare when it last asked (free, inactive and speculative
- * pages: tools/asahi/host/balloon.sh keeps the host's headroom and this alike). A carve-out is XNU's whole.
+ * pages: tools/asahi/host/balloon.sh sizes balloon_mb by it). A carve-out is XNU's whole.
  */
 static unsigned long balloon_mb, balloon_lent_mb, balloon_spare_mb;
 module_param(balloon_mb, ulong, 0644);

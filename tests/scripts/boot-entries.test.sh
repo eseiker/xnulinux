@@ -31,7 +31,7 @@ i=0; for f in $(ls "$2"/*.conf | sort -Vr); do
   sed -i "s|^options .*|options $o|" "$f"
 done
 EOF
-X=$(printf 'ab%.0s' $(seq 64)) Y=$(printf 'cd%.0s' $(seq 64)); A='movablecore=75% xhci_hcd.quirks=0x80'
+X=$(printf 'ab%.0s' $(seq 64)) Y=$(printf 'cd%.0s' $(seq 64)); A='movablecore=50% xhci_hcd.quirks=0x80'
 entries() {	# entries DIRECTORY: as bootc writes them
   rm -f "$1"/loader/entries/*
   printf 'title CentOS\nversion 2\nsort-key bootc-centos-0\nlinux /b/vmlinuz\ninitrd /b/initrd\noptions root=x composefs=%s rw\n' "$X" > "$1/loader/entries/bootc_centos-2-1.conf"
