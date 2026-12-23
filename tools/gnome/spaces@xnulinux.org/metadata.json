@@ -1,0 +1,7 @@
+{
+  "uuid": "spaces@xnulinux.org",
+  "name": "xnulinux Spaces",
+  "description": "The three-finger swipe between workspaces also goes through the desktops of the hosted macOS (xnu-view.py, full screen).",
+  "url": "https://github.com/AFK-surf/xnulinux",
+  "shell-version": ["47", "48", "49", "50", "51"]
+}

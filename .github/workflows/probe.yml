@@ -1,5 +1,7 @@
 name: spaces-probe
-on: push
+on:
+  push:
+    paths: [xnu-spaces.m, probe.py, '*.m', setup.sh, .github/workflows/probe.yml]
 permissions: {contents: read}
 jobs:
   probe:
