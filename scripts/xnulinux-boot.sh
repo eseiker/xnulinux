@@ -114,16 +114,15 @@ if [ -z "$FKI_BUILTIN" ]; then
   fi
 fi
 [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" != 0 ] ||
-  echo "fki has no carve-out (scripts/vm-install-fki-service.sh): the allocation from CMA may fail" >&2
+  echo "fki has no carve-out (scripts/vm-install-fki-service.sh): the hosted system's memory is asked of Linux" >&2
 bash scripts/vm-net-up.sh
 
 # the hosted system's files on the host: the input queue, the framebuffer xnu.ko writes, the keystore (its console's
 # input is no file: what is written to /dev/xnu-chan0, fki's channel 0, while it runs)
 : > "$INPUT_IN"; : > "$FB_DUMP"
 rm -f "$KEYSTORE"; truncate -s 1M "$KEYSTORE"	# fresh each boot, as the disk was made (persisting it: production.md)
-# XNU's DRAM is one physically contiguous block (GBs, from CMA): free the page cache and compact first. Right after the VM
-# boots the allocation can still fail with the area free (a page in the way not yet migratable): wait and try again,
-# for up to three minutes.
+# Without a carve-out XNU's DRAM is Linux's pages, which it moves out of the way: free the page cache and compact first.
+# Right after the VM boots a page in the way may not be movable yet: wait and try again, for up to three minutes.
 # Linux's device interrupts off the CPUs XNU takes (0..CPUS-1): a CPU running XNU's kernel holds Linux's interrupts
 # until it next calls the host, so a disk completion routed there waits that long, and with several XNU CPUs one waiting
 # for another's I/O can wait for good (as a hypervisor keeps device interrupts off its vCPUs' cores).
@@ -238,13 +237,14 @@ for try in 1 2 3 4 5 6 7 8 9; do
     sudo systemctl stop xnudrmd 2>/dev/null || true
     exit 1
   fi
-  sudo dmesg | grep -a "contiguous allocation failed" >/dev/null || break
+  sudo dmesg | grep -a "xnu: no memory for XNU's DRAM" >/dev/null || break
   if [ $try = 9 ]; then
-    echo "no contiguous memory for XNU (CMA: $(grep CmaFree /proc/meminfo))" >&2
+    sudo dmesg | grep -aE "^(\[.*\] )?fki: Linux (has no|gives up)" >&2 || true
+    echo "no memory for XNU ($(grep MemAvailable /proc/meminfo))" >&2
     sudo systemctl stop xnudrmd 2>/dev/null || true
     exit 1
   fi
-  echo "no contiguous memory for XNU yet: trying again in 20 s"; sleep 20
+  echo "no memory for XNU yet: trying again in 20 s"; sleep 20
 done
 # insmod gone and no xnu.ko: it did not load (no disk or collection, a parameter out of range)
 if ! pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null && [ ! -d /sys/module/xnu ]; then

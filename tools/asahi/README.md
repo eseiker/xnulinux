@@ -101,40 +101,38 @@ The scripts of `host/` are linked into it, and find the rest by where they are:
 | `drm/xnudrmd` | the GPU bridge: where it and a render node are there, `run.sh` starts it (`GPU=auto`; `GPU=off` without) ("The Mac's GPU" below) |
 | `run/` | the run's files: `input` (keys and pointer), `fb.raw` (a link to the screen in `/dev/shm`), the keystore, logs |
 
-### Memory: one boot entry
+### Memory: Linux's pages
 
-The hosted system's memory is one piece of RAM that Linux gives up, and which piece decides whether the Mac's GPU is
-there. `sudo bash ~/xnuvm/host/boot-once.sh` adds a boot entry beside the default one and makes it the next boot,
-once; `boot-once.sh always` puts the same arguments on every kernel, the ones installed later too; `boot-once.sh remove`
-takes both away. A reboot without it is the usual Fedora. On a bootc system and with systemd-boot it does the same another
-way (`tools/setup/README.md`). With an installed `fki.ko` (`tools/dkms/install.sh`, `tools/bootc/install.sh`) it also makes a
-systemd unit, `xnulinux-fki.service`, which loads `fki.ko` early in a boot with these arguments and in no other.
+The hosted system's memory is Linux's. When it starts, `fki.ko` asks Linux for pages, Linux moves what it has there somewhere
+else, and XNU starts with the pages it is handed; more are handed over, or lent back, while it runs, and Linux has all of
+them again when it ends. XNU sees one range of physical addresses, `RAM_MB` long, in which any page may still be Linux's,
+so nothing has to be set aside, no address is given, and Linux's KASLR stays on (no `nokaslr`). Only the first 200 MiB or
+so (its image and boot data) are in one piece.
 
-| the boot's command line | the hosted system gets | the Mac's GPU in Fedora |
+Linux can move processes' memory and the page cache, not the kernel's own, a driver's or the GPU's buffers. A boot with
+`movablecore=75%` keeps those out of three quarters of the memory, and the hosted system gets its pages from there however
+long Linux has run. `sudo bash ~/xnuvm/host/boot-once.sh` (`xnulinux boot`) adds a boot entry with it beside the default one and
+makes that the next boot, once; `boot-once.sh always` puts it on every kernel, the ones installed later too; `boot-once.sh
+remove` takes both away. On a bootc system and with systemd-boot it does the same another way (`tools/setup/README.md`).
+
+| the boot's command line | the hosted system gets | the Mac's GPU in Linux |
 |---|---|---|
-| `cma=6G@0x10180000000 nokaslr` (the entry `boot-once.sh` makes on a 16 GB M1 Pro; 75% of the memory where it fits, 23G on 32 GB; `boot-once.sh args` prints it) | `RESERVE_MB`, the area less 256 MiB (5888 of 6 GiB) | works: Fedora's desktop on it, and `GPU=auto` |
-| `mem=6G nokaslr` (`sudo ARGS="mem=6G nokaslr" bash boot-once.sh`) | 6816 MiB, always there | no render node: Fedora's desktop on llvmpipe, no `GPU=auto` |
-| neither | 2 GiB if Linux has them in one piece | works, but a desktop that has run for a while has no such piece |
+| `movablecore=75%` (`boot-once.sh`) | up to `RAM_MB`, half of the machine's memory unless given | works, and `GPU=auto` |
+| nothing | the same right after a boot; the longer Linux has run, the less: a page Linux cannot move keeps the 16 or 32 MiB around it (2 with 4K pages), and at some point there are no 200 MiB in one piece to start with. With 16K pages nothing is lent back while it runs | the same |
+| `mem=6G` (`sudo ARGS=mem=6G bash boot-once.sh`) | a carve-out, 6816 MiB on a 16 GB M1 Pro, always there | no render node: the desktop on llvmpipe, no `GPU=auto` |
 
-With `cma=` the memory is the hosted system's only while it runs:
-
-- **At boot** `fki.ko` reserves the area but for 256 MiB, all of it still free, and lends it to Linux at once.
-  `free` shows it, and processes and the page cache use it (movable pages only: not the kernel's own, nor a driver's).
-- **`run.sh`** empties the page cache, and `xnu.ko` takes the memory back: Linux moves out what it has there. A page that
-  cannot be moved at that moment is tried again for five seconds; then the hosted system starts with the largest piece
-  there is, `RAM_MIN_MB` (4096) at least, and `run.sh` says so. `RAM_MIN_MB=` as large as `RAM_MB` is all or nothing.
-- **While it runs** the two share it (`balloon.sh`, "Memory lent back to Linux" below).
+- **At the start** `run.sh` empties the page cache and asks for half of what Linux has available, `RAM_MIN_MB` (4096) at
+  least: with less the hosted system does not start, and `run.sh` says so. What Linux keeps for now XNU counts as lent.
+- **While it runs** the two share the memory (`balloon.sh`, "Memory lent back to Linux" below). A page Linux cannot move is
+  asked for again every 30 seconds.
 - **When it ends** Linux has all of it again.
 
-The area is `CMA_PERCENT` (75) of the memory: `CMA_PERCENT=60 xnulinux boot`. What is outside it is all there is for Linux's
-kernel, its drivers and the GPU's buffers, however much the hosted system lends. A larger area does not make the hosted
-system larger by itself: `RAM_MB` is half of the Mac's memory at most unless given (up to the reservation less 250 MiB or so), and
-the rest stays Linux's while it runs.
+What is outside `movablecore=` is all there is for Linux's kernel, its drivers and the GPU's buffers:
+`ARGS=movablecore=60% xnulinux boot` where a quarter is too little. A `cma=` area, as an earlier version of these scripts
+used, is no memory the hosted system can have: `boot-once.sh remove` takes it away again, and `always` puts the new argument in
+its place.
 
-`xnulinux status` says how much is reserved and how much of that Linux has now (`reserved_mb` and `lent_mb` in
-`/sys/module/fki/parameters`). Without the unit (`fki.ko` built by hand) `run.sh` loads it, which has to find the area
-free then: it tries five times, and `RESERVE_MB=4096` is a smaller claim, what a desktop session of some hours gave here.
-The address is 6 GiB into the RAM, which `boot-once.sh` reads from `/proc/iomem`.
+`xnulinux status` says how much of Linux's memory the hosted system has now (`held_mb` in `/sys/module/fki/parameters`).
 
 ### Video: which of the three
 
@@ -145,7 +143,7 @@ the same in each case (`view.sh`, below).
 |---|---|---|---|
 | no Metal | nothing | nothing | `sudo bash ~/xnuvm/host/run.sh` |
 | CPU rendering | `/Library/GPUBundles/XnuCpuMetal.bundle` | nothing | the same |
-| the Mac's GPU | the bundle built with the Venus driver | a `cma=` boot, virglrenderer with the repository's patches, `drm/xnudrmd` | `sudo GPU=auto bash ~/xnuvm/host/run.sh` |
+| the Mac's GPU | the bundle built with the Venus driver | any boot but one with `mem=`, virglrenderer with the repository's patches, `drm/xnudrmd` | `sudo GPU=auto bash ~/xnuvm/host/run.sh` |
 
 - **No Metal.** A disk without the bundle has no Metal device at all. Not run here: every disk had the bundle.
 - **CPU rendering.** The bundle (`gpu/xnu-cpu-metal/README.md`, built on macOS; `scripts/mk-macvm-disk.sh` puts it
@@ -201,7 +199,7 @@ in the hosted console `ifconfig en0 inet 192.168.77.2 netmask 255.255.255.0 up`,
 
     sudo GPU=auto bash ~/xnuvm/host/run.sh       # or without GPU=auto
     ~/xnuvm/host/view.sh                         # the screen, keyboard and pointer: as the user, no root
-    sudo bash ~/xnuvm/host/stop.sh               # sync in the hosted system, xnu.ko out; fki.ko too, unless the boot loaded it
+    sudo bash ~/xnuvm/host/stop.sh               # sync in the hosted system, xnu.ko and fki.ko out
 
 `run.sh` takes `CPU_LIST` (every CPU, the fastest first; XNU's CPUs give theirs back to Linux while idle, and the
 Blizzard ones are XNU's efficiency cores; `CPU_LIST=6,7` for two Firestorm cores only), `CPUS` (`CPU_LIST`'s count), `RAM_MB`, `RAM_MIN_MB`, `BOOTARGS`, `SLEEP` ("Sleep" below), `FB_MS` (33: how often the
@@ -235,14 +233,16 @@ panel's from the start.
   the hosted screen a plain rectangle of any mode. On a 14-inch M2 Pro MacBook Pro macOS takes the display for the built-in one
   and makes its menu bar as high as the notch: 1512x982 points at twice the density, 32 of them the notch's
   (`NSScreen.safeAreaInsets`).
-- **Memory lent back to Linux.** On a `cma=` boot the hosted system can lend Linux what it does not need, and
+- **Memory lent back to Linux.** The hosted system lends Linux what it does not need, and
   `run.sh` starts `balloon.sh` to size it so that the two keep alike headroom: the host's `MemAvailable` and
   what macOS has spare (`balloon_spare_mb`, its free, inactive and speculative pages) are moved towards each other
   while they are more than `BALLOON_SLACK_PCT` (5) percent of the host's memory apart (`run/balloon.log`).
   `kexts/XnuBalloon` moves by 256 MiB a second at most and puts macOS first: it lends only while macOS's memory pressure (the kernel's own level, Activity Monitor's) is
   normal, and takes chunks back whatever it was asked when the pressure rises. `balloon_lent_mb` says how much is lent. `BALLOON=off` leaves the size to the hand:
-  `echo 2048 | sudo tee /sys/module/xnu/parameters/balloon_mb`, `echo 0` for it all back. Linux puts only movable
-  pages (the page cache, processes' memory) in what it is lent. (After `git pull`, link the new `host/*.sh` again.)
+  `echo 2048 | sudo tee /sys/module/xnu/parameters/balloon_mb`, `echo 0` for it all back. With `movablecore=` Linux puts only movable
+  pages (the page cache, processes' memory) in what it is lent. Without it the kernel could put something there for good, and
+  Linux gives memory up only by the pageblock (16 or 32 MiB with 16K pages): fki refuses to lend less, and so XnuBalloon
+  lends nothing on such a host with 16K pages. (After `git pull`, link the new `host/*.sh` again.)
 
 - **On a VT of its own.** `tools/hosted/xnu-vt` (`docs/display.md`) with `--output gpu` shows the hosted frames
   through Honeykrisp with no copy on the CPU, at the panel's refresh (120 Hz on an M2 Pro MacBook Pro), the pages
@@ -463,12 +463,12 @@ window, fault, undef) passes, and `host/smoke.sh` with the collection without Ap
 one CPU (Linux's CPU 8), to its fork, wait4 and halt.
 
 On the same M2 Pro, a macOS 27.3 (`26C62`) disk from `scripts/mk-macvm-disk.sh` with the collection linked from
-27.3's kernelcache, from `host/run.sh` with `DISK=` on a USB drive, `CPUS=2 CPU_LIST=8,9 RESERVE_MB=0 RAM_MB=3072` (no
-`cma=` reservation: XNU's DRAM asked of Linux when `xnu.ko` loads): the desktop, rendered on the hosted CPUs, slowly.
+27.3's kernelcache, from `host/run.sh` with `DISK=` on a USB drive, `CPUS=2 CPU_LIST=8,9 RAM_MB=3072` (XNU's
+memory in one piece, asked of Linux when `xnu.ko` loads): the desktop, rendered on the hosted CPUs, slowly.
 watchdogd stops itself on a trap (`brk #1`, SIGTRAP) a few seconds in, every run, and launchd starts it to panic the
 system when it exits: `run.sh` gives a macOS 27 disk `panic_on_crash_disabled=1`. Why watchdogd stops is open.
 
-Then the same disk with a `cma=` reservation, every CPU of the M2 Pro and its GPU ("The Mac's GPU" above, with the
+Then the same disk with a `cma=` area reserved for it (what there was before XNU's memory could have holes), every CPU of the M2 Pro and its GPU ("The Mac's GPU" above, with the
 patched Honeykrisp), shown by `xnu-vt --output gpu --mode native@2` at 3024x1964 and 120 Hz: a large Safari window moved
 evenly to and fro is at a new place in 489 of the 493 frames shown, and a frame takes the GPU under 6 ms.
 
@@ -530,7 +530,8 @@ In the boots with `mem=` the Mac's own GPU driver has no render node (`asahi: UA
 `cma=6G@0x10180000000 nokaslr` instead leaves Linux all of its memory and makes 6 GiB of it an area for movable pages
 only, which `fki.ko reserve_mb=5888` takes whole when it loads (after `drop_caches` and `compact_memory`, at the third
 try: Linux has pages of its own there by then). `fki_contig_alloc` hands the reservation out from its first 32 MiB
-boundary, which CMA does not align to. The GPU driver is up beside the hosted system, which has 5.7 GiB.
+boundary, which CMA does not align to. The GPU driver is up beside the hosted system, which has 5.7 GiB. (These are the runs
+of that time. Now it is `movablecore=` or nothing, "Memory: Linux's pages" above, which has run in QEMU and not yet on a Mac.)
 
 With that, `xnudrmd` on virglrenderer serves the Mac's GPU (Honeykrisp) to the hosted Venus driver, `GPU=auto`: WindowServer draws the login
 window with its picture on `Virtio-GPU Venus (Apple M1 Pro (G13S C0))`. `xnudrmd` took the host's pages for 4 KiB

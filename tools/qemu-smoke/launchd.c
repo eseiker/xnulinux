@@ -3,6 +3,7 @@
  * The hosted system's /sbin/launchd for run-xnu.sh: no dyld and no libSystem, Darwin system calls only. It writes to the
  * console, forks, waits for the child and halts, so every line it prints is a step of XNU's user space that worked: exec
  * of a static image, EL0 entry, system calls, a second address space, exit and wait4.
+ * With STAY it does not halt: the system stays up for what the host does with it, until the host ends the run.
  * With LINGER it stays that many seconds before it halts, for what the host does with a system that is up. With SPIN too
  * a child keeps a CPU busy meanwhile, and it says how long that was on the wall clock and on mach_absolute_time(), which
  * does not count the host's sleep.
@@ -25,12 +26,12 @@ static long xfork(long *child)	/* Darwin's fork trap: x0 is the other side's pid
 	return x0;
 }
 
-#ifdef LINGER
-static void linger(void)		/* select(0, NULL, NULL, NULL, &tv) */
+#if defined(STAY) || defined(LINGER)
+struct wait { long sec; int usec, pad; };
+static void stay(struct wait *tv)		/* select(0, NULL, NULL, NULL, tv): NULL is for ever */
 {
-	struct { long sec; int usec, pad; } tv = { LINGER, 0, 0 };
 	register long x16 __asm__("x16") = 93, x0 __asm__("x0") = 0, x1 __asm__("x1") = 0, x2 __asm__("x2") = 0,
-		x3 __asm__("x3") = 0, x4 __asm__("x4") = (long)&tv;
+		x3 __asm__("x3") = 0, x4 __asm__("x4") = (long)tv;
 
 	__asm__ volatile("svc #0x80" : "+r"(x0), "+r"(x1) : "r"(x16), "r"(x2), "r"(x3), "r"(x4) : "memory", "cc");
 }
@@ -73,6 +74,10 @@ void launchd_main(void)
 		sys(1, 0, 0, 0);
 	}
 	sys(7, pid, (long)&status, 0);	/* wait4 */
+#ifdef STAY
+	put(fd, "EL0HELLO: parent reaped child; staying\n");
+	for (;;) stay(0);
+#endif
 #ifdef SPIN
 	char b[24], *e = b + sizeof(b);
 	struct times t0 = now(), t1;
@@ -83,7 +88,7 @@ void launchd_main(void)
 		for (;;) sys(20, 0, 0, 0);
 #endif
 #ifdef LINGER
-	linger();
+	stay(&(struct wait){ LINGER, 0, 0 });
 #endif
 #ifdef SPIN
 	t1 = now();

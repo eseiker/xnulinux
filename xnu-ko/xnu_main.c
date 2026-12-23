@@ -23,8 +23,8 @@ module_param(mode, int, 0444);
 static int ram_mb = 256;
 module_param(ram_mb, int, 0444);
 /*
- * mode 3 on fki's reservation: where Linux has pages in it that it cannot move, XNU starts with less than ram_mb, down to
- * this many MiB. 0: with ram_mb or not at all.
+ * mode 3 in Linux's memory: ram_mb is the most XNU can have, and where Linux has pages in the way that it cannot move now,
+ * XNU starts with less, down to this many MiB, and takes them later (kexts/XnuBalloon). 0: with ram_mb or not at all.
  */
 static int ram_min_mb;
 module_param(ram_min_mb, int, 0444);
@@ -373,16 +373,18 @@ module_param(ecpus, ulong, 0444);
 static char *gpu_model;
 module_param(gpu_model, charp, 0444);
 /*
- * The balloon (kexts/XnuBalloon, LINUX64_CALL_BALLOON): MiB of the hosted system's memory the host wants lent to Linux,
- * which may be written while it runs (the system lends or takes back towards it at its own pace), the MiB it has
- * lent, and the MiB it had spare when it last asked (free, inactive and speculative pages: tools/asahi/host/balloon.sh
- * keeps the host's headroom and this alike). Only memory of fki's reservation (reserve_mb) can be lent.
+ * XNU's memory is what fki has handed over of it (fki_mem_open) and the host wants XNU to have (kexts/XnuBalloon,
+ * LINUX64_CALL_BALLOON): balloon_mb is the MiB of ram_mb Linux is to have, from the start on, and may be written while XNU
+ * runs (XNU lends or takes back towards it at its own pace); balloon_lent_mb the MiB of the range Linux has now, those not
+ * handed over yet included; balloon_spare_mb the MiB XNU had spare when it last asked (free, inactive and speculative
+ * pages: tools/asahi/host/balloon.sh keeps the host's headroom and this alike). A carve-out is XNU's whole.
  */
 static unsigned long balloon_mb, balloon_lent_mb, balloon_spare_mb;
 module_param(balloon_mb, ulong, 0644);
 module_param(balloon_lent_mb, ulong, 0444);
 module_param(balloon_spare_mb, ulong, 0444);
 static unsigned long balloon_lent;	/* bytes */
+static int mem_open;			/* img.region is from fki_mem_open() */
 /* The serial number, the memory's type and maker, and the disk's medium ("Solid State" or "Rotational", for XnuDisk). */
 static char *serial, *dram_type, *dram_vendor, *disk_medium;
 module_param(serial, charp, 0444);
@@ -407,7 +409,7 @@ static int vm16k = 1;
 module_param(vm16k, int, 0444);
 
 
-/* Walk XNU's kernel tables (inside its contiguous DRAM) for va and log the descriptors. */
+/* Walk XNU's kernel tables (inside its DRAM) for va and log the descriptors. */
 static unsigned long long *tbl_va(u64_t desc)
 {
 	u64_t pa = desc & 0x0000ffffffffffffULL & ~((1ULL << pg_shift) - 1);
@@ -1130,17 +1132,22 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		if (q) q->result = xnu_chan(q);
 		return 0;
 	}
-	if (call == LINUX64_CALL_BALLOON) {		/* XNU's memory lent to Linux: the target, or one run lent or back */
+	if (call == LINUX64_CALL_BALLOON) {		/* XNU's memory: whose a page is, how much Linux is to have, one run given or taken */
 		struct linux64_balloon_req *q = (struct linux64_balloon_req *)a1;
 		if (!q) return 0;
 		if (q->op == LINUX64_BALLOON_TARGET) {
 			WRITE_ONCE(balloon_spare_mb, q->pa >> 20);
 			q->result = (long)(READ_ONCE(balloon_mb) << 20);
 		}
+		else if (q->op == LINUX64_BALLOON_RUN) {
+			fki_u64 len = 1ULL << 48;	/* (in the modes without fki_mem_open() all of it is XNU's) */
+			q->result = mem_open ? fki_mem_held(&img.region, q->pa, &len) : 1;
+			q->len = len;
+		}
 		else if (q->op == LINUX64_BALLOON_GIVE || q->op == LINUX64_BALLOON_TAKE) {
 			int give = q->op == LINUX64_BALLOON_GIVE;
 			u64_t pa = q->pa, len = q->len;
-			long r = give ? fki_mem_give(pa, len) : fki_mem_take(pa, len);
+			long r = !mem_open ? -95 : give ? fki_mem_give(&img.region, pa, len) : fki_mem_take(&img.region, pa, len);
 			if (!r) {
 				balloon_lent = give ? balloon_lent + len : balloon_lent - len;
 				balloon_lent_mb = balloon_lent >> 20;
@@ -2809,8 +2816,9 @@ static int run_m2a(void)
 }
 
 /*
- * M2b: XNU at its own link address in the top foreign window, on physically contiguous memory with real
- * physical addresses, so that the page tables XNU builds can be walked by the hardware.
+ * M2b: XNU at its own link address in the top foreign window, on memory with real physical addresses, so that the page
+ * tables XNU builds can be walked by the hardware: one range of them, of which Linux may have any page after the first
+ * (fki_mem_open; the kernel asks whose they are: LINUX64_BALLOON_RUN).
  */
 
 /*
@@ -2846,11 +2854,27 @@ static int run_m2b(void)
 	u64_t image_off = img.vmlow - XNU_WINDOW_BASE;
 	u64_t overhead = image_off + image_size + 0x60000 + BOOT_EXTRA;
 	u64_t want = overhead + ((u64_t)ram_mb << 20);
-	int err = fki_contig_alloc_min(ram_min_mb ? overhead + ((u64_t)ram_min_mb << 20) : want, want, &img.region);
-	if (err) { logkv("xnu: contiguous allocation failed, err", (u64_t)err); return err; }
-	logkv("xnu: contiguous DRAM at phys", img.region.pa);
-	logkv("xnu: contiguous DRAM size", img.region.size);
-	if (img.region.size < want) logkv("xnu: less than ram_mb asks for, Linux has pages in the way: by (bytes)", want - img.region.size);
+	/*
+	 * In one piece: the image, the boot data, and what XNU lays out behind them before it takes its memory by the page (its
+	 * first page tables, and pmap_bootstrap's tables: some 16 bytes for each page of the range)
+	 */
+	u64_t head = overhead + (64ULL << 20) + (want >> pg_shift) * 24;
+	u64_t least = ram_min_mb ? overhead + ((u64_t)ram_min_mb << 20) : want;
+	if (head > want) head = want;
+	if (least < head) least = head;
+	u64_t start = want - least < (u64_t)balloon_mb << 20 ? least : want - ((u64_t)balloon_mb << 20);
+	int err = fki_mem_open(head, least, start, want, &img.region);
+	if (err) { logkv("xnu: no memory for XNU's DRAM, err", (u64_t)err); return err; }
+	mem_open = 1;
+	u64_t held = 0;
+	for (fki_u64 pa = img.region.pa, len; pa < img.region.pa + img.region.size; pa += len)
+		if (fki_mem_held(&img.region, pa, &len) == 1) held += len;
+	balloon_lent = img.region.size - held;
+	balloon_lent_mb = balloon_lent >> 20;
+	logkv("xnu: DRAM at phys", img.region.pa);
+	logkv("xnu: DRAM size", img.region.size);
+	logkv("xnu: DRAM handed over at the start", held);
+	if (img.region.size < want) logkv("xnu: Linux has no stretch of memory as long as ram_mb: less by (bytes)", want - img.region.size);
 	if (img.region.pa & (L2_SIZE - 1)) { logkv("xnu: region not on a block's boundary, of (bytes)", L2_SIZE); return -22; }
 
 	err = fki_contig_alloc(1UL << pg_shift, &l2page);
@@ -2963,7 +2987,8 @@ static void xnu_cleanup(void)
 		if (el0_mode) {
 			if (img.region.va) fki_kmem_free(&img.region);
 		} else {
-			if (img.region.va) fki_contig_free(&img.region);
+			if (img.region.va) fki_mem_close(&img.region);
+			mem_open = 0;
 			if (l2page.va) fki_contig_free(&l2page);
 		}
 	} else if (img.region.va) {

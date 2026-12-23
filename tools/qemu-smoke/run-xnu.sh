@@ -5,12 +5,14 @@
 # partition whose /sbin/launchd is launchd.c. XNU boots from that disk and runs launchd at EL0, which prints EL0HELLO
 # lines; each of them must appear at both exception levels when KC's kernel was built for the guest kernel's translation
 # page size (XNU_PAGE), and xnu.ko must refuse it when it was not.
-#   run-xnu.sh KDIR KC 4k|16k WORK [CPUS (1) [cma|suspend|crash]]  (4k|16k: the XNU_PAGE KC was built with, 4096 or 16384)
-# XNU's memory is a carve-out, which Linux does not have; with cma it is fki.ko's reservation, which Linux has before and
-# after the run; XnuBalloon lends 256 MiB of it while XNU runs, and takes them back. With suspend (a carve-out) Linux is
-# suspended to idle twice while XNU runs, 4 s each, and XNU goes on after each, its clocks right.
-# With crash (a carve-out) XNU goes wrong in each of the ways xnu.ko's crash= has, once its user space is up: Linux gets
-# its CPUs back each time, unloads xnu.ko and starts XNU again, at last for a run like the others.
+#   run-xnu.sh KDIR KC 4k|16k WORK [CPUS (1) [linux|suspend|crash]]  (4k|16k: the XNU_PAGE KC was built with, 4096 or 16384)
+# XNU's memory is a carve-out, which Linux does not have; with linux it is pages Linux hands over (fki_mem_open), from a
+# zone of movable pages at EL1, and at EL2 without a word on Linux's command line about memory (and with KPTI). Some of them
+# Linux cannot move when XNU starts, and 256 MiB it keeps; XnuBalloon takes them later, all of them at EL1, and lends 256 MiB.
+# With suspend (a carve-out) Linux is suspended to idle twice while XNU runs, 4 s each, and XNU goes on after each, its
+# clocks right.
+# With crash (Linux's pages) XNU goes wrong in each of the ways xnu.ko's crash= has, once its user space is up: Linux gets
+# its CPUs and memory back each time, unloads xnu.ko and starts XNU again, at last for a run like the others.
 # Needs clang, ld64.lld (LD64 to name it), mkfs.hfsplus, sgdisk and cpio. The init program is built with $CC (default cc).
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd); P=$(cd "$D/../.." && pwd)
@@ -23,19 +25,18 @@ cp -r "$P/fki-ko" "$P/xnu-ko" "$P/xnu-patches" "$W/"
 make -s -C "$K" M="$W/fki-ko" KBUILD_MODPOST_WARN=1 modules
 make -s -C "$K" M="$W/xnu-ko" KBUILD_EXTRA_SYMBOLS="$W/fki-ko/Module.symvers" KBUILD_MODPOST_WARN=1 modules
 
-# QEMU's RAM starts at 0x40000000: Linux keeps 3 GiB (mem=3G), the 4 GiB above are fki's carve-out; or it has all 8, and
-# 4.5 GiB from the same address are the area fki's reservation is from (the top is Linux's early page tables')
-RESERVE_MB=4352 BALLOON_MB=256
+# QEMU's RAM starts at 0x40000000: Linux keeps 3 GiB (mem=3G), the 4 GiB above are fki's carve-out; or it has all 8
+BALLOON_MB=256; ends="parent reaped child; halting"
 CRASHES=(hang wfe null jump stack sp undef illegal vectors panic)
 case $MEMORY in
-  carve) linux_mem=mem=3G; fki_args="carve_base=0x100000000 carve_mb=4096"; more=; launchd=(); init=() ;;
-  cma) linux_mem=cma=4608M@0x100000000; fki_args="reserve_mb=$RESERVE_MB"; more=" ram_min_mb=2048 balloon_mb=$BALLOON_MB"
-       launchd=(-DLINGER=30); init=(-DBALLOON=$BALLOON_MB) ;;
-  suspend) linux_mem=mem=3G; fki_args="carve_base=0x100000000 carve_mb=4096"; more=" suspend=1"
+  carve) linux_args=(mem=3G mem=3G); fki_args="carve_base=0x100000000 carve_mb=4096"; more=; launchd=(); init=() ;;
+  linux) linux_args=(movablecore=75% kpti=1); fki_args=; more=" ram_min_mb=2048 balloon_mb=$BALLOON_MB"
+       launchd=(-DSTAY); ends="parent reaped child; staying"; init=(-DBALLOON=$BALLOON_MB) ;;
+  suspend) linux_args=(mem=3G mem=3G); fki_args="carve_base=0x100000000 carve_mb=4096"; more=" suspend=1"
        launchd=(-DLINGER=60 -DSPIN); init=(-DSUSPEND=2) ;;
-  crash) linux_mem=mem=3G; fki_args="carve_base=0x100000000 carve_mb=4096"; more=" hang_ms=5000"
+  crash) linux_args=(movablecore=75% movablecore=75%); fki_args=; more=" ram_min_mb=2048 hang_ms=5000"
          launchd=(-DLINGER=20 -DSPIN); init=("-DCRASH=$(printf '"%s",' "${CRASHES[@]}")") ;;
-  *) echo "cma, suspend, crash or nothing, not $MEMORY" >&2; exit 1 ;;
+  *) echo "linux, suspend, crash or nothing, not $MEMORY" >&2; exit 1 ;;
 esac
 
 # launchd: a static image (mkstatic.py) of ld64.lld's ad-hoc signed output
@@ -67,7 +68,7 @@ for el in 1 2; do
   log="$W/el$el.log"
   timeout 1500 qemu-system-aarch64 -M virt,virtualization=$virt,gic-version=3 -cpu max,pauth-impdef=on -smp 4 -m 8G \
     -nographic -no-reboot -kernel "$K/arch/arm64/boot/Image" -initrd "$W/initramfs.cpio" \
-    -append "console=ttyAMA0 loglevel=7 rdinit=/init $linux_mem panic=1 arm64.nolva arm64.nomops nokaslr" < /dev/null |
+    -append "console=ttyAMA0 loglevel=7 rdinit=/init ${linux_args[el - 1]} panic=1 arm64.nolva arm64.nomops" < /dev/null |
     tr -d '\r' > "$log" || true
   grep -q "All CPU(s) started at EL$el" "$log" || { echo "EL$el: Linux did not start at EL$el"; bad=1; continue; }
   if [ $host != "$KC_GRANULE" ]; then
@@ -78,18 +79,17 @@ for el in 1 2; do
     fi
     continue
   fi
-  for l in "hello from XNU user space" "getpid() = 1" "child after fork" "parent reaped child; halting"; do
+  for l in "hello from XNU user space" "getpid() = 1" "child after fork" "$ends"; do
     if grep -qF "EL0HELLO: $l" "$log"; then echo "EL$el $CPUS CPU(s): $l"; else echo "EL$el $CPUS CPU(s): MISSING: $l"; bad=1; fi
   done
-  if [ $MEMORY = cma ]; then
-    # all of the reservation Linux's before the run and after it, XNU's DRAM from it, and the balloon there
-    n=$(grep -c "^INIT: /sys/module/fki/parameters/lent_mb = $RESERVE_MB\$" "$log" || true)
-    [ "$n" = 2 ] || { echo "EL$el: Linux did not have the whole reservation before and after the run"; bad=1; }
-    grep -q "xnu: contiguous DRAM at phys" "$log" || { echo "EL$el: no DRAM for XNU from the reservation"; bad=1; }
-    grep -q "XnuBalloon: lends the host what it asks for (now $BALLOON_MB MiB)" "$log" || { echo "EL$el: no balloon"; bad=1; }
-    grep -qx "INIT: balloon lent and back = 0" "$log" || { echo "EL$el: XNU did not lend $BALLOON_MB MiB and take them back"; grep XnuBalloon "$log" || true; bad=1; }
+  if [ $MEMORY = linux ]; then
+    # XNU started with less than its range, was handed the rest, and all of it is Linux's after the run
+    grep -q "linux64: .* pages are the host's until it hands them over" "$log" || { echo "EL$el: XNU did not start with pages of its memory missing"; bad=1; }
+    grep -q "^INIT: /sys/module/fki/parameters/held_mb = 0\$" "$log" || { echo "EL$el: Linux did not have all its memory back after the run"; bad=1; }
+    grep -q "XnuBalloon: lends the host what it asks for" "$log" || { echo "EL$el: no balloon"; bad=1; }
+    grep -qx "INIT: balloon lent and back = 0" "$log" || { echo "EL$el: XNU did not come to have its memory, or did not lend it"; grep XnuBalloon "$log" || true; bad=1; }
     ! grep -qE 'BUG:|WARNING:|Bad page' "$log" || { echo "EL$el: the kernel warned"; grep -m3 -A8 -E 'BUG:|WARNING:|Bad page' "$log"; bad=1; }
-    grep -E '^INIT: (.*_mb|balloon .*) = ' "$log" | sed "s/^INIT:/  EL$el/"
+    grep -E '^INIT: (.*_mb|balloon .*|pages .*) = |fki: xnu: DRAM|linux64: .* pages|XnuBalloon' "$log" | sed "s/^INIT: //; s/^/  EL$el /"
   fi
   if [ $MEMORY = suspend ]; then
     grep -qx "INIT: suspends with XNU running = 2" "$log" || { echo "EL$el: XNU did not go through two suspends"; bad=1; }
@@ -114,6 +114,8 @@ for el in 1 2; do
         echo "EL$el $CPUS CPU(s): XNU gone wrong ($c), Linux goes on: NO"; bad=1
       fi
     done
+    n=$(grep -c "^INIT: /sys/module/fki/parameters/held_mb = 0\$" "$log" || true)
+    [ "$n" = $((${#CRASHES[@]} + 1)) ] || { echo "EL$el: Linux had all its memory back after $n runs, not $((${#CRASHES[@]} + 1))"; bad=1; }
     n=$(grep -c "xnu: crash= was written" "$log" || true)
     [ "$n" = ${#CRASHES[@]} ] || { echo "EL$el: XNU went wrong $n times, not ${#CRASHES[@]}"; bad=1; }
     n=$(grep -c "xnu: XNU did not give a CPU back and was cut off" "$log" || true)

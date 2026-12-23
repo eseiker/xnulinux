@@ -2,9 +2,12 @@
 /*
  * PID 1 of run-xnu.sh's guest. Puts /launchd on the HFS+ partition of /disk.img as sbin/launchd (a loop device at the
  * partition's offset, Linux's hfsplus mounted with force: the volume is journaled), then loads fki.ko and xnu.ko, which
- * boots XNU from that disk and returns when the hosted system ends; then whose the memory is, xnu.ko unloaded.
- * With BALLOON (MiB, the balloon_mb XNU_ARGS has), a second process waits until XNU has lent that much, asks for none and
- * waits until XNU has it all back, while the hosted system runs.
+ * boots XNU from that disk and returns when the hosted system ends; then xnu.ko unloaded, and whose the memory is.
+ * With BALLOON (MiB, the balloon_mb XNU_ARGS has), some pages all over Linux's memory are in a pipe, where Linux cannot move
+ * them, when XNU starts without that much of its memory. A second process then asks XNU to take it all, waits until only the
+ * pieces with those pages are left, gives the pages up, waits until XNU has these too, has XNU lend that much, and take it
+ * back. That is with movablecore= on Linux's command line; without it Linux may keep some, and XNU has to get more of it.
+ * After that, or a step that does not come about in ten minutes, it ends the run (stop_run): launchd.c stays up until then.
  * With SUSPEND (how many times), a second process suspends Linux that often once the hosted system's user space is up, and
  * waits each time until its kernel has said that it is awake again.
  * With CRASH (names of xnu.ko's crash=), the hosted system is started once for each of them first; a second process writes
@@ -55,6 +58,34 @@ static long put_launchd(void)
 
 #ifdef BALLOON
 #define XNU_PARAM "/sys/module/xnu/parameters/"
+/*
+ * A page every PIN_STEP of PINNED bytes of new memory into a pipe, the rest given back: held there, each is one Linux
+ * cannot move. The first is at PIN_STEP: XNU's memory begins with a piece without any.
+ */
+#define HUGE_PAGES "/sys/kernel/mm/transparent_hugepage/enabled"
+#define PINNED (2560UL << 20)
+#define PIN_STEP (640UL << 20)
+static int pins[2];
+static long pin_pages(void)
+{
+	/* in single pages: a page of a huge one (32 MiB with 16K pages) would keep all of that where it is */
+	long r = put(HUGE_PAGES, "never"), n = 0, m;
+
+	if (r < 0) return r;
+	/* anonymous, private and there at once (MAP_POPULATE) */
+	m = sc6(SYS_mmap, 0, PINNED, 3, 0x8022, -1, 0);
+	if (m < 0 && m > -4096) return m;
+	r = sc(SYS_pipe2, (long)pins, 0, 0, 0, 0);
+	for (unsigned long off = PIN_STEP; off < PINNED && r >= 0; off += PIN_STEP) {
+		struct { long base; unsigned long len; } v = { m + (long)off, 4096 };
+
+		r = sc(SYS_vmsplice, pins[1], (long)&v, 1, 0, 0);
+		n++;
+	}
+	sc(SYS_munmap, m, PINNED, 0, 0, 0);
+	return r < 0 ? r : n;
+}
+
 static long lent_mb(void)	/* < 0: xnu.ko is not there yet */
 {
 	char b[24];
@@ -67,24 +98,51 @@ static long lent_mb(void)	/* < 0: xnu.ko is not there yet */
 	return v;
 }
 
-static long wait_lent(long mb, int seconds)
+static long wait_lent(long from, long to)		/* 0: from MiB to to MiB are the host's */
 {
 	const long tenth[2] = { 0, 100000000 };
+	long v = lent_mb();
 
-	for (int i = 0; i < seconds * 10 && lent_mb() != mb; i++)
+	for (int i = 0; i < 600 * 10 && (v < from || v > to); i++) {
 		sc(SYS_nanosleep, (long)tenth, 0, 0, 0, 0);
-	return lent_mb();
+		v = lent_mb();
+	}
+	return v < from || v > to;
 }
 
-static long balloon(void)	/* (no line of its own: the console is XNU's now) 1: not lent, 2: not back */
-{
-	long fd;
+static void ask(const char *mb) { put(XNU_PARAM "balloon_mb", mb); }
 
-	if (wait_lent(BALLOON, 600) != BALLOON) return 1;
-	fd = sc(SYS_openat, AT_FDCWD, (long)XNU_PARAM "balloon_mb", 1, 0, 0);
-	sc(SYS_write, fd, (long)"0", 1, 0, 0);
+static int movable(void)
+{
+	static const char word[] = "movablecore=";
+	char b[1024];
+	long fd = sc(SYS_openat, AT_FDCWD, (long)"/proc/cmdline", 0, 0, 0), n = sc(SYS_read, fd, (long)b, sizeof(b), 0, 0), j;
+
 	sc(SYS_close, fd, 0, 0, 0, 0);
-	return wait_lent(0, 60) ? 2 : 0;
+	for (long i = 0; i + (long)sizeof(word) <= n; i++) {
+		for (j = 0; word[j] && b[i + j] == word[j]; j++) ;
+		if (!word[j]) return 1;
+	}
+	return 0;
+}
+
+#define STR_(x) #x
+#define STR(x) STR_(x)
+/* (no line of its own: the console is XNU's now) The step that did not come about, from 1; 0: all of them */
+static long balloon(void)
+{
+	/* (what is handed over is so in pieces of 32 MiB at most) */
+	if (wait_lent(BALLOON - 32, BALLOON)) return 1;
+	ask("0");
+	if (!movable()) return wait_lent(0, BALLOON - 33) ? 2 : 0;
+	if (wait_lent(1, 2 * PINNED / PIN_STEP)) return 2;
+	sc(SYS_close, pins[0], 0, 0, 0, 0);
+	sc(SYS_close, pins[1], 0, 0, 0, 0);
+	if (wait_lent(0, 0)) return 3;
+	ask(STR(BALLOON));
+	if (wait_lent(BALLOON, BALLOON)) return 4;
+	ask("0");
+	return wait_lent(0, 0) ? 5 : 0;
 }
 #endif
 
@@ -152,6 +210,7 @@ static void crashes(void)
 		pause_ms(300);		/* the kernel's own lines first */
 		report_kind("every CPU is Linux's after ", kinds[i], every_cpu());
 		report_kind("xnu.ko unloaded after ", kinds[i], unload("xnu"));
+		show("/sys/module/fki/parameters/held_mb");
 	}
 }
 #endif
@@ -177,6 +236,12 @@ void _start(void)
 	long r;
 #if defined(BALLOON) || defined(SUSPEND)
 	long pid;
+#endif
+#ifdef BALLOON
+	int said[2];
+	signed char step = -1;		/* (the run ended before the second process was through) */
+#endif
+#ifdef SUSPEND
 	int status = -1;
 #endif
 
@@ -187,14 +252,24 @@ void _start(void)
 		r = load("/fki.ko", FKI_ARGS);
 		report("fki.ko", r);
 		if (r == 0) {
-			show("/sys/module/fki/parameters/lent_mb");
 #ifdef CRASH
 			crashes();
 #endif
 #ifdef BALLOON
+			r = pin_pages();
+			report("pages Linux cannot move", r);
+			if (r < 0) power_off();
+			sc(SYS_pipe2, (long)said, 0, 0, 0, 0);
 			pid = sc(SYS_clone, 17 /* SIGCHLD */, 0, 0, 0, 0);
-			if (pid == 0)
-				sc(93 /* exit */, balloon(), 0, 0, 0, 0);
+			if (pid == 0) {
+				step = (signed char)balloon();
+				sc(SYS_write, said[1], (long)&step, 1, 0, 0);
+				put(XNU_PARAM "stop_run", "1");
+				sc(93 /* exit */, 0, 0, 0, 0, 0);
+			}
+			sc(SYS_close, said[1], 0, 0, 0, 0);
+			sc(SYS_close, pins[0], 0, 0, 0, 0);
+			sc(SYS_close, pins[1], 0, 0, 0, 0);
 #endif
 #ifdef SUSPEND
 			pid = sc(SYS_clone, 17, 0, 0, 0, 0);
@@ -203,9 +278,10 @@ void _start(void)
 #endif
 			report("xnu.ko", load("/xnu.ko", XNU_ARGS));
 #ifdef BALLOON
-			sc(129 /* kill */, pid, 9, 0, 0, 0);	/* (where the system ended before the balloon had moved) */
-			sc(SYS_wait4, pid, (long)&status, 0, 0, 0);
-			report("balloon lent and back", status & 0x7f ? -(status & 0x7f) : status >> 8);
+			sc(129 /* kill */, pid, 9, 0, 0, 0);
+			sc(SYS_wait4, pid, 0, 0, 0, 0);
+			sc(SYS_read, said[0], (long)&step, 1, 0, 0);
+			report("balloon lent and back", step);
 			show(XNU_PARAM "balloon_lent_mb");
 #endif
 #ifdef SUSPEND
@@ -214,7 +290,7 @@ void _start(void)
 			report("suspends with XNU running", status & 0x7f ? -(status & 0x7f) : status >> 8);
 #endif
 			report("xnu.ko unloaded", unload("xnu"));
-			show("/sys/module/fki/parameters/lent_mb");
+			show("/sys/module/fki/parameters/held_mb");
 		}
 	}
 	power_off();

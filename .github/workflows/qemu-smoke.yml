@@ -111,8 +111,8 @@ jobs:
           - { layout: 16k-48, kc: 16k, cpus: 2 }
           - { layout: 16k-47, kc: 16k, cpus: 1 }
           - { layout: 16k-47, kc: 16k, cpus: 2 }
-          - { layout: 4k-48, kc: 4k, cpus: 2, memory: cma }
-          - { layout: 16k-47, kc: 16k, cpus: 2, memory: cma }
+          - { layout: 4k-48, kc: 4k, cpus: 2, memory: linux }
+          - { layout: 16k-47, kc: 16k, cpus: 2, memory: linux }
           - { layout: 4k-48, kc: 4k, cpus: 1, memory: suspend }
           - { layout: 16k-47, kc: 16k, cpus: 2, memory: suspend }
           - { layout: 4k-48, kc: 4k, cpus: 1, memory: crash }

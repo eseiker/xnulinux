@@ -163,8 +163,8 @@ int fki_shm_publish(fki_u64 pa, unsigned long len)
 	return 0;
 }
 void fki_shm_withdraw(void) { host_shm_len = 0; host_shm_withdrawn++; }
-/* The host's lending (fki.h): whole pages of a 256 KiB reservation at 0x80000000, lent or not, as fki_arm64.c answers. */
-static unsigned long long host_lent;	/* bit n: page n (4 KiB here) lent */
+/* XNU's memory (fki.h) as fki_arm64.c answers: a 256 KiB range at 0x80000000, each page of it XNU's or lent to the host. */
+static unsigned long long host_lent;	/* bit n: page n (4 KiB here) is the host's */
 static int host_mem(fki_u64 pa, fki_u64 len, int give)
 {
 	if (!len || ((pa | len) & 4095)) return -22;
@@ -175,8 +175,24 @@ static int host_mem(fki_u64 pa, fki_u64 len, int give)
 		host_lent ^= 1ULL << ((a - 0x80000000ULL) >> 12);
 	return 0;
 }
-int fki_mem_give(fki_u64 pa, fki_u64 len) { return host_mem(pa, len, 1); }
-int fki_mem_take(fki_u64 pa, fki_u64 len) { return host_mem(pa, len, 0); }
+int fki_mem_give(struct fki_region *r, fki_u64 pa, fki_u64 len) { return host_mem(pa, len, 1); }
+int fki_mem_take(struct fki_region *r, fki_u64 pa, fki_u64 len) { return host_mem(pa, len, 0); }
+static int host_whole;		/* the range is as long as was asked for, and the page at host_gap alone the host's */
+static u64_t host_gap;
+int fki_mem_held(const struct fki_region *r, fki_u64 pa, fki_u64 *len)
+{
+	if (host_whole) {
+		if (pa < r->pa || pa >= r->pa + r->size) return -14;
+		*len = pa == host_gap ? 4096 : (pa < host_gap ? host_gap : r->pa + r->size) - pa;
+		return pa != host_gap;
+	}
+	if (pa < 0x80000000ULL || pa >= 0x80000000ULL + 64 * 4096) return -14;
+	int lent = host_lent >> ((pa - 0x80000000ULL) >> 12) & 1;
+	fki_u64 a = pa;
+	while (a < 0x80000000ULL + 64 * 4096 && (int)(host_lent >> ((a - 0x80000000ULL) >> 12) & 1) == lent) a += 4096;
+	*len = a - pa;
+	return !lent;
+}
 /*
  * The host's byte channels, answering as fki_chan.c does (fki.h). A channel's device is open or not (dev), has written
  * in[] (in_len bytes of it not read yet) and has room for what is written to it in out[] (out_len bytes taken so far).
@@ -263,7 +279,7 @@ unsigned int fki_chan_state(unsigned int n, unsigned long *in, unsigned long *ou
 unsigned int fki_events(void) { unsigned int e = host_events; host_events = 0; return e; }
 static unsigned int host_page_shift = 12;	/* the host's translation granule: 4 KiB pages */
 static int contig_ok, contig_frees;
-static u64_t asked_min;
+static u64_t asked_min, asked_head, asked_start;
 static unsigned long long *win_l1_ret;
 static int win_l1_err = -95;
 static int win_set_calls;
@@ -282,13 +298,15 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 	r->handle = p;
 	return 0;
 }
-int fki_contig_alloc_min(unsigned long min, unsigned long size, struct fki_region *r)
+int fki_mem_open(unsigned long head, unsigned long min, unsigned long want, unsigned long max, struct fki_region *r)
 {
-	int err = fki_contig_alloc(size, r);
+	int err = fki_contig_alloc(max, r);
 
-	asked_min = min;
+	asked_head = head; asked_min = min; asked_start = want;
+	host_whole = 1; host_gap = 0x40000000ULL + max - 8192;
 	return err;
 }
+void fki_mem_close(struct fki_region *r) { contig_frees++; free(r->handle); }
 void fki_contig_free(struct fki_region *r) { contig_frees++; free(r->handle); }
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
 {
@@ -1381,14 +1399,16 @@ static int shm_ops(void)
 	return bad;
 }
 /*
- * XNU's balloon (LINUX64_CALL_BALLOON): the target is balloon_mb's, the spare memory XNU reports with it is
+ * XNU's memory (LINUX64_CALL_BALLOON): whose a page is, for how many bytes from there on; the target is balloon_mb's, the spare memory XNU reports with it is
  * balloon_spare_mb's, what is lent and taken back is the host's answer, and balloon_lent_mb counts what is lent.
  */
+static unsigned long long balloon_len;	/* the last answer's len */
 static long balloon_op(unsigned long long op, unsigned long long pa, unsigned long long len)
 {
 	struct linux64_balloon_req q = { .op = op, .pa = pa, .len = len, .result = 1 };
 
 	xnu_hook_body(0, LINUX64_CALL_BALLOON, (unsigned long)&q, 0);
+	balloon_len = q.len;
 	return (long)q.result;
 }
 static int balloon_ops(void)
@@ -1396,15 +1416,23 @@ static int balloon_ops(void)
 	long n;
 	int bad = 0;
 
+	/* a mode without fki_mem_open(): all of the memory is XNU's, and none can be lent */
+	CK((n = balloon_op(LINUX64_BALLOON_RUN, 0x80000000ULL, 0)) == 1 && balloon_len >= 1ULL << 40, "whose a page is: %ld for %#llx bytes, not XNU's to the end", n, balloon_len);
+	CK((n = balloon_op(LINUX64_BALLOON_GIVE, 0x80000000ULL, 4096)) == -95, "a page lent: %ld, not -EOPNOTSUPP", n);
+	mem_open = 1;
 	balloon_mb = 3;
 	CK((n = balloon_op(LINUX64_BALLOON_TARGET, 5ULL << 20, 0)) == 3L << 20, "the target: %ld, not 3 MiB", n);
 	CK(balloon_spare_mb == 5, "balloon_spare_mb %lu, not the 5 MiB XNU reported", balloon_spare_mb);
-	CK((n = balloon_op(LINUX64_BALLOON_GIVE, 0x80000000ULL, 1 << 20)) == -14, "more than the reservation: %ld, not -EFAULT", n);
+	CK((n = balloon_op(LINUX64_BALLOON_GIVE, 0x80000000ULL, 1 << 20)) == -14, "more than there is: %ld, not -EFAULT", n);
 	CK((n = balloon_op(LINUX64_BALLOON_GIVE, 0x80000000ULL, 1 << 18)) == 0 && host_lent == ~0ULL, "256 KiB lent: %ld, %#llx", n, host_lent);
 	CK((n = balloon_op(LINUX64_BALLOON_GIVE, 0x80001000ULL, 4096)) == -22, "a page lent twice: %ld, not -EINVAL", n);
 	CK(balloon_lent_mb == 0, "balloon_lent_mb %lu under a MiB", balloon_lent_mb);
 	CK((n = balloon_op(LINUX64_BALLOON_TAKE, 0x80002000ULL, 8192)) == 0 && host_lent == ~0xcULL, "two pages back: %ld, %#llx", n, host_lent);
+	CK((n = balloon_op(LINUX64_BALLOON_RUN, 0x80000000ULL, 0)) == 0 && balloon_len == 8192, "whose the first page is: %ld for %#llx bytes, not the host's for 8192", n, balloon_len);
+	CK((n = balloon_op(LINUX64_BALLOON_RUN, 0x80002000ULL, 0)) == 1 && balloon_len == 8192, "the two taken back: %ld for %#llx bytes, not XNU's for 8192", n, balloon_len);
+	CK((n = balloon_op(LINUX64_BALLOON_RUN, 0x80040000ULL, 0)) == -14, "past the end: %ld, not -EFAULT", n);
 	CK((n = balloon_op(9, 0, 0)) == -22, "an op that is none: %ld, not -EINVAL", n);
+	mem_open = 0;
 	return bad;
 }
 static int c_balloon(void)
@@ -1829,6 +1857,24 @@ static int c_mode3_ask_min(void)
 	ram_min_mb = 1024;
 	if (mode3(0, 4096, -12, M3_HEAD + (4096ULL << 20))) return 1;
 	if (asked_min != M3_HEAD + (1024ULL << 20)) { printf("test: at least %#llx bytes, not %#llx\n", X(asked_min), X(M3_HEAD + (1024ULL << 20))); return 1; }
+	/* in one piece: the image and the boot data, 64 MiB, and 24 bytes for each page */
+	u64_t head = M3_HEAD + (64ULL << 20) + (asked >> 12) * 24;
+	if (asked_head != head || asked_start != asked) { printf("test: %#llx bytes in one piece and %#llx at the start, not %#llx and all\n", X(asked_head), X(asked_start), X(head)); return 1; }
+	return 0;
+}
+/* what Linux is to have (balloon_mb) is not asked for at the start; ram_min_mb is */
+static int c_mode3_ask_start(void)
+{
+	ram_min_mb = 1024; balloon_mb = 1000;
+	if (mode3(0, 4096, -12, M3_HEAD + (4096ULL << 20))) return 1;
+	if (asked_start != asked - (1000ULL << 20)) { printf("test: %#llx bytes at the start, not 1000 MiB less than %#llx\n", X(asked_start), X(asked)); return 1; }
+	return 0;
+}
+static int c_mode3_ask_start_min(void)
+{
+	ram_min_mb = 1024; balloon_mb = 4000;
+	if (mode3(0, 4096, -12, M3_HEAD + (4096ULL << 20))) return 1;
+	if (asked_start != asked_min) { printf("test: %#llx bytes at the start, not ram_min_mb's %#llx\n", X(asked_start), X(asked_min)); return 1; }
 	return 0;
 }
 static int c_mode3_ask_whole(void)	/* without ram_min_mb: no less than ram_mb */
@@ -1854,6 +1900,7 @@ static int c_mode3_win_fail(void)
 	mode = 3; ram_mb = 64; fb_width = 0;
 	contig_ok = 1; win_l1_ret = 0; win_l1_err = -95;
 	if (insmod(-95, 0)) return 1;
+	if (balloon_lent != 4096) { printf("test: the host has %lu bytes of the range, not the one page it kept\n", balloon_lent); return 1; }
 	if (win_set_calls != 0 || contig_frees != 2) {
 		printf("test: mode 3 win fail: set=%d frees=%d\n", win_set_calls, contig_frees);
 		return 1;
@@ -2238,6 +2285,8 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "mode 3 on an EL0 host asks for the same", c_mode3_ask_el0 },
 	{ "mode 3 with ram_min_mb: ram_mb asked for, and that much taken", c_mode3_ask_min },
 	{ "mode 3 without it: ram_mb or nothing", c_mode3_ask_whole },
+	{ "mode 3 with balloon_mb: that much less at the start", c_mode3_ask_start },
+	{ "mode 3 with a balloon_mb above what ram_min_mb leaves: ram_min_mb at the start", c_mode3_ask_start_min },
 	{ "ram_min_mb above ram_mb is refused, and said", c_ram_min_bad },
 	{ "mode 3, ram_mb of 55 GiB: asked of the host", c_mode3_55g },
 	{ "mode 3, ram_mb of 56 GiB: refused before the host is asked, and said", c_mode3_56g },

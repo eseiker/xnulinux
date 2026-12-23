@@ -31,7 +31,7 @@ i=0; for f in $(ls "$2"/*.conf | sort -Vr); do
   sed -i "s|^options .*|options $o|" "$f"
 done
 EOF
-X=$(printf 'ab%.0s' $(seq 64)) Y=$(printf 'cd%.0s' $(seq 64)); A='cma=23G@0x10180000000 nokaslr'
+X=$(printf 'ab%.0s' $(seq 64)) Y=$(printf 'cd%.0s' $(seq 64)); A='movablecore=75%'
 entries() {	# entries DIRECTORY: as bootc writes them
   rm -f "$1"/loader/entries/*
   printf 'title CentOS\nversion 2\nsort-key bootc-centos-0\nlinux /b/vmlinuz\ninitrd /b/initrd\noptions root=x composefs=%s rw\n' "$X" > "$1/loader/entries/bootc_centos-2-1.conf"
@@ -55,7 +55,7 @@ check '... which does, by itself' eval '[ $s = 0 ] && [ "$(ls "$P" | wc -l)" = 2
 check 'firmware variables that cannot be written: said, and nothing left' eval '[ $s != 0 ] && says "always. does without" && [ "$(ls "$P" | wc -l)" = 2 ] && [ ! -e "$UNITS/xnulinux-boot-once.service" ]'
 run always "$A"; s=$?
 check 'always: every entry' eval '[ $s = 0 ] && [ "$(grep -l " $A\$" "$P"/*.conf | wc -l)" = 2 ] && [ "$(cat "$ALWAYS")" = "$A" ]'
-run always "cma=15G@0x10180000000 nokaslr"; check '... another size: in place of the one before' eval '[ "$(grep -h -o "cma=[^ ]*" "$P"/*.conf | sort -u)" = "cma=15G@0x10180000000" ]'
+run always "movablecore=60%"; check '... another size: in place of the one before' eval '[ "$(grep -h -o "movablecore=[^ ]*" "$P"/*.conf | sort -u)" = "movablecore=60%" ]'
 run remove; s=$?; check '... and taken away again' eval '[ $s = 0 ] && [ "$(cat "$P"/bootc_*)" = "$before" ] && [ ! -e "$ALWAYS" ]'
 : > "$T/broken"; run always "$A"; s=$?; check 'a grubby that does nothing: said, with its words' eval '[ $s != 0 ] && says "grubby is broken"'
 run once "$A"; s=$?; rm "$T/broken" "$ALWAYS"; check '... once: and no entry left' eval '[ $s != 0 ] && [ "$(ls "$P" | wc -l)" = 2 ]'
@@ -86,13 +86,13 @@ run always "$A"; s=$?; check 'packages: the running kernel'"'"'s partition, ever
 # ---- ... of a distribution without grubby (this machine's commands but for one of its own)
 rm "$T/bin/grubby" "$ALWAYS"; N=$T/nogrubby; mkdir "$N"; for f in /bin/* /usr/bin/* /usr/sbin/*; do case $f in */grubby) ;; *) ln -sf "$f" "$N/" ;; esac; done
 rung() { PATH=$T/bin:$N run "$@"; }
-rm "$P"/*; printf 'title Arch\nlinux /vmlinuz-linux\noptions root=x cma=64M\noptions quiet rw\n' > "$P/arch.conf"; before=$(cat "$P/arch.conf")
+rm "$P"/*; printf 'title Arch\nlinux /vmlinuz-linux\noptions root=x movablecore=2G\noptions quiet rw\n' > "$P/arch.conf"; before=$(cat "$P/arch.conf")
 echo 'root=x quiet' > "$KERNEL_CMDLINE"
 rung once "$A"; s=$?; check 'an entry without a version, and nothing that says it is the booted one: said' eval '[ $s != 0 ] && says "no boot entry"'
 { printf '\6\0\0\0'; printf 'arch.conf\0' | sed 's/./&\x00/g'; } > "$EFIVARS/LoaderEntrySelected-x"
 rung once "$A"; s=$?; check '... systemd-boot says it: found, an argument of the same name replaced' eval '[ $s = 0 ] && grep -qx "options root=x $A" "$P/0-xnulinux.conf" && grep -qx "options quiet rw" "$P/0-xnulinux.conf" && [ "$(cat "$P/arch.conf")" = "$before" ]'
 rung always "$A"; s=$?; check '... always, for the kernels to come too' eval '[ $s = 0 ] && grep -qx "options root=x $A" "$P/arch.conf" && [ "$(cat "$KERNEL_CMDLINE")" = "root=x quiet $A" ]'
-rung remove; s=$?; check '... and taken away' eval '[ $s = 0 ] && [ "$(cat "$KERNEL_CMDLINE")" = "root=x quiet" ] && not grep -q nokaslr "$P/arch.conf"'
+rung remove; s=$?; check '... and taken away' eval '[ $s = 0 ] && [ "$(cat "$KERNEL_CMDLINE")" = "root=x quiet" ] && not grep -q movablecore "$P/arch.conf"'
 
 # ---- GRUB's generated menu
 export DEFAULTS=$T/default-grub GRUBS="$T/none $T/grub"; mkdir "$T/grub"; C=$T/grub/custom.cfg
@@ -136,8 +136,8 @@ grub once "$A"; check '... once, however often' [ "$(grep -c menuentry "$C")" = 
 echo btrfs > "$T/fstype"; grub once "$A"; s=$?; echo ext4 > "$T/fstype"
 check '... where GRUB cannot write: to be picked in the menu' eval '[ $s = 0 ] && says "pick it in the menu" && not called " set next_entry"'
 grub always "$A"; s=$?; check '... always: every kernel, by /etc/default/grub' eval '[ $s = 0 ] && [ "$(grep -c "console=tty1 $A$" "$T/grub/grub.cfg")" = 3 ] && [ "$(cat "$C")" = "# mine" ]'
-grub always "cma=9G nokaslr"; check '... another size: in place of the one before' eval 'grep -q "tty1 cma=9G nokaslr$" "$T/grub/grub.cfg" && not grep -q "$A" "$T/grub/grub.cfg"'
-grub remove; s=$?; check '... and taken away again' eval '[ $s = 0 ] && [ "$(cat "$DEFAULTS")" = "$before" ] && not grep -q nokaslr "$T/grub/grub.cfg"'
+grub always "movablecore=60%"; check '... another size: in place of the one before' eval 'grep -q "tty1 movablecore=60%$" "$T/grub/grub.cfg" && not grep -q "$A" "$T/grub/grub.cfg"'
+grub remove; s=$?; check '... and taken away again' eval '[ $s = 0 ] && [ "$(cat "$DEFAULTS")" = "$before" ] && not grep -q movablecore "$T/grub/grub.cfg"'
 : > "$T/broken"; grub always "$A"; s=$?; check 'a menu that is not generated: said, and nothing left' eval '[ $s != 0 ] && says "is as it was" && [ "$(cat "$DEFAULTS")" = "$before" ]'
 echo "BOOT_IMAGE=/other root=x" > "$CMDLINE"; grub once "$A"; s=$?; check 'a kernel that is in no entry: said' eval '[ $s != 0 ] && says "no entry in" && [ "$(cat "$C")" = "# mine" ]'
 finish

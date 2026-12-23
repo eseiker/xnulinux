@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 /*
- * Foreign kernel interface (FKI), version 6.
+ * Foreign kernel interface (FKI), version 9.
  *
  * The only interface between Linux and a foreign-kernel module. It is
  * semantic and shaped like a hypervisor interface: plain integer types and
@@ -88,28 +88,41 @@ void fki_random(void *buf, unsigned long len);
 /* sleeps until Linux's generator is seeded (process context): 0, or -errno when a signal comes first */
 int fki_random_wait(void);
 /*
- * Physically contiguous memory with real physical addresses (for a foreign kernel whose own page tables
- * the hardware walks). va is a kernel linear-map address (RW, not executable). size rounds up to a power of two.
- *
- * On a host where memory is reserved for it (reserve_mb), Linux has that memory while no foreign kernel does, and its
- * pages are moved out here: this can take seconds, and -EBUSY says some could not be. fki_contig_alloc_min() then gives
- * the largest piece there is, where that is min bytes or more: r->size says how much. (Elsewhere it is all or nothing.)
+ * Physically contiguous memory with real physical addresses (for a table the hardware walks). va is a kernel linear-map
+ * address (RW, not executable). size rounds up to a power of two.
  */
 int fki_contig_alloc(unsigned long size, struct fki_region *r);
-int fki_contig_alloc_min(unsigned long min, unsigned long size, struct fki_region *r);
 void fki_contig_free(struct fki_region *r);
 /*
- * The foreign kernel's memory lent to Linux while it does not need it (a balloon). fki_mem_give() gives Linux the whole
- * pages at physical address pa, which the foreign kernel does not touch until fki_mem_take() gives the same pages back.
- * Only memory of the reservation (fki_contig_alloc's on a host with a CMA area, reserve_mb) can be lent: its pages go to
- * the CMA area, where Linux puts only pages it can move, so they can be taken back (Linux's moved out; the pages come
- * back zeroed). What is still lent at fki_contig_free() stays Linux's. From inside fki_enter() (Linux runs while they work).
- * 0, -EINVAL (not whole pages; to give: some lent already; to take: some not lent), -EFAULT (not the foreign kernel's
- * memory), -EOPNOTSUPP (not the reservation's, or this kernel cannot take pages back), -EBUSY (a host service holds one
- * of the pages; to take: Linux cannot move one of them now, try again later).
+ * A foreign kernel's memory with real physical addresses (for one whose own page tables the hardware walks). It is Linux's
+ * memory, and fki hands it over page by page: fki_mem_open() chooses a range of physical addresses, of max bytes or what
+ * there is in one stretch (r->pa, on a multiple of 32 MiB, and r->size; r->va is its linear-map address, RW and not
+ * executable), and makes pages in it the foreign kernel's: its first head bytes, all of them, and from there on until it
+ * has want bytes (or up to 32 MiB more), or fewer where Linux has pages it cannot move now, but min at least. The others stay Linux's, and the
+ * foreign kernel, which may map the whole range, touches none of them. The pages come zeroed; the sizes round up to 2 MiB.
+ * Linux moves its own pages out, which takes seconds for many. It needs nothing of Linux's command line; movablecore=
+ * makes a part of its memory one of pages it can move, where the range is then. With a carve-out (fki.ko's carve_base and
+ * carve_mb: memory Linux was told to leave out) the range is that, and all of it the first foreign kernel's.
+ * -EBUSY: Linux cannot give up that much; -ENOSPC: the carve-out is smaller than min.
+ *
+ * r is the foreign kernel's own from then on: each has its memory, whatever others there are. fki_mem_close() gives all of
+ * it back to Linux, when no host service holds a page of it any more.
  */
-int fki_mem_give(fki_u64 pa, fki_u64 len);
-int fki_mem_take(fki_u64 pa, fki_u64 len);
+int fki_mem_open(unsigned long head, unsigned long min, unsigned long want, unsigned long max, struct fki_region *r);
+void fki_mem_close(struct fki_region *r);
+/* Whose the page at pa is: 1 the foreign kernel's, 0 Linux's, -EFAULT outside the range; *len bytes from pa on are alike. */
+int fki_mem_held(const struct fki_region *r, fki_u64 pa, fki_u64 *len);
+/*
+ * Whole pages of the range given to Linux while the foreign kernel does not need them, and taken from it: those given
+ * before, or never handed over. It does not touch what it gives until it has taken it, zeroed. From inside
+ * fki_enter() (Linux runs while they work). 0, -EINVAL (not whole pages; to give: some are Linux's; to take: some are the
+ * foreign kernel's), -EFAULT (not in the range), -EOPNOTSUPP (the carve-out's; to give: what Linux could not give back),
+ * -EBUSY (to give: a host service holds one of the pages; to take: Linux cannot move one of them now, try again later).
+ * Outside a zone of movable pages Linux has its memory in pageblocks (16 or 32 MiB with 16 KiB pages, mostly 2 with 4 KiB ones), and
+ * gives up all of one or nothing: there only whole ones can be given, and they are to be taken whole.
+ */
+int fki_mem_give(struct fki_region *r, fki_u64 pa, fki_u64 len);
+int fki_mem_take(struct fki_region *r, fki_u64 pa, fki_u64 len);
 /*
  * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to, or TTBR1's own table when
  * Linux's kernel half has no L0 (47 bits with 16 KiB pages). With an L0 whose top entry is empty, fki_window_l1()

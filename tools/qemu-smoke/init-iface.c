@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * PID 1 of run-iface.sh's guest: fki.ko, then fki-ko/test/iface's module once per group (GROUPS); then the same with a
- * reservation (RESV_GROUPS), fki.ko unloaded and loaded in between, and at last unloaded with a page of Linux's in it that
- * cannot be moved; then power off. In between the host sleeps (suspend to idle, woken by the clock) with the module's
- * foreign kernel running (t=suspend), with a host call of its unanswered, and is refused where it cannot be stopped.
+ * PID 1 of run-iface.sh's guest: fki.ko, then fki-ko/test/iface's module once per group (GROUPS), and fki.ko unloaded;
+ * then power off. Before the unload the host sleeps (suspend to idle, woken by the clock) with the module's foreign
+ * kernel running (t=suspend), with a host call of its unanswered, and is refused where it cannot be stopped.
  */
 #include "sys.h"
 
@@ -62,7 +61,7 @@ static void suspended(const char *args, int times, int hostcalls, int refused)
 
 void _start(void)
 {
-	static const char *groups[] = { GROUPS, 0 }, *resv_groups[] = { RESV_GROUPS, 0 };
+	static const char *groups[] = { GROUPS, 0 };
 	long r;
 
 	init_console();
@@ -79,13 +78,6 @@ void _start(void)
 		suspended("t=suspend reg=0", 1, 0, 1);
 		suspended("t=suspend hold=1", 1, 0, 1);
 	}
-	for (int i = 0; resv_groups[i] && r == 0; i++) {
-		report("fki.ko unloaded", unload("fki"));
-		r = load("/fki.ko", RESV);
-		report("fki.ko " RESV, r);
-		if (r == 0)
-			report(resv_groups[i], load("/ifacetest.ko", resv_groups[i]));
-	}
-	report("fki.ko unloaded at last", unload("fki"));
+	report("fki.ko unloaded", unload("fki"));
 	power_off();
 }
