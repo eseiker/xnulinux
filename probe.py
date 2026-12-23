@@ -1,5 +1,11 @@
 import os, pty, subprocess, sys, time, tty, select
-def shot(n): subprocess.run(['screencapture','-x',f'shots/{n}.png'])
+import base64
+def shot(n):
+    if 'v' in n and 'held' not in n: return
+    subprocess.run(['screencapture','-x','-t','jpg',f'shots/{n}.jpg'])
+    if 'held' in n or n == 'start':
+        subprocess.run(['sips','-Z','700','-s','formatOptions','45',f'shots/{n}.jpg'],stdout=subprocess.DEVNULL)
+        print('IMG', n, base64.b64encode(open(f'shots/{n}.jpg','rb').read()).decode(), flush=True)
 os.makedirs('shots', exist_ok=True)
 m, s = pty.openpty(); tty.setraw(m); tty.setraw(s)
 a = subprocess.Popen(['./xnu-spaces', os.ttyname(s)])
@@ -22,7 +28,7 @@ def swipe(name, to, t, target, v, hold=0):
     send('end %d %f' % (target, v)); pump(0.15); shot(name + '-after150ms'); pump(1.5)
     print(f'{name}: to {to} target {target} v {v}: {was} -> {state}', flush=True)
 pump(3); send('hello'); pump(1); print('state', state, 'agent', a.poll(), flush=True)
-if a.poll() is not None or not state: sys.exit('no state')
+if a.poll() is not None or not state or state[1] < 3: sys.exit('no state')
 shot('start')
 swipe('next-held', .5, .5, 1, 2, hold=1)
 swipe('next-held2', .5, .5, 1, 2, hold=1)
