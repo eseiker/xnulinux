@@ -71,7 +71,7 @@ ObjC.import('AppKit');
 const {width, height} = $.NSScreen.mainScreen.frame.size;
 for (const type of [$.kCGEventMouseMoved, $.kCGEventLeftMouseDown, $.kCGEventLeftMouseUp]) {
     $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent(null, type, {x: width * 0.974, y: height * 0.133}, 0));
-    delay(0.2);
+    delay(type === $.kCGEventMouseMoved ? 1.5 : 0.2);	// the row opens under the pointer
 }
 delay(1);
 Application('System Events').keyCode(53);
