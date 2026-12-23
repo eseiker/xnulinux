@@ -69,7 +69,7 @@ static volatile int cpu_running[XNU_MAX_CPUS];
 #define STOP_COMMIT 0x80000000u
 static volatile unsigned stop_state = STOP_ACTIVE_ONE;
 static inline int stop_cas(unsigned old, unsigned new);
-static void stop_commit(void);
+static void stop_commit(int me);
 static int stop_park(int me);
 static u64_t a_cpu_entry;			/* XNU's linux64_cpu_entry */
 static int el0_mode;				/* nonzero when host reports FKI_CAP_EL0 */
@@ -101,6 +101,24 @@ static inline int this_cpu(void)
 /* Writing 1 ends the run at XNU's next call into the host; insmod returns and the module can be removed */
 static int stop_run;
 module_param(stop_run, int, 0644);
+/*
+ * A CPU that stays in XNU for that long without a call into the host is lost to Linux, interrupts masked: the run is cut
+ * off (xnu_cut). 0: never while XNU runs, only when a stop finds a CPU that does not leave.
+ */
+static unsigned int hang_ms = 10000;
+module_param(hang_ms, uint, 0444);
+#define STOP_HANG_MS 1000	/* the same, once the run is to end */
+static int xnu_was_cut;
+static int xnu_crashed;		/* the run ended by a failure of XNU's that is not a panic: cut off, a fault, an exception */
+/*
+ * A test of all this: writing one of crash_kinds' names here makes the next call of XNU's (on its CPU crash_cpu; -1: on any)
+ * return into code that does that, in place of XNU's. The hosted system ends there, and its unwritten data with it.
+ */
+static char crash[12];
+module_param_string(crash, crash, sizeof(crash), 0200);
+static int crash_cpu = -1;
+module_param(crash_cpu, int, 0644);
+static void crash_now(int c);
 static int assert_fatal;	/* 1: a failed XNU assert() ends the run; 0: report it and let XNU continue */
 module_param(assert_fatal, int, 0444);
 static int xo_compat;		/* 1: opt-in fallback relaxing --x to r-x when host lacks FKI_CAP_EXEC_ONLY */
@@ -518,6 +536,11 @@ static int xnu_fault(unsigned long far, unsigned long esr, void *regs)
 	if (c < 0 || c >= XNU_MAX_CPUS || !cpu_hot[c].in_xnu_state)
 		return 1;
 	unsigned long fpc = fki_regs_pc(regs);
+	if (READ_ONCE(xnu_was_cut)) {	/* no code of XNU's is left that could resolve it */
+		cpu_hot[c].in_xnu_state = 0;
+		fki_regs_set_pc(regs, (unsigned long)xnu_world_fault_abort);
+		return 0;
+	}
 	if (far && ((far >= XNU_VA_LO && far < XNU_VA_HI) || far < 0x0001000000000000ULL) && xnu_kfault &&
 	    fpc >= XNU_VA_LO && fpc < XNU_VA_HI) {
 		kfaults++;
@@ -533,9 +556,7 @@ static int xnu_fault(unsigned long far, unsigned long esr, void *regs)
 	 * oops with XNU's keys and stack live (which takes the machine with it). The exception returns into
 	 * xnu_world_fault_abort, which puts Linux's keys back and leaves through xnu_world_abort_mm.
 	 */
-	unsigned long pc = fki_regs_pc(regs);
-	if (pc < XNU_VA_LO || pc >= XNU_VA_HI)
-		return 1;
+	unsigned long pc = fpc;		/* (outside XNU too: a jump to a wild address) */
 	/* inside copyin/copyout: the routine's recovery path returns EFAULT to its caller, as XNU's own abort handler does */
 	/*
 	 * brk #0xff00: XNU's UBSan minimal soft trap (signed overflow). XNU's own exception handler notes it
@@ -557,6 +578,7 @@ static int xnu_fault(unsigned long far, unsigned long esr, void *regs)
 		}
 	}
 	cpu_hot[c].in_xnu_state = 0;
+	xnu_crashed = 1;
 	logs("xnu: XNU took a fault it cannot handle; ending the run");
 	logkv("xnu:   pc ", pc);
 	logkv("xnu:   lr ", fki_regs_lr(regs));
@@ -620,7 +642,7 @@ static int cpu_fn(void *arg)
 	cpu_hot[c].in_xnu_state = 0;
 	if (!r) logkv("xnu: linux64_cpu_entry returned (unexpected) on CPU", (u64_t)c);
 	stop_run = 1;			/* one CPU's run ending (a fatal fault, a stop) ends all of them */
-	stop_commit();
+	stop_commit(c);
 	cpu_running[c] = 0;
 	while (!fki_thread_should_stop())	/* kthread_stop() from the module's exit wants the thread alive */
 		fki_msleep(10);
@@ -666,10 +688,13 @@ static inline int stop_cas(unsigned old, unsigned new)
 {
 	return __atomic_compare_exchange_n(&stop_state, &old, new, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
-static void stop_commit(void)
+static void kick_other_cpus(int me);
+static void stop_commit(int me)	/* me: the CPU this is, or -1 */
 {
 	unsigned s;
+	fki_guard_limit(STOP_HANG_MS);
 	do s = stop_state; while (!(s & STOP_COMMIT) && !stop_cas(s, s | STOP_COMMIT));
+	kick_other_cpus(me);	/* one that is idle in the host leaves from there */
 }
 static void kick_other_cpus(int me)
 {
@@ -682,6 +707,7 @@ static int stop_park(int me)	/* 1: the run is abandoned, do not return to XNU */
 	unsigned s, last_active;
 	u64_t end;
 
+	fki_guard_limit(STOP_HANG_MS);
 	do {
 		s = stop_state;
 		if (s & STOP_COMMIT) return 1;
@@ -731,6 +757,8 @@ static void host_events_post(unsigned slot)
  */
 static void xnu_slept(fki_u64 from, fki_u64 to)
 {
+	if (READ_ONCE(xnu_was_cut))
+		return;			/* there is no code of XNU's to call */
 	xnu_host_slept(from, to);
 	__atomic_fetch_or(xnu_host_events, LINUX64_EVENT_SLEPT, __ATOMIC_RELEASE);
 	__atomic_store_n(&xnu_ipi_pending[this_slot()], 1, __ATOMIC_RELEASE);
@@ -847,13 +875,14 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		acct_add(in_c, call, fki_counter() - t0);
 	if (r) {
 		WRITE_ONCE(stop_run, 1);	/* this CPU ends the run by itself (a panic, a failed assert) */
-		stop_commit();
-		kick_other_cpus(in_c);
+		stop_commit(in_c);
 	} else if (*(volatile int *)&stop_run && stop_park(in_c)) {	/* back from a long call when the stop was asked */
 		logs("xnu: run stopped by the host (stop_run)");
 		r = 1;
 	}
 	if (!r) {
+		if (unlikely(READ_ONCE(crash[0])))
+			crash_now(in_c);
 		host_events_post(in_s);
 		hot->in_xnu_state = 1;
 	}
@@ -1301,7 +1330,17 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 	}
 	if (call == LINUX64_CALL_PANIC) {
 		char m[500]; const char *f = (const char *)a1; unsigned i = 0;
-		while (f && f[i] && i < sizeof(m) - 1) { m[i] = f[i]; i++; }
+		while (f && i < sizeof(m) - 1) {	/* (a pointer that is none does not end the report of the panic) */
+			fki_u64 w[2];
+			unsigned long at = (unsigned long)f + i;
+
+			if (fki_high_read_u64x2(at & ~15UL, &w[0], &w[1]) != 0)
+				break;
+			m[i] = (char)(w[(at >> 3) & 1] >> (at & 7) * 8);
+			if (!m[i])
+				break;
+			i++;
+		}
 		m[i] = 0;
 		logs_alert("xnu: XNU panic:");
 		logs_alert(m);
@@ -2400,6 +2439,132 @@ static void el0_patch_image(struct xnu_image *im)
 	}
 }
 
+#define XNU_WINDOW_BASE (img.vmlow & ~(L2_SIZE - 1))	/* on a block's boundary (2 MiB, or 32 MiB), at or below the image's vmlow */
+/* XNU's code as Linux maps it: writable, and the same caches as XNU's own mapping */
+static u32_t *text_alias(u64_t va)
+{
+	return (u32_t *)((char *)img.region.va + (va - XNU_WINDOW_BASE));
+}
+
+static void text_changed(u32_t *p, u64_t len)	/* what was written there to where every CPU fetches from */
+{
+	u64_t ctr, line, a = (u64_t)p;
+
+	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+	line = 4UL << ((ctr >> 16) & 15);
+	for (a &= ~(line - 1); a < (u64_t)p + len; a += line)
+		__asm__ volatile("dc cvau, %0" : : "r"(a));
+	fki_icache_flush((unsigned long)p, len);
+	__asm__ volatile("sev");	/* a CPU that waits in wfe fetches again */
+}
+
+/*
+ * XNU cut off (fki_guard_start): all of its code becomes branches to xnu_world_fault_abort. A CPU that spins in XNU with
+ * its interrupts masked takes no interrupt, but it fetches its next instruction, and that is one of these; so does one
+ * in XNU's user space at its next exception, whose vector is XNU's code too. A branch reaches 128 MiB, so every 64 MiB
+ * begin with the jump that goes all the way. A CPU may be running that very place, so first everything leads into a loop
+ * of its first two instructions, then the jump is written behind them, and then the loop leads there: no CPU ever runs
+ * half of it. The code is not needed again: the next run loads its own.
+ */
+#define CUT_REACH (64ULL << 20)
+#define A64_B(from, to) (0x14000000 | ((u32_t)((to) - (from)) & 0x3ffffff))	/* counted in instructions */
+static void cut_text(u64_t lo, u64_t hi)
+{
+	u64_t out = (u64_t)xnu_world_fault_abort;
+
+	for (u64_t at = lo; at < hi; at += CUT_REACH) {
+		u32_t *p = text_alias(at);
+		u64_t n = (hi - at < CUT_REACH ? hi - at : CUT_REACH) / 4;
+
+		if (n < 6)
+			break;
+		WRITE_ONCE(p[0], A64_B(0, 1));
+		for (u64_t i = 1; i < n; i++)
+			WRITE_ONCE(p[i], A64_B(i, 0));
+		text_changed(p, n * 4);
+		p[2] = 0x58000050;		/* ldr x16, .+8 */
+		p[3] = 0xd61f0200;		/* br x16 */
+		p[4] = (u32_t)out;
+		p[5] = (u32_t)(out >> 32);
+		text_changed(p, 24);
+		WRITE_ONCE(p[0], A64_B(0, 2));
+		text_changed(p, 4);
+	}
+}
+
+static void xnu_cut(void)
+{
+	const struct mh64 *mh = (const void *)img.file;
+	const struct lc *l = (const void *)(img.file + sizeof(*mh));
+	const struct lc *end = (const void *)(img.file + sizeof(*mh) + mh->sizeofcmds);
+
+	WRITE_ONCE(xnu_was_cut, 1);
+	if (!stop_run)			/* else it was to end, and did not by itself */
+		xnu_crashed = 1;
+	WRITE_ONCE(stop_run, 1);
+	stop_commit(-1);
+	for (u32_t i = 0; i < mh->ncmds && XNU_LC_OK(l, end); i++, l = (const void *)((const char *)l + l->cmdsize)) {
+		const struct seg64 *s = (const void *)l;
+		u64_t lo;
+
+		if (l->cmd != LC_SEGMENT_64 || l->cmdsize < sizeof(*s) || !(s->initprot & 4) || !s->filesize ||
+		    !macho_va_to_loaded(&img, s->vmaddr, s->filesize, &lo))
+			continue;
+		cut_text(lo, lo + s->filesize);
+	}
+}
+
+static const char *const crash_kinds[] = { "hang", "wfe", "null", "jump", "stack", "sp", "undef", "illegal", "vectors", "panic" };
+extern const u32_t xnu_crash_code[][8];		/* world.S: in the same order */
+static void crash_now(int c)
+{
+	static int taken;		/* by one CPU: it goes wrong for all of them */
+	u64_t at = macho_sym(&img, "_arm_init"), arg = 0;	/* its code has run and does not run again */
+	unsigned k, n;
+	u32_t *p;
+
+	if (el0_mode || mode != 3 || (crash_cpu >= 0 && crash_cpu != c) || __atomic_exchange_n(&taken, 1, __ATOMIC_ACQUIRE))
+		return;
+	if (!crash[0]) {		/* another CPU has just dealt with it */
+		__atomic_store_n(&taken, 0, __ATOMIC_RELEASE);
+		return;
+	}
+	for (k = 0; k < sizeof(crash_kinds) / sizeof(crash_kinds[0]); k++) {
+		n = x_strlen(crash_kinds[k]);
+		if (!x_strncmp(crash, crash_kinds[k], n) && (!crash[n] || crash[n] == '\n'))
+			break;
+	}
+	crash[0] = 0;
+	if (k == sizeof(crash_kinds) / sizeof(crash_kinds[0])) {
+		logs("xnu: crash= is none of the kinds there are");
+		__atomic_store_n(&taken, 0, __ATOMIC_RELEASE);
+		return;
+	}
+	if (k >= 8)
+		arg = macho_sym(&img, k == 8 ? "_linux64_el0_vectors" : "_panic");
+	logs_alert("xnu: crash= was written: XNU goes wrong here, on purpose:");
+	logs_alert(crash_kinds[k]);
+	p = text_alias(at);
+	for (n = 0; n < 8; n++)
+		p[n] = xnu_crash_code[k][n];
+	if (k >= 8)
+		*(u64_t *)&p[6] = arg;
+	text_changed(p, 32);
+	xnu_worlds[this_slot()]->xnu_regs[11] = at;	/* where xnu_world_upcall returns to */
+}
+
+static unsigned long xnu_out(void)
+{
+	int c = this_cpu();
+
+	if (c < 0 || c >= XNU_MAX_CPUS || !cpu_hot[c].in_xnu_state)
+		return 0;		/* the host's side of a call */
+	cpu_hot[c].in_xnu_state = 0;
+	xnu_crashed = 1;
+	return (unsigned long)xnu_world_fault_abort;
+}
+static const struct fki_guard_ops guard = { .cut = xnu_cut, .out = xnu_out };
+
 static int enter_arm_init(struct boot_args_v2 *ba)
 {
 	if (img.filetype == MH_FILESET) {
@@ -2594,13 +2759,17 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		int serr = fki_suspend_register(xnu_slept);
 		if (serr) logkv("xnu: the host refuses to suspend while XNU runs, err", (u64_t)serr);
 	}
+	if (!el0_mode && mode == 3) {
+		int gerr = fki_guard_start(cpus < fki_num_cpus() ? cpus : fki_num_cpus() - 1, hang_ms, &guard);
+		if (gerr) logkv("xnu: nobody watches for a CPU that XNU does not give back, err", (u64_t)gerr);
+	}
 	logs("xnu: entering arm_init");
 	stop_state = STOP_ACTIVE_ONE;
 	cpu_hot[0].in_xnu_state = 1;
 	long r = el0_mode ? xnu_world_call_el0(a_init, (unsigned long)ba) : xnu_world_call(a_init, (unsigned long)ba);
 	cpu_hot[0].in_xnu_state = 0;
 	stop_run = 1;		/* the other CPUs end at their next call into the host (kicked out of idle) */
-	stop_commit();
+	stop_commit(0);
 	for (int c = 1; c < cpus; c++) {
 		for (int t = 0; cpu_running[c] && t < 500; t++) { fki_kick_cpu(c); fki_msleep(10); }
 		if (cpu_running[c]) logkv("xnu: CPU did not leave XNU in 5 s:", (u64_t)c);
@@ -2615,6 +2784,12 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	fki_shm_withdraw();	/* before XNU's memory goes: no process of the host maps it any more */
 	if (!el0_mode)
 		fki_fault_unregister();
+	if (!el0_mode && mode == 3)
+		fki_guard_stop();
+	if (xnu_was_cut)
+		logs_alert("xnu: XNU did not give a CPU back and was cut off");
+	if (xnu_crashed)		/* (scripts/xnulinux-boot.sh looks for this line) */
+		logs_alert("xnu: XNU crashed; the host goes on without it");
 	logkv("xnu: kernel faults forwarded to XNU", kfaults);
 	fki_thread_stop(monitor);
 	monitor = 0;
@@ -2637,7 +2812,6 @@ static int run_m2a(void)
  * M2b: XNU at its own link address in the top foreign window, on physically contiguous memory with real
  * physical addresses, so that the page tables XNU builds can be walked by the hardware.
  */
-#define XNU_WINDOW_BASE (img.vmlow & ~(L2_SIZE - 1))	/* on a block's boundary (2 MiB, or 32 MiB), at or below the image's vmlow */
 
 /*
  * The kernel's translation granule (linux64_page_shift, read from the file before the image is placed) must be the

@@ -265,7 +265,7 @@ else
 fi
 
 # --wait: until the run ends (insmod returns), then keep its kernel log and say how it ended: 0 a halt (from inside, or
-# a stop asked for), 2 an XNU panic, 4 a restart the hosted system asked for, 3 the run ended otherwise
+# a stop asked for), 2 an XNU panic or crash, 4 a restart the hosted system asked for, 3 the run ended otherwise
 collect() {	# the run's kernel log, kept; the status says how it ended
   local LOGDIR=/var/log/xnulinux LOG
   # insmod has returned but xnu.ko stays loaded after a run that ended by itself (a panic, a halt): unload it, or the
@@ -287,6 +287,9 @@ collect() {	# the run's kernel log, kept; the status says how it ended
   # (grep -c, not -q: under pipefail the first grep, cut off by an early -q, fails with SIGPIPE on a long log)
   said() { grep -av "fki: darwin console: " "$LOG" | grep -ac "$1" >/dev/null; }
   if said "XNU panic"; then echo "the hosted system panicked: $LOG" >&2; return 2; fi
+  # a crash that is no panic of XNU's own: a fault, or a CPU that XNU did not give back (its other CPUs then log "run
+  # stopped by the host" as well)
+  if said "xnu: XNU crashed"; then echo "the hosted system crashed: $LOG" >&2; return 2; fi
   # shut down from inside (shutdown -h, the Apple menu): a halt is a clean end; a restart ends with 4 for systemd to start it again
   # (checked before the stop: the other CPUs log "run stopped by the host" as they leave after it)
   if said "xnu: the hosted system halted"; then echo "the hosted system shut down: $LOG"; return 0; fi

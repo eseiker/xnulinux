@@ -7,6 +7,8 @@
  * waits until XNU has it all back, while the hosted system runs.
  * With SUSPEND (how many times), a second process suspends Linux that often once the hosted system's user space is up, and
  * waits each time until its kernel has said that it is awake again.
+ * With CRASH (names of xnu.ko's crash=), the hosted system is started once for each of them first; a second process writes
+ * the name once its user space is up, and when the run has ended this one goes to every CPU of Linux's.
  * Built with PART_OFF and PART_LEN (bytes), FKI_ARGS and XNU_ARGS (module parameters).
  */
 #include "sys.h"
@@ -86,7 +88,7 @@ static long balloon(void)	/* (no line of its own: the console is XNU's now) 1: n
 }
 #endif
 
-#ifdef SUSPEND
+#if defined(SUSPEND) || defined(CRASH)
 static void wait_log(long fd, const char *what)	/* until a record of the kernel's log has it: XNU's console goes there */
 {
 	long n, w = len(what);
@@ -102,13 +104,66 @@ static void wait_log(long fd, const char *what)	/* until a record of the kernel'
 	}
 }
 
+#endif
+
+#ifdef CRASH
+static long every_cpu(void)	/* this process on each of the four: 0, or the error for the first it does not get to */
+{
+	for (unsigned long c = 0; c < 4; c++) {
+		unsigned long mask = 1UL << c;
+		long r = sc(SYS_sched_setaffinity, 0, sizeof(mask), (long)&mask, 0, 0);
+
+		if (r) return r;
+	}
+	unsigned long all = 15;
+	return sc(SYS_sched_setaffinity, 0, sizeof(all), (long)&all, 0, 0);
+}
+
+static void report_kind(const char *what, const char *kind, long r)
+{
+	char b[80];
+	int n = 0;
+
+	while (*what) b[n++] = *what++;
+	while (*kind) b[n++] = *kind++;
+	b[n] = 0;
+	report(b, r);
+}
+
+static void crashes(void)
+{
+	static const char *const kinds[] = { CRASH 0 };
+
+	for (int i = 0; kinds[i]; i++) {
+		long fd = sc(SYS_openat, AT_FDCWD, (long)"/dev/kmsg", 0, 0, 0), pid;
+		int status;
+
+		sc(SYS_lseek, fd, 0, 2 /* SEEK_END */, 0, 0);	/* this run's records, not the last one's */
+		pid = sc(SYS_clone, 17, 0, 0, 0, 0);
+		if (pid == 0) {
+			wait_log(fd, "EL0HELLO: child after fork");
+			pause_ms(500);
+			sc(93, put("/sys/module/xnu/parameters/crash", kinds[i]) < 0, 0, 0, 0, 0);
+		}
+		report_kind("xnu.ko, to go wrong with ", kinds[i], load("/xnu.ko", XNU_ARGS));
+		sc(129, pid, 9, 0, 0, 0);
+		sc(SYS_wait4, pid, (long)&status, 0, 0, 0);
+		sc(SYS_close, fd, 0, 0, 0, 0);
+		pause_ms(300);		/* the kernel's own lines first */
+		report_kind("every CPU is Linux's after ", kinds[i], every_cpu());
+		report_kind("xnu.ko unloaded after ", kinds[i], unload("xnu"));
+	}
+}
+#endif
+
+#ifdef SUSPEND
 static long suspends(void)	/* how many went through before one did not */
 {
 	long fd = sc(SYS_openat, AT_FDCWD, (long)"/dev/kmsg", 0, 0, 0);
 	int n = 0;
 
 	if (fd < 0) return 100;
-	wait_log(fd, "EL0HELLO: child after fork");
+	wait_log(fd, "EL0HELLO: clocks read");
 	while (n < SUSPEND && sleep_once() == 6) {
 		wait_log(fd, "linux64: awake again");
 		n++;
@@ -133,6 +188,9 @@ void _start(void)
 		report("fki.ko", r);
 		if (r == 0) {
 			show("/sys/module/fki/parameters/lent_mb");
+#ifdef CRASH
+			crashes();
+#endif
 #ifdef BALLOON
 			pid = sc(SYS_clone, 17 /* SIGCHLD */, 0, 0, 0, 0);
 			if (pid == 0)

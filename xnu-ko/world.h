@@ -14,7 +14,9 @@ struct xnu_world {
 	unsigned long long xnu_ttbr0, xnu_tcr;		/* 432, 440: XNU's (its user pmaps, its T0SZ) */
 	unsigned long long xnu_tpidr, xnu_tpidrro;	/* 448, 456: XNU's user TLS registers across an upcall */
 	unsigned long long linux_scs;		/* 464: x18, the shadow call stack of the Linux task that entered */
+	unsigned long long linux_vbar, linux_sp_el0, linux_sctlr;	/* 472, 480, 488: what XNU has changed at EL0 (xnu_world_fault_abort) */
 };
+_Static_assert(__builtin_offsetof(struct xnu_world, linux_sctlr) == 488, "xnu_world layout");
 _Static_assert(__builtin_offsetof(struct xnu_world, linux_scs) == 464, "xnu_world layout");
 _Static_assert(__builtin_offsetof(struct xnu_world, xnu_tpidrro) == 456, "xnu_world layout");
 _Static_assert(__builtin_offsetof(struct xnu_world, linux_ttbr0) == 416, "xnu_world layout");
@@ -29,7 +31,10 @@ void xnu_world_upcall(void);
 /* Pure EL0 host variants (FKI_CAP_EL0): no EL1 system instructions; slot from TPIDRRO_EL0. */
 long xnu_world_call_el0(unsigned long fn, unsigned long arg);
 void xnu_world_upcall_el0(void);
-/* Where an XNU fault that cannot be handled returns to (still with XNU's keys and user half): back to Linux's, then out. */
+/*
+ * Out of XNU from any point of its code, with XNU's keys and user half: a jump to here or an exception's return, with
+ * nothing in the registers, sp included, that counts. It puts Linux's state back, and xnu_world_call returns 1.
+ */
 void xnu_world_fault_abort(void);
 /* Linux-world handler: return 0 to resume XNU, nonzero to end the run. */
 long xnu_hook(unsigned long stage, unsigned long a1, unsigned long a2);

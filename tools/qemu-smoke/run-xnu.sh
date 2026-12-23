@@ -5,10 +5,12 @@
 # partition whose /sbin/launchd is launchd.c. XNU boots from that disk and runs launchd at EL0, which prints EL0HELLO
 # lines; each of them must appear at both exception levels when KC's kernel was built for the guest kernel's translation
 # page size (XNU_PAGE), and xnu.ko must refuse it when it was not.
-#   run-xnu.sh KDIR KC 4k|16k WORK [CPUS (1) [cma|suspend]]  (4k|16k: the XNU_PAGE KC was built with, 4096 or 16384)
+#   run-xnu.sh KDIR KC 4k|16k WORK [CPUS (1) [cma|suspend|crash]]  (4k|16k: the XNU_PAGE KC was built with, 4096 or 16384)
 # XNU's memory is a carve-out, which Linux does not have; with cma it is fki.ko's reservation, which Linux has before and
 # after the run; XnuBalloon lends 256 MiB of it while XNU runs, and takes them back. With suspend (a carve-out) Linux is
 # suspended to idle twice while XNU runs, 4 s each, and XNU goes on after each, its clocks right.
+# With crash (a carve-out) XNU goes wrong in each of the ways xnu.ko's crash= has, once its user space is up: Linux gets
+# its CPUs back each time, unloads xnu.ko and starts XNU again, at last for a run like the others.
 # Needs clang, ld64.lld (LD64 to name it), mkfs.hfsplus, sgdisk and cpio. The init program is built with $CC (default cc).
 set -euo pipefail
 D=$(cd "$(dirname "$0")" && pwd); P=$(cd "$D/../.." && pwd)
@@ -24,13 +26,16 @@ make -s -C "$K" M="$W/xnu-ko" KBUILD_EXTRA_SYMBOLS="$W/fki-ko/Module.symvers" KB
 # QEMU's RAM starts at 0x40000000: Linux keeps 3 GiB (mem=3G), the 4 GiB above are fki's carve-out; or it has all 8, and
 # 4.5 GiB from the same address are the area fki's reservation is from (the top is Linux's early page tables')
 RESERVE_MB=4352 BALLOON_MB=256
+CRASHES=(hang wfe null jump stack sp undef illegal vectors panic)
 case $MEMORY in
   carve) linux_mem=mem=3G; fki_args="carve_base=0x100000000 carve_mb=4096"; more=; launchd=(); init=() ;;
   cma) linux_mem=cma=4608M@0x100000000; fki_args="reserve_mb=$RESERVE_MB"; more=" ram_min_mb=2048 balloon_mb=$BALLOON_MB"
        launchd=(-DLINGER=30); init=(-DBALLOON=$BALLOON_MB) ;;
   suspend) linux_mem=mem=3G; fki_args="carve_base=0x100000000 carve_mb=4096"; more=" suspend=1"
        launchd=(-DLINGER=60 -DSPIN); init=(-DSUSPEND=2) ;;
-  *) echo "cma, suspend or nothing, not $MEMORY" >&2; exit 1 ;;
+  crash) linux_mem=mem=3G; fki_args="carve_base=0x100000000 carve_mb=4096"; more=" hang_ms=5000"
+         launchd=(-DLINGER=20 -DSPIN); init=("-DCRASH=$(printf '"%s",' "${CRASHES[@]}")") ;;
+  *) echo "cma, suspend, crash or nothing, not $MEMORY" >&2; exit 1 ;;
 esac
 
 # launchd: a static image (mkstatic.py) of ld64.lld's ad-hoc signed output
@@ -100,6 +105,23 @@ for el in 1 2; do
     echo "  EL$el slept ${slept:-?} ms, launchd's wait ${awake:-?} ms awake and ${wall:-?} ms on the wall clock"
     grep -E 'awake again|foreign kernel|PM: suspend|suspends with XNU' "$log" | sed "s/^/  EL$el /" || true
     ! grep -qE 'BUG:|WARNING:|Bad page|Kernel panic|panic\(cpu' "$log" || { echo "EL$el: a kernel warned"; grep -m3 -A20 -E 'BUG:|WARNING:|Bad page|Kernel panic|panic\(cpu' "$log"; bad=1; }
+  fi
+  if [ $MEMORY = crash ]; then
+    for c in "${CRASHES[@]}"; do
+      if grep -qE "^INIT: every CPU is Linux's after $c = 0([^0-9]|\$)" "$log" && grep -qE "^INIT: xnu.ko unloaded after $c = 0([^0-9]|\$)" "$log"; then
+        echo "EL$el $CPUS CPU(s): XNU gone wrong ($c), Linux goes on: ok"
+      else
+        echo "EL$el $CPUS CPU(s): XNU gone wrong ($c), Linux goes on: NO"; bad=1
+      fi
+    done
+    n=$(grep -c "xnu: crash= was written" "$log" || true)
+    [ "$n" = ${#CRASHES[@]} ] || { echo "EL$el: XNU went wrong $n times, not ${#CRASHES[@]}"; bad=1; }
+    n=$(grep -c "xnu: XNU did not give a CPU back and was cut off" "$log" || true)
+    [ "$n" -ge 3 ] || { echo "EL$el: XNU was cut off $n times, not for each hang (hang, wfe, vectors)"; bad=1; }
+    grep -E 'crash=|foreign kernel|cut off|xnu: XNU (panic|took)|XNU CPU|did not leave' "$log" | sed "s/^/  EL$el /" || true
+    ! grep -qE 'BUG:|WARNING:|Bad page|Kernel panic|rcu: INFO' "$log" || { echo "EL$el: Linux warned"; grep -m3 -A20 -E 'BUG:|WARNING:|Bad page|Kernel panic|rcu: INFO' "$log"; bad=1; }
+  else
+    ! grep -E "foreign kernel for|cut off" "$log" || { echo "EL$el: a run that was well was cut off"; bad=1; }
   fi
   grep -E "^fki: xnu: monitor" "$log" | tail -1 | grep -oE "el0exc=[0-9]+ kfaults=[0-9]+" | sed "s/^/  EL$el /" || true
   ! grep -q 'Internal error: Oops' "$log" || { echo "EL$el: kernel oops"; grep -A20 'Internal error: Oops' "$log" | head -30; bad=1; }

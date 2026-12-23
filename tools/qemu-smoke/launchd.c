@@ -77,6 +77,7 @@ void launchd_main(void)
 	char b[24], *e = b + sizeof(b);
 	struct times t0 = now(), t1;
 
+	put(fd, "EL0HELLO: clocks read\n");	/* a suspend from here on is between the two readings */
 	xfork(&child);
 	if (child)
 		for (;;) sys(20, 0, 0, 0);

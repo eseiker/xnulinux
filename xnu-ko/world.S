@@ -54,6 +54,12 @@
 xnu_world_call:
 	W(x9)
 	str	x18, [x9, #464]
+	mrs	x10, vbar_el1
+	str	x10, [x9, #472]
+	mrs	x10, sp_el0
+	str	x10, [x9, #480]
+	mrs	x10, sctlr_el1
+	str	x10, [x9, #488]
 	stp	x19, x20, [x9, #0]
 	stp	x21, x22, [x9, #16]
 	stp	x23, x24, [x9, #32]
@@ -118,8 +124,27 @@ xnu_world_abort_mm:			/* from a fault in XNU: XNU's user half is live */
 
 	.globl	xnu_world_fault_abort
 	.type	xnu_world_fault_abort, %function
-xnu_world_fault_abort:			/* exception return here: XNU keys live, XNU stack */
+/*
+ * XNU ends here: a fault nothing resolves, a stack that is none, or code that was cut off (xnu_cut in xnu_main.c), which
+ * can be anywhere in XNU. So nothing of XNU's is used, its stack least of all, and what XNU changes on the way to and
+ * from user space is put back too: the vectors, Linux's current task in SP_EL0, SCTLR's key bits.
+ */
+xnu_world_fault_abort:
+	hint	#34			/* bti c */
+	msr	daifset, #0xf
+	msr	spsel, #1
+	.inst	0xd500419f		/* msr pan, #1: copyio runs without it */
 	W(x9)
+	ldr	x10, [x9, #472]
+	msr	vbar_el1, x10
+	ldr	x10, [x9, #480]
+	msr	sp_el0, x10
+	ldr	x10, [x9, #488]
+	msr	sctlr_el1, x10
+	isb
+	ldr	x18, [x9, #464]
+	ldr	x10, [x9, #96]		/* the Linux task's stack, below xnu_world_call's caller */
+	mov	sp, x10
 	add	x0, x9, #240		/* load Linux keys */
 	add	x1, x9, #328		/* save XNU keys */
 	bl	fki_pac_swap
@@ -291,6 +316,63 @@ xnu_fault_tramp:
 	add	sp, sp, #256 + 528
 	eret
 	.size	xnu_fault_tramp, . - xnu_fault_tramp
+
+/*
+ * What crash= (xnu_main.c) copies into XNU's code, eight instructions each; the last two of the last two kinds are an
+ * address of XNU's, filled in there.
+ */
+	.section .rodata
+	.balign 32
+	.globl	xnu_crash_code
+xnu_crash_code:
+	b	. + 4			/* hang (two branches, for QEMU: see wrongs[] in fki-ko/test/iface/main.c) */
+	b	. - 4
+	.balign 32
+	wfe				/* wfe: as a lock's waiter */
+	b	. + 4
+	b	. - 8
+	.balign 32
+	mov	x0, #8			/* null: a load from an address vm_fault has nothing for */
+	ldr	x0, [x0]
+	b	.
+	.balign 32
+	movz	x0, #0x4141, lsl #32	/* jump: to a wild address */
+	movk	x0, #0x4140
+	br	x0
+	.balign 32
+	stp	x29, x30, [sp, #-16]!	/* stack: recursion without an end */
+	b	. - 4
+	.balign 32
+	mov	x0, #0x1008		/* sp: a stack pointer that is none */
+	mov	sp, x0
+	ldr	x0, [sp, #8]
+	b	.
+	.balign 32
+	.inst	0			/* undef */
+	.balign 32
+	mrs	x0, currentel		/* illegal: a return with PSTATE.IL set, whose exception Linux has no handler for */
+	orr	x0, x0, #0x3c0
+	orr	x0, x0, #1
+	orr	x0, x0, #0x100000
+	msr	spsr_el1, x0
+	adr	x0, .
+	msr	elr_el1, x0
+	eret
+	.balign 32
+	ldr	x0, . + 24		/* vectors: a hang on the way into user space, XNU's vectors in place */
+	msr	vbar_el1, x0
+	isb
+	b	. + 4
+	b	. - 4
+	nop
+	.balign 32
+	adr	x0, . + 16		/* panic: XNU's own */
+	ldr	x16, . + 20
+	blr	x16
+	b	.
+	.asciz	"crash=\n"
+	.balign 32
+	.previous
 
 /*
  * Pure EL0 host world switch (FKI_CAP_EL0): zero EL1 system instructions.

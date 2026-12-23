@@ -308,7 +308,17 @@ void fki_high_flush(void) {}
 int fki_high_txn_begin(unsigned long va, unsigned long size, void **handle_out) { *handle_out = 0; return -95; }
 void fki_high_txn_restore(void *txn) {}
 void fki_high_txn_end(void *txn) {}
-int fki_high_read_u64x2(unsigned long va, fki_u64 *out0, fki_u64 *out1) { return -14; }
+/* XNU's addresses are not there; the test's own are (16 bytes at a time, which may be more than an object has) */
+__attribute__((no_sanitize("address"))) int fki_high_read_u64x2(unsigned long va, fki_u64 *out0, fki_u64 *out1)
+{
+	if (va >> 47 || va < 4096) return -14;
+	*out0 = *(volatile fki_u64 *)va; *out1 = *(volatile fki_u64 *)(va + 8);
+	return 0;
+}
+static unsigned int guard_limit;	/* fki_guard_limit's last */
+int fki_guard_start(int cpu, unsigned int ms, const struct fki_guard_ops *ops) { return 0; }
+void fki_guard_limit(unsigned int ms) { guard_limit = ms; }
+void fki_guard_stop(void) {}
 void *fki_as_create(void) { return 0; }
 void fki_as_destroy(void *as) {}
 int fki_as_map(void *as, unsigned long va, fki_u64 xpa, unsigned long size, int prot) { return -95; }
@@ -338,6 +348,7 @@ void xnu_world_upcall(void) {}
 void xnu_world_upcall_el0(void) {}
 void xnu_world_fault_abort(void) {}
 void xnu_fault_tramp(void) {}
+const u32_t xnu_crash_code[10][8];
 
 /* ---- images: file offset = address - KV ---- */
 static u64_t kv = 0xfffffff007004000ULL;	/* where a kernel is linked (a 16 KB kernel: 0xffffffe007004000) */
@@ -1538,6 +1549,84 @@ static int c_panic_stops_all(void)
 	return insmod(0, panic_stops_all_after);
 }
 
+/*
+ * XNU cut off, as fki calls it when a CPU does not come back: every instruction of an executable segment is a branch
+ * back to a jump to xnu_world_fault_abort, within a branch's reach, and nothing else of the image is touched; the run is
+ * at its end for every CPU, those that are idle in the host too.
+ */
+static int leads_out(const u32_t *lo, unsigned long n)
+{
+	for (unsigned long i = 0; i < n; i++) {
+		unsigned long j = i % ((64UL << 20) / 4);
+		const u32_t *p = lo + (i - j);
+
+		if (j == 0 ? p[0] != 0x14000002 || p[2] != 0x58000050 || p[3] != 0xd61f0200 || *(u64_t *)&p[4] != (u64_t)xnu_world_fault_abort
+			   : (j == 1 || j >= 6) && p[j] != (0x14000000 | (0x4000000 - j))) {
+			printf("test: instruction %lu is %#x\n", i, p[j]);
+			return 0;
+		}
+	}
+	return 1;
+}
+static void cut_in_run(void)
+{
+	struct fki_region kept = img.region;
+	u64_t slide = img.slide;
+	unsigned long lead = img.vmlow - XNU_WINDOW_BASE, span = img.vmhigh - img.vmlow, big = (130UL << 20) + 12;
+	unsigned char *mem = malloc(lead + span);
+	const struct lc *l = (const void *)(img.file + sizeof(struct mh64));
+	unsigned text = 0, other = 0;
+	int bad = 0;
+
+	memset(mem, 0xaa, lead + span);
+	img.region.va = mem;		/* mode 3's layout: the window's base at the region's start, nothing slid */
+	img.slide = 0;
+	cpu_running[1] = 1; cpu_running[2] = 1;
+	host_kicked_mask = 0;
+	cpu_hot[0].in_xnu_state = 0;
+	CK(guard.out() == 0, "an exception in the host's side of a call is taken for XNU's");
+	cpu_hot[0].in_xnu_state = 1;
+	CK(guard.out() == (unsigned long)xnu_world_fault_abort && !cpu_hot[0].in_xnu_state, "an exception of XNU's does not leave XNU");
+	guard.cut();
+	CK(stop_run == 1 && (stop_state & STOP_COMMIT) && guard_limit == STOP_HANG_MS, "stop_run %d, stop_state %#x, limit %u ms", stop_run,
+	   stop_state, guard_limit);
+	CK((host_kicked_mask & 6) == 6, "kicked mask %#x", host_kicked_mask);
+	CK(xnu_hook(LINUX64_CALL_PREEMPTED, 1, 0) == 1, "a call into the host after that goes back to XNU");
+	for (u32_t i = 0; i < ((const struct mh64 *)img.file)->ncmds; i++, l = (const void *)((const char *)l + l->cmdsize)) {
+		const struct seg64 *g = (const void *)l;
+		const unsigned char *at = mem + (g->vmaddr - XNU_WINDOW_BASE);
+
+		if (l->cmd != LC_SEGMENT_64 || !g->filesize) continue;
+		if (g->initprot & 4) {
+			text++;
+			CK(leads_out((const u32_t *)at, g->filesize / 4), "%.16s does not lead out of XNU", g->segname);
+		} else {
+			other++;
+			for (unsigned long k = 0; k < g->filesize; k++)
+				if (at[k] != 0xaa) { CK(0, "%.16s was written at %#lx", g->segname, k); break; }
+		}
+	}
+	CK(text && other, "%u segments with code, %u without", text, other);
+	free(mem);
+	img.region.va = mem = malloc(big);	/* more than one branch reaches */
+	cut_text(XNU_WINDOW_BASE, XNU_WINDOW_BASE + big);
+	CK(leads_out((const u32_t *)mem, big / 4), "130 MiB of code do not lead out of XNU");
+	free(mem);
+	img.region = kept;
+	img.slide = slide;
+	xnu_host_slept = 0;
+	xnu_slept(1, 2);		/* calls nothing: there is no code any more */
+	cpu_running[1] = 0; cpu_running[2] = 0;
+	run_bad = bad;
+}
+static int cut_after(void) { return run_bad; }
+static int c_cut(void)
+{
+	small(); sym("_linux64_cpu_entry", TARGET); firmware[0].size = st->stroff + st->strsize;
+	host_cpus = 4; cpus = 4; in_run = cut_in_run;
+	return insmod(0, cut_after);
+}
+
 static int c_no_stack_align(void)
 {
 	small();
@@ -2122,6 +2211,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "without suspend=1 fki is given nothing to call, so it refuses to suspend", c_no_sleep },
 	{ "a kernel without linux64_host_slept is refused, and said", c_no_slept },
 	{ "panic sets stop_run, commits stop, kicks other CPUs, and ends subsequent upcalls", c_panic_stops_all },
+	{ "XNU cut off: its code leads out of it from everywhere, its data is left, every CPU's run is over", c_cut },
 	{ "a kernel without linux64_stack_align is refused, and said", c_no_stack_align },
 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },
 	{ "fb_width=-1280: none either", c_fb_neg },

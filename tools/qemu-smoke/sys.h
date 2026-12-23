@@ -21,6 +21,7 @@ void *memcpy(void *d, const void *s, unsigned long n) { unsigned char *p = d; co
 #define SYS_fchmod 52
 #define SYS_openat 56
 #define SYS_close 57
+#define SYS_lseek 62
 #define SYS_read 63
 #define SYS_write 64
 #define SYS_dup3 24
@@ -30,23 +31,34 @@ void *memcpy(void *d, const void *s, unsigned long n) { unsigned char *p = d; co
 #define SYS_ioctl 29
 #define SYS_finit_module 273
 #define SYS_nanosleep 101
+#define SYS_sched_setaffinity 122
 #define SYS_clone 220
 #define SYS_wait4 260
 
 static int len(const char *s) { int n = 0; while (s[n]) n++; return n; }
 static void say(const char *s) { sc(SYS_write, 1, (long)s, len(s), 0, 0); }
-static void num(long v)
+static char *digits(char *end, long v)	/* v's digits before end: where they begin */
 {
-	char b[24];
-	int i = 23, neg = v < 0;
+	int neg = v < 0;
 
-	b[i] = 0;
 	if (neg) v = -v;
-	do { b[--i] = '0' + v % 10; v /= 10; } while (v);
-	if (neg) b[--i] = '-';
-	say(b + i);
+	do { *--end = '0' + v % 10; v /= 10; } while (v);
+	if (neg) *--end = '-';
+	return end;
 }
-static void report(const char *what, long r) { say("INIT: "); say(what); say(" = "); num(r); say("\n"); }
+/* "INIT: WHAT = r", in one write: the kernel's own lines come between two */
+static void report(const char *what, long r)
+{
+	char line[256], b[24];
+	const char *part[] = { "INIT: ", what, " = ", 0 };
+	int n = 0;
+
+	for (int i = 0; part[i]; i++)
+		for (const char *c = part[i]; *c && n < 230; c++) line[n++] = *c;
+	for (char *c = digits(b + 24, r); c < b + 24; c++) line[n++] = *c;
+	line[n++] = '\n';
+	sc(SYS_write, 1, (long)line, n, 0, 0);
+}
 
 static void init_console(void)
 {

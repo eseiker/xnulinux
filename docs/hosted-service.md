@@ -114,6 +114,16 @@ arm64e slices and both Vulkan drivers. The user's disk script installs the bundl
 5. **Isolation.** The hosted kernel runs inside the Linux kernel, at its exception level, so a hosted system that is compromised owns
    that Linux. **The tenant boundary is the VM (or the machine), never the Linux.** Run one Linux VM per tenant, with one
    hosted system in it. Never run two users' hosted systems in one Linux.
+6. **When the hosted kernel dies**, Linux goes on: `fki.ko` takes its CPUs back, `xnu.ko` can be unloaded, and under
+   `--wait` the service starts the hosted system again (status 2, as after a panic). That is so for a panic of XNU's own, a
+   fault it cannot handle, an exception that finds no stack, and a CPU that does not come back: XNU's kernel runs with every
+   interrupt masked, so one that has made no call into the host for `hang_ms` (10 s; 1 s once the run is to end) is lost,
+   and `xnu.ko` then overwrites all of XNU's code with branches out of it, which every CPU fetches next. To try it,
+   write one of `hang`, `wfe`, `null`, `jump`, `stack`, `sp`, `undef`, `illegal`, `vectors`, `panic` to
+   `/sys/module/xnu/parameters/crash`: the hosted system ends there and loses what it had not written to its disk.
+   This is no isolation. What Linux loses all the same: memory that XNU wrote over before it was stopped, a machine check
+   (SError) that an access of XNU's causes, and the case where every CPU of Linux's is XNU's (`cpus=`) and all of them hang
+   at once, with nobody left to notice. Tested in QEMU (`tools/qemu-smoke`), not yet on a Mac.
 
 ## 4. Running Apple's macOS
 
