@@ -204,7 +204,7 @@ in the hosted console `ifconfig en0 inet 192.168.77.2 netmask 255.255.255.0 up`,
     sudo bash ~/xnuvm/host/stop.sh               # sync in the hosted system, xnu.ko out; fki.ko too, unless the boot loaded it
 
 `run.sh` takes `CPU_LIST` (every CPU, the fastest first; XNU's CPUs give theirs back to Linux while idle, and the
-Blizzard ones are XNU's efficiency cores; `CPU_LIST=6,7` for two Firestorm cores only), `CPUS` (`CPU_LIST`'s count), `RAM_MB`, `RAM_MIN_MB`, `BOOTARGS`, `FB_MS` (33: how often the
+Blizzard ones are XNU's efficiency cores; `CPU_LIST=6,7` for two Firestorm cores only), `CPUS` (`CPU_LIST`'s count), `RAM_MB`, `RAM_MIN_MB`, `BOOTARGS`, `SLEEP` ("Sleep" below), `FB_MS` (33: how often the
 screen is written to `/dev/shm/xnu-fb.raw`) and `FB_MAX` (3840x2400: the largest mode that may be asked for). The desktop is there about a
 minute after `started`. The screen is 1280x800 until another mode is asked for (`view.sh` does); with the notch, the
 panel's from the start.
@@ -274,9 +274,16 @@ as a failed connection. `run.sh` tells it to leave `xnu0` alone before loading `
 (`/run/NetworkManager/conf.d`); `boot-once.sh`, whose unit loads `fki.ko` before NetworkManager starts, for good
 (`/etc/NetworkManager/conf.d/xnulinux.conf`, which `boot-once.sh remove` takes away).
 
-Stop the hosted system before the Mac sleeps, reboots or the guest is started: nothing else ends it cleanly. A suspend
-with it running froze the machine on resume, so `run.sh` blocks sleep (`systemd-inhibit`, the lid included) until
-`xnu.ko` is unloaded.
+Stop the hosted system before the Mac reboots or the guest is started: nothing else ends it cleanly.
+
+**Sleep.** `run.sh` blocks sleep (`systemd-inhibit`, the lid included) until `xnu.ko` is unloaded. With `SLEEP=allow
+xnulinux start` (or `sudo SLEEP=allow bash run.sh`) the Mac may sleep while the hosted system runs: `fki.ko` stops all of
+XNU's CPUs before Linux freezes its processes, and after the resume XNU goes on, its clocks set as after a Mac's own sleep.
+This works in QEMU (`tools/qemu-smoke/run-xnu.sh ... suspend`) and has not been tried on a Mac, where a suspend with an
+earlier version running froze the machine on resume: save open work, and sync, before the first try. `journalctl -k`
+has `fki: the foreign kernel is stopped for the suspend` before the sleep and `linux64: awake again: the host slept N ms`
+after it. When XNU's CPUs do not all stop within 3 s, the suspend is refused, says so there, and everything goes on.
+macOS's programs are not told that there was a sleep, as they are on a Mac.
 
 ### In a KVM guest instead
 

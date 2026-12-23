@@ -22,6 +22,8 @@
 #              screen is that panel, from its boot on and at twice the density; 0: a plain rectangle of any mode
 #   BALLOON (auto on a boot with fki's reservation; off: the size is left to balloon_mb by hand) balloon.sh sizes the
 #              balloon so that the host and the hosted system keep alike headroom
+#   SLEEP (block; allow) allow: the Mac may be suspended while the hosted system runs, which is stopped before and goes on
+#              after the resume ("Sleep" in README.md: not tried on a Mac yet, save open work first)
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for fb2png.py and xnu-stream.py
 #   FB_MAX (3840x2400) the largest display mode xnu-vt --mode or fb_mode may ask for (a MacBook's panel: native@2)
 # The hosted system's memory, by what this boot's command line has (boot-once.sh):
@@ -51,6 +53,11 @@ case $NOTCH in
   0) SCREEN=(notched_panel=0) ;;
   [1-9]*x[1-9]*) SCREEN=(notched_panel="${NOTCH#*x}" fb_width="${NOTCH%x*}" fb_height="${NOTCH#*x}" fb_density=2) ;;
   *) echo "NOTCH=$NOTCH: 0 or the panel's mode, WIDTHxHEIGHT" >&2; exit 1 ;;
+esac
+case ${SLEEP:=block} in
+  block) SUSPEND=0 ;;
+  allow) SUSPEND=1 ;;
+  *) echo "SLEEP=$SLEEP: block or allow" >&2; exit 1 ;;
 esac
 echo "the hosted system's machine: $MODEL, $SOC_NAME, $PRODUCT_NAME, notch: $NOTCH"
 if [ -z "${CPU_LIST:-}" ]; then
@@ -184,7 +191,7 @@ for try in 1 2 3; do
   setsid nohup insmod "$XNU_KO" mode=3 cpus="$CPUS" ram_mb="$RAM_MB" ram_min_mb="${RAM_MIN_MB:-0}" image=xnu/kc.bin trustcache=xnu/trustcache-mac.bin \
     disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
     input_in="$H/run/input" fb_dump="$FB" fb_dump_ms="$FB_MS" fb_max_width="${FB_MAX%x*}" fb_max_height="${FB_MAX#*x}" keystore="$H/run/keystore.bin" bootargs="\"$BOOTARGS\"" \
-    serial="XN${ID:0:10}" ecid="0x${ID:10:12}" ecpus="$ECPUS" \
+    serial="XN${ID:0:10}" ecid="0x${ID:10:12}" ecpus="$ECPUS" suspend="$SUSPEND" \
     model="$MODEL" soc_name="\"$SOC_NAME\"" product_name="\"$PRODUCT_NAME\"" "${SCREEN[@]}" > "$H/run/insmod.log" 2>&1 < /dev/null &
   INSMOD=$!
   # its memory first: Linux moves out of the reservation what it has there, some seconds of work on a full machine
@@ -215,14 +222,16 @@ chmod a+r "$FB" 2>/dev/null || true
 if [ -x "$R/tools/hosted/xnu-vt/xnu-vt" ]; then
   setsid nohup "$R/tools/hosted/xnu-vt/xnu-vt" --serve "$H/run/frames" > "$H/run/frames.log" 2>&1 < /dev/null &
 else echo "no frames for view.sh: make -C $R/tools/hosted/xnu-vt, then sudo $R/tools/hosted/xnu-vt/xnu-vt --serve $H/run/frames" >&2; fi
-# No sleep while it runs: neither module takes the CPUs XNU is on through a suspend (README.md, "Start, look, stop"), and
-# the machine froze on resume. A block on logind's sleep (the lid and the menu's Suspend included) for as long as xnu.ko
-# is loaded; without logind the run goes on with a warning.
-if command -v systemd-inhibit > /dev/null; then
+# No sleep while it runs, unless SLEEP=allow: a block on logind's sleep (the lid and the menu's Suspend included) for as
+# long as xnu.ko is loaded. Without logind, or past it, fki.ko refuses the suspend itself (xnu.ko suspend=0): the block
+# spares the desktop a suspend that starts and comes back at once.
+if [ "$SLEEP" = allow ]; then
+  echo "sleep allowed while the hosted system runs: it stops for the sleep and goes on after it"
+elif command -v systemd-inhibit > /dev/null; then
   setsid nohup systemd-inhibit --what=sleep --mode=block --who=xnulinux --why="a hosted macOS is running" \
     bash -c 'while [ -d /sys/module/xnu ]; do sleep 5; done' > /dev/null 2>&1 < /dev/null &
   echo "sleep blocked while the hosted system runs (stop.sh first, then suspend)"
-else echo "no systemd-inhibit: do not suspend while the hosted system runs (the machine freezes on resume)" >&2; fi
+else echo "no systemd-inhibit: a suspend is tried and refused while the hosted system runs" >&2; fi
 # the balloon lends only into fki's reservation (with none the host answers that it cannot take memory back)
 if [ "${CARVE%%=*}" = reserve_mb ] && [ "${BALLOON:-auto}" != off ]; then
   setsid nohup bash "$H/balloon.sh" > "$H/run/balloon.log" 2>&1 < /dev/null &
