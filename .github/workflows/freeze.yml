@@ -1,0 +1,27 @@
+name: user-slice-freeze
+on: push
+jobs:
+  freeze:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - run: |
+          cat > in.sh <<'S'
+          rpm -q systemd
+          mkdir -p /m; dd if=/dev/zero of=/tmp/i bs=1M count=64 status=none; mkfs.ext4 -q /tmp/i; mount -o loop /tmp/i /m
+          state() { echo "$1: cgroup.freeze=$(cat /sys/fs/cgroup/user.slice/cgroup.freeze) $(grep frozen /sys/fs/cgroup/user.slice/cgroup.events)"; }
+          call() { busctl --timeout=8 call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager "$1" s user.slice 2>&1 | sed "s/^/  $1: /"; }
+          for slice in user.slice system.slice; do
+            echo "== the task that cannot be frozen is in $slice"
+            systemctl is-active -q desk.scope || { systemd-run --quiet --scope --unit=desk --slice=user.slice sleep 1000 & sleep 1; }
+            fsfreeze -f /m
+            systemd-run --quiet --scope --collect --slice=$slice touch /m/x & sleep 1
+            ps -o pid,stat,cgroup,args -C touch,sleep
+            T=$(date +%s); call FreezeUnit; echo "  freeze took $(($(date +%s) - T)) s"; state "after FreezeUnit"
+            call ThawUnit; sleep 1; state "after ThawUnit"
+            fsfreeze -u /m; echo 0 > /sys/fs/cgroup/user.slice/cgroup.freeze; sleep 2
+          done
+          S
+          printf 'FROM quay.io/centos/centos:stream10\nRUN dnf -y -q install systemd e2fsprogs util-linux procps-ng\nCOPY in.sh /in.sh\nCMD ["/sbin/init"]\n' > Containerfile
+          sudo podman build -q -t t . && sudo podman run -d --privileged --systemd=always --name t t
+          sleep 6; sudo podman exec t bash /in.sh
