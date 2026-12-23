@@ -9,8 +9,8 @@
 # XNU's memory is a carve-out, which Linux does not have; with linux it is pages Linux hands over (fki_mem_open), from a
 # zone of movable pages at EL1, and at EL2 without a word on Linux's command line about memory (and with KPTI). Some of them
 # Linux cannot move when XNU starts, and 256 MiB it keeps; XnuBalloon takes them later, all of them at EL1, and lends 256 MiB.
-# With suspend (a carve-out) Linux is suspended to idle twice while XNU runs, 4 s each, and XNU goes on after each, its
-# clocks right.
+# With suspend (Linux's pages, as run.sh starts it) Linux is suspended to idle twice while XNU runs, 4 s each, and XNU goes
+# on after each, its clocks right.
 # With crash (Linux's pages) XNU goes wrong in each of the ways xnu.ko's crash= has, once its user space is up: Linux gets
 # its CPUs and memory back each time, unloads xnu.ko and starts XNU again, at last for a run like the others.
 # Needs clang, ld64.lld (LD64 to name it), mkfs.hfsplus, sgdisk and cpio. The init program is built with $CC (default cc).
@@ -32,7 +32,7 @@ case $MEMORY in
   carve) linux_args=(mem=3G mem=3G); fki_args="carve_base=0x100000000 carve_mb=4096"; more=; launchd=(); init=() ;;
   linux) linux_args=(movablecore=75% kpti=1); fki_args=; more=" ram_min_mb=2048 balloon_mb=$BALLOON_MB"
        launchd=(-DSTAY); ends="parent reaped child; staying"; init=(-DBALLOON=$BALLOON_MB) ;;
-  suspend) linux_args=(mem=3G mem=3G); fki_args="carve_base=0x100000000 carve_mb=4096"; more=" suspend=1"
+  suspend) linux_args=(movablecore=75% kpti=1); fki_args=; more=" ram_min_mb=2048 suspend=1"
        launchd=(-DLINGER=60 -DSPIN); init=(-DSUSPEND=2) ;;
   crash) linux_args=(movablecore=75% movablecore=75%); fki_args=; more=" ram_min_mb=2048 hang_ms=5000"
          launchd=(-DLINGER=20 -DSPIN); init=("-DCRASH=$(printf '"%s",' "${CRASHES[@]}")") ;;
