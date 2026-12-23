@@ -8,7 +8,7 @@
 #                      first time). The kit: apple-kc-kit-16k.tar.gz (or that unpacked) in place of the release's.
 #                      On an image's Linux (bootc) it installs no package and compiles in a container (tools/bootc)
 #   xnulinux boot      the next boot, that one only, with the hosted system's memory set aside; `boot always`: every one;
-#                      `boot remove`: none (host/boot-once.sh: with GRUB, or with psboot)
+#                      `boot remove`: none (host/boot-once.sh: with GRUB or systemd-boot)
 #   xnulinux start     start it (host/run.sh: its variables too, as CPU_LIST=6,7 xnulinux start), stop: end it
 #   xnulinux view      its screen in a window (host/view.sh); vt: on a virtual terminal of its own (tools/hosted/xnu-vt)
 #   xnulinux status    what is there, for this kernel and the next boot's, and what is missing
@@ -159,8 +159,7 @@ status() {
 case ${1:-} in
   setup) shift; setup "$@" ;;
   status) status ;;
-  boot) shift; p=$(type -P psbootctl || true)	# (sudo's PATH may be another)
-    exec sudo ${p:+PSBOOTCTL="$p"} ${ARGS:+ARGS="$ARGS"} ${CMA_PERCENT:+CMA_PERCENT="$CMA_PERCENT"} bash "$D/host/boot-once.sh" "$@" ;;
+  boot) shift; exec sudo ${ARGS:+ARGS="$ARGS"} ${CMA_PERCENT:+CMA_PERCENT="$CMA_PERCENT"} bash "$D/host/boot-once.sh" "$@" ;;
   start)
     keep=CPU_LIST,CPUS,RAM_MB,RAM_MIN_MB,RESERVE_MB,BALLOON,BOOTARGS,DISK,GPU,MODEL,SOC_NAME,PRODUCT_NAME,NOTCH,FB_MS,FB_MAX
     exec sudo --preserve-env=$keep bash "$H/run.sh" ;;

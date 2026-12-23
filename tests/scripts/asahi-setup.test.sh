@@ -6,7 +6,7 @@
 . "$(dirname "$0")/lib.sh"
 [ "$(uname -s)" = Linux ] || { echo "skipped: a Linux host's scripts (GNU tar and df)"; exit 0; }
 sandbox_repo tools/asahi tools/dkms tools/bootc xnu-patches/include
-P=$T/repo; X=$P/tools/asahi/xnulinux; export XNUVM=$T/xnuvm DT=$T/dt CMDLINE=$T/cmdline OSTREE=$T/none VARMOD=$T/varmod LOADER_INFO=$T/loader-info; H=$XNUVM/host
+P=$T/repo; X=$P/tools/asahi/xnulinux; export XNUVM=$T/xnuvm DT=$T/dt CMDLINE=$T/cmdline OSTREE=$T/none VARMOD=$T/varmod EFIVARS=$T/efivars; H=$XNUVM/host
 mkdir -p "$DT" "$T/usr"; echo "root=x ro" > "$CMDLINE"; printf 'apple,j414s\0apple,t6020\0' > "$DT/compatible"
 echo 7.3.4+16k > "$T/kernel"; echo "7.3.4+16k 7.4.1+16k" > "$T/dkms-has"
 stub uname <<'EOF'
@@ -174,19 +174,16 @@ ARGS="mem=6G nokaslr" /bin/bash "$B" always > "$T/out" 2>&1; s=$?
 check 'mem= in place of cma=: no fki.ko at boot' eval '[ $s = 0 ] && [ ! -e "$UNIT" ]'
 rm "$ALWAYS"
 
-# ... on a bootc system, whose boot entries are bootc's
-echo "composefs=abc rw" > "$CMDLINE"; : > "$T/calls"; /bin/bash "$B" > "$T/out" 2>&1; s=$?
-check 'an image'"'"'s boot entries are left alone, and the arguments said' eval '[ $s != 0 ] && says "yourself: cma=23G@0x10180000000 nokaslr" && not called "^grub"'
-printf '\6\0\0\0' > "$LOADER_INFO"; printf 'psboot-stub 0.1' | sed 's/./&\x00/g' >> "$LOADER_INFO"
-boot() { : > "$T/calls"; /bin/bash "$B" "$@" > "$T/out" 2>&1; }
-boot; s=$?; check 'psboot without psbootctl: says so' eval '[ $s != 0 ] && says "PSBOOTCTL="'
-stub psbootctl <<< ':'
+# ... on a bootc system: tools/bootc/entries.sh's (bootc-entries.test.sh)
+echo 'echo "entries $*" >> "$T/calls"' > "$P/tools/bootc/entries.sh"; echo "composefs=abc rw" > "$CMDLINE"
 mkdir -p "$VARMOD/7.3.4+16k"; : > "$VARMOD/7.3.4+16k/fki.ko"
-boot; s=$?; check 'psboot: the next boot only' eval '[ $s = 0 ] && called "^psbootctl once cma=23G@0x10180000000 nokaslr$" && not called "^grub" && not called "^psbootctl config"'
+boot() { : > "$T/calls"; /bin/bash "$B" "$@" > "$T/out" 2>&1; }
+boot; s=$?; check 'a bootc system: its entries, wherever they are' eval '[ $s = 0 ] && called "^entries once cma=23G@0x10180000000 nokaslr$" && not called "^grub"'
 check '... fki.ko from /var/lib/xnulinux, once that is mounted and has one for the kernel' eval 'grep -q "^ExecStart=.*insmod $VARMOD/%v/fki.ko reserve_mb=23296$" "$UNIT" && grep -qx "RequiresMountsFor=$VARMOD" "$UNIT" && grep -qx "ConditionPathExists=$VARMOD/%v/fki.ko" "$UNIT" && not grep -q local-fs-pre "$UNIT"'
-boot always; check '... always: psboot'"'"'s own configuration' eval 'called "^psbootctl config set cma=23G@0x10180000000 nokaslr$" && [ -e "$ALWAYS" ]'
-CMA_PERCENT=50 boot always; check '... another size: in place of the one before' eval 'called "^psbootctl config unset cma nokaslr$" && called "^psbootctl config set cma=15G@"'
-boot remove; check '... and taken away again' eval 'called "^psbootctl once$" && called "^psbootctl config unset cma nokaslr$" && [ ! -e "$ALWAYS" ] && [ ! -e "$UNIT" ] && not called "^grub"'
+boot remove; check '... and taken away again' eval 'called "^entries remove$" && [ ! -e "$UNIT" ] && not called "^grub"'
+echo "root=x ro" > "$CMDLINE"; mkdir "$EFIVARS"; printf '\6\0\0\0\177\0\0\0\0\0\0\0' > "$EFIVARS/LoaderFeatures-x"
+boot always; check 'systemd-boot, on a system of packages: the same way' called '^entries always cma=23G@0x10180000000 nokaslr$'
+rm -r "$EFIVARS"; echo "composefs=abc rw" > "$CMDLINE"
 
 # ---- setup there: nothing is installed, and what compiles is a container
 mkdir -p "$T/etc/yum.repos.d"; export HOST_ETC=$T/etc HOME=$T/home; echo 'ID=centos VERSION_ID=10' > "$HOST_ETC/os-release"

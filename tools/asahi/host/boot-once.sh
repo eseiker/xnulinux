@@ -6,9 +6,8 @@
 #                         one, or after one that failed, is the usual one again
 #   boot-once.sh always   ARGS on every kernel's command line, the ones installed later included (grubby)
 #   boot-once.sh remove   both taken away
-# That is with GRUB. Where psboot is the boot loader, no boot entry is touched, which on a bootc system are bootc's: psboot
-# gives the arguments to the entry it boots, for the next boot (psbootctl once) or for each (psbootctl config, psboot/config
-# on the ESP), whatever image is installed later. PSBOOTCTL: psbootctl, where root's PATH does not have it.
+# That is a system of packages, with GRUB. On an image's (bootc) and with systemd-boot it is the same by way of
+# tools/bootc/entries.sh, which finds the boot entries where they are there.
 # Either way fki.ko is loaded early in a boot with ARGS and in no other (a systemd unit, xnulinux-fki.service), while the
 # area is still empty: it reserves the area but for 256 MiB, and lends it to Linux until the hosted system starts. That
 # is for an installed fki.ko (tools/dkms/install.sh, tools/bootc/install.sh); one built by hand is loaded by run.sh.
@@ -26,18 +25,12 @@
 set -euo pipefail
 E=${ENTRIES:-/boot/loader/entries}; IOMEM=${IOMEM:-/proc/iomem}; ALWAYS=${ALWAYS:-/etc/xnulinux-boot-args}	# (other files: tests/scripts)
 UNIT=${UNIT:-/etc/systemd/system/xnulinux-fki.service}; NM=${NM:-/etc/NetworkManager/conf.d}
-LOADER_INFO=${LOADER_INFO:-/sys/firmware/efi/efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f}
 [ "$(id -u)" = 0 ] || { echo "as root: sudo bash $0" >&2; exit 1; }
 H=$(cd "$(dirname "$0")" && pwd)
 S=$(dirname "$(readlink -f "$0")"); . "$S/modules.sh"; . "$S/../../bootc/container.sh"
 
-case $(tr -d '\0' 2>/dev/null < "$LOADER_INFO") in *psboot*) PSBOOT=1 ;; *) PSBOOT= ;; esac	# (UTF-16; no such file: another boot loader)
-psbootctl() {
-  local p=${PSBOOTCTL:-}; [ -n "$p" ] || p=$(type -P psbootctl) ||
-    { echo "psboot starts this Mac, and psbootctl is not in root's PATH: PSBOOTCTL=/path/to/psbootctl (it is in psboot's releases)" >&2; return 1; }
-  "$p" "$@"
-}
-keys() { tr ' ' '\n' < "$ALWAYS" | cut -d= -f1; }	# of the arguments `always` wrote
+elsewhere() { image_host || one_shot_loader; }	# not grub2-editenv's and /boot/loader/entries
+entries() { bash "$S/../../bootc/entries.sh" "$@"; }
 
 cma_args() {
   python3 - "$IOMEM" "${CMA_PERCENT:-75}" <<'PY'
@@ -95,9 +88,7 @@ EOF
 case ${1:-} in
   ""|always|args) ARGS=${ARGS:-$(cma_args)} ;;
   remove)
-    if [ -n "$PSBOOT" ]; then
-      psbootctl once	# (without words: none)
-      if [ -e "$ALWAYS" ]; then psbootctl config unset $(keys); rm -f "$ALWAYS"; fi
+    if elsewhere; then entries remove
     else
       rm -f "$E"/*-xnulinux.conf; grub2-editenv - unset next_entry
       # what `always` wrote, as it wrote it
@@ -111,18 +102,10 @@ case ${1:-} in
 esac
 if [ "${1:-}" = args ]; then echo "$ARGS"; exit 0; fi
 
-if [ -n "$PSBOOT" ]; then
-  if [ "${1:-}" = always ]; then
-    [ ! -e "$ALWAYS" ] || psbootctl config unset $(keys)
-    psbootctl config set $ARGS; echo "$ARGS" > "$ALWAYS"; fki_at_boot
-    echo "every boot has $ARGS (boot-once.sh remove: without again). Reboot, then: sudo bash $H/run.sh"
-  else
-    psbootctl once $ARGS; fki_at_boot
-    echo "the next boot has $ARGS, once. Reboot, then: sudo bash $H/run.sh"
-  fi
-  exit 0
+if elsewhere; then
+  entries "${1:-once}" "$ARGS"; fki_at_boot
+  echo "Reboot, then: sudo bash $H/run.sh (boot-once.sh remove: as before)"; exit 0
 fi
-! image_host || { echo "the boot entries here are an image's, and psboot is not the boot loader, the one this knows for that: give the kernel these arguments yourself: $ARGS" >&2; exit 1; }
 
 if [ "${1:-}" = always ]; then
   [ ! -e "$ALWAYS" ] || grubby --update-kernel=ALL --remove-args="$(cat "$ALWAYS")"

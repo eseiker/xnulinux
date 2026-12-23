@@ -57,10 +57,15 @@ installed there:
   before `setup` or `install.sh`.
 - The image has to have podman, python3 and the libraries the GPU bridge and `xnu-vt` load (`setup` names those that are
   missing), and for `xnulinux view` python3-gobject and gtk4. The command is in `~/.local/bin` where `/usr/local` is read-only.
-- `xnulinux boot` needs [psboot](https://github.com/psboot-dev/psboot) as the boot loader there. bootc's boot entries
-  stay as they are: psboot adds the arguments to the entry it boots, for the next boot (`psbootctl once`) or for every one
-  (`boot always`: `psbootctl config set`, in `psboot/config` on the ESP), whatever deployment that is. With another boot
-  loader it says the arguments, to be added by hand.
+- `xnulinux boot` adds the arguments with grubby, which the image has to have, to the entries where they are
+  (`tools/bootc/entries.sh`): `/boot`, `/sysroot/boot`, or an EFI system partition that nothing mounted. `boot always` writes
+  them into every entry, and an update of the image keeps them, since bootc copies the booted entry's options. `boot` makes
+  one more entry for the next boot, by systemd-boot's one-shot entry (`bootctl`, and boot loaders compatible with it) or
+  GRUB's `next_entry`, and a systemd unit removes it at that boot. bootupd's own `grub.cfg` does not read `next_entry`: there
+  the entry is to be picked in GRUB's menu. While an update waits for the reboot, `boot` asks for that reboot first.
+- A unified kernel image has its arguments inside: `xnulinux boot` says which they are, and they have to go into the image.
+
+The same is used on a system of packages with systemd-boot.
 
 This has run in CI only (`.github/workflows/bootc.yml`: real containers and kernels, a stand-in for the host).
 
@@ -122,8 +127,8 @@ The scripts of `host/` are linked into it, and find the rest by where they are:
 The hosted system's memory is one piece of RAM that Linux gives up, and which piece decides whether the Mac's GPU is
 there. `sudo bash ~/xnuvm/host/boot-once.sh` adds a boot entry beside the default one and makes it the next boot,
 once; `boot-once.sh always` puts the same arguments on every kernel, the ones installed later too; `boot-once.sh remove`
-takes both away. A reboot without it is the usual Fedora. With psboot in place of GRUB it uses `psbootctl` ("On a system
-whose /usr is an image's" above). With an installed `fki.ko` (`tools/dkms/install.sh`, `tools/bootc/install.sh`) it also makes a
+takes both away. A reboot without it is the usual Fedora. On a bootc system and with systemd-boot it does the same another
+way ("On a system whose /usr is an image's" above). With an installed `fki.ko` (`tools/dkms/install.sh`, `tools/bootc/install.sh`) it also makes a
 systemd unit, `xnulinux-fki.service`, which loads `fki.ko` early in a boot with these arguments and in no other.
 
 | the boot's command line | the hosted system gets | the Mac's GPU in Fedora |

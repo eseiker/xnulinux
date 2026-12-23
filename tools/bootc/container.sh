@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Sourced: a compiler for a Linux whose /usr is an image's (bootc, on composefs or ostree), which takes no packages.
 #   image_host                   whether this Linux is one
+#   one_shot_loader              whether its boot loader takes an entry for one boot as systemd-boot does
 #   in_container [PODMAN OPTION...] -- PACKAGES COMMAND
 #                                COMMAND (bash) in a container of this Linux's own distribution and release, thrown away
 #                                after it, with PACKAGES (a list in one word) installed there from the distribution's
 #                                repositories and this Linux's. BUILD_IMAGE: another image than the one its os-release says
-CMDLINE=${CMDLINE:-/proc/cmdline} OSTREE=${OSTREE:-/run/ostree-booted} HOST_ETC=${HOST_ETC:-/etc}	# (others: tests, CI)
+CMDLINE=${CMDLINE:-/proc/cmdline} OSTREE=${OSTREE:-/run/ostree-booted} HOST_ETC=${HOST_ETC:-/etc} EFIVARS=${EFIVARS:-/sys/firmware/efi/efivars}	# (others: tests, CI)
 image_host() { [ -e "$OSTREE" ] || grep -qE '(^| )composefs(\.digest)?=' "$CMDLINE"; }
+one_shot_loader() {	# (LoaderFeatures, after four bytes of the variable's attributes: bit 3)
+  local f; f=$(ls "$EFIVARS"/LoaderFeatures-* 2>/dev/null) && [ $(( $(od -An -tu1 -j4 -N1 "$f") & 8 )) != 0 ]
+}
 
 build_image() {
   if [ -n "${BUILD_IMAGE:-}" ]; then echo "$BUILD_IMAGE"; return; fi
