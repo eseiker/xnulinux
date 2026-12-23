@@ -165,12 +165,15 @@ static void command(const char *text)
     } else if (sscanf(text, "move %lf", &p) == 1 && swiping) {
         progress = p;
         post(phaseChanged, 0);
-    } else if (!strcmp(text, "cancel") && swiping) {
-        swiping = NO;
-        post(phaseCancelled, 0);
     } else if (sscanf(text, "end %d %lf", &target, &v) == 2 && swiping) {
         swiping = NO;
-        post(phaseEnded, v);
+        // the Dock goes on the way the last move went, however short and however slow: so one more the right way, or,
+        // to stay, no end but a cancel
+        if (target) {
+            progress += target * 0.01;
+            post(phaseChanged, 0);
+        }
+        post(target ? phaseEnded : phaseCancelled, target ? v : 0);
     } else
         fprintf(stderr, "xnu-spaces: not understood: %s\n", text);
 }
