@@ -21,7 +21,7 @@
 #   BALLOON (auto; off: the hosted system starts with all of RAM_MB, and balloon_mb is left to be set by hand) balloon.sh sizes
 #              the balloon so that the host and the hosted system keep alike headroom
 #   SLEEP (block; allow) allow: the Mac may be suspended while the hosted system runs, which is stopped before and goes on
-#              after the resume ("Sleep" in README.md: not tried on a Mac yet, save open work first)
+#              after the resume ("Sleep" in README.md: not seen to work on a Mac yet, save open work first). Not with DISK on USB
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for fb2png.py and xnu-stream.py
 #   FB_MAX (3840x2400) the largest display mode xnu-vt --mode or fb_mode may ask for (a MacBook's panel: native@2)
 # The hosted system's memory is Linux's, on any boot. Best is one with movablecore=75% (boot-once.sh), where Linux can move
@@ -55,6 +55,12 @@ case ${SLEEP:=block} in
   allow) SUSPEND=1 ;;
   *) echo "SLEEP=$SLEEP: block or allow" >&2; exit 1 ;;
 esac
+# a USB drive may not outlast a sleep under Asahi: it comes back as a new one, and what was open on it stays lost
+. "$(dirname "$(readlink -f "$0")")/disk.sh"
+if [ "$SLEEP" = allow ] && on_usb "$DISK"; then
+  echo "SLEEP=allow with $DISK on a USB drive: the hosted system can lose its disk in a sleep. Copy it to the Mac's own drive (DISK= says where it is), or start without SLEEP=allow" >&2
+  exit 1
+fi
 echo "the hosted system's machine: $MODEL, $SOC_NAME, $PRODUCT_NAME, notch: $NOTCH"
 if [ -z "${CPU_LIST:-}" ]; then
   CPU_LIST=$(for d in /sys/devices/system/cpu/cpu[0-9]*; do

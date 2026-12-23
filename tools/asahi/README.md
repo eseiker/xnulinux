@@ -279,11 +279,13 @@ Stop the hosted system before the Mac reboots or the guest is started: nothing e
 **Sleep.** `run.sh` blocks sleep (`systemd-inhibit`, the lid included) until `xnu.ko` is unloaded. With `SLEEP=allow
 xnulinux start` (or `sudo SLEEP=allow bash run.sh`) the Mac may sleep while the hosted system runs: `fki.ko` stops all of
 XNU's CPUs before Linux freezes its processes, and after the resume XNU goes on, its clocks set as after a Mac's own sleep.
-This works in QEMU (`tools/qemu-smoke/run-xnu.sh ... suspend`) and has not been tried on a Mac, where a suspend with an
-earlier version running froze the machine on resume: save open work, and sync, before the first try. `journalctl -k`
-has `fki: the foreign kernel is stopped for the suspend` before the sleep and `linux64: awake again: the host slept N ms`
-after it. When XNU's CPUs do not all stop within 3 s, the suspend is refused, says so there, and everything goes on.
-macOS's programs are not told that there was a sleep, as they are on a Mac.
+This works in QEMU (`tools/qemu-smoke/run-xnu.sh ... suspend`) and has not been seen to work on a Mac yet, where a suspend
+with an earlier version running froze the machine on resume: save open work, and sync, before the first try. `mac.img` has
+to be on the Mac's own drive: a USB drive may not outlast a sleep under Asahi. It then comes back as a new one, and every
+read and write of the hosted system's fails from there on, so `run.sh` refuses `SLEEP=allow` with the disk on USB.
+`journalctl -k` has `fki: the foreign kernel is stopped for the suspend` before the sleep and `linux64: awake again: the
+host slept N ms` after it. When XNU's CPUs do not all stop within 3 s, the suspend is refused, says so there, and
+everything goes on. macOS's programs are not told that there was a sleep, as they are on a Mac.
 
 ### In a KVM guest instead
 
