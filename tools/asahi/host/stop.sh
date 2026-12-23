@@ -15,7 +15,9 @@ if [ -d /sys/module/xnu ]; then
   rmmod xnu || { echo "xnu.ko is still loaded" >&2; exit 1; }
 fi
 pkill -x xnudrmd 2>/dev/null || true; sleep 1
-if [ -d /sys/module/fki ]; then rmmod fki || { echo "fki.ko is still loaded" >&2; exit 1; }; fi
+# (a program that still shows a frame of the hosted system's, view.sh's say, has that memory from fki.ko: Linux has it back
+# when the program ends. Until then fki.ko cannot go, and the next start takes it as it is)
+if [ -d /sys/module/fki ] && ! rmmod fki; then echo "fki.ko stays loaded: a program still has a part of the hosted system's memory (an open view of its screen?)"; fi
 if [ -e "$H/run/firmware-path.was" ]; then
   tr -d '\n' < "$H/run/firmware-path.was" > /sys/module/firmware_class/parameters/path && rm -f "$H/run/firmware-path.was"
 fi
