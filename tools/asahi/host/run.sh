@@ -20,8 +20,9 @@
 #              screen is that panel, from its boot on and at twice the density; 0: a plain rectangle of any mode
 #   BALLOON (auto; off: the hosted system starts with all of RAM_MB, and balloon_mb is left to be set by hand) balloon.sh sizes
 #              the balloon so that the host and the hosted system keep alike headroom
-#   SLEEP (block; allow) allow: the Mac may be suspended while the hosted system runs, which is stopped before and goes on
-#              after the resume ("Sleep" in README.md: not seen to work on a Mac yet, save open work first). Not with DISK on USB
+#   SLEEP (block; allow, force) allow: the Mac may be suspended while the hosted system runs, which is stopped before and goes on
+#              after the resume ("Sleep" in README.md: not seen to work on a Mac yet, save open work first). Not with DISK on USB,
+#              unless force: the hosted system can lose its disk in the sleep, with what it had not written yet
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for fb2png.py and xnu-stream.py
 #   FB_MAX (3840x2400) the largest display mode xnu-vt --mode or fb_mode may ask for (a MacBook's panel: native@2)
 # The hosted system's memory is Linux's, on any boot. Best is one with movablecore=75% (boot-once.sh), where Linux can move
@@ -52,13 +53,13 @@ case $NOTCH in
 esac
 case ${SLEEP:=block} in
   block) SUSPEND=0 ;;
-  allow) SUSPEND=1 ;;
-  *) echo "SLEEP=$SLEEP: block or allow" >&2; exit 1 ;;
+  allow | force) SUSPEND=1 ;;
+  *) echo "SLEEP=$SLEEP: block, allow or force" >&2; exit 1 ;;
 esac
 # a USB drive may not outlast a sleep under Asahi: it comes back as a new one, and what was open on it stays lost
 . "$(dirname "$(readlink -f "$0")")/disk.sh"
 if [ "$SLEEP" = allow ] && on_usb "$DISK"; then
-  echo "SLEEP=allow with $DISK on a USB drive: the hosted system can lose its disk in a sleep. Copy it to the Mac's own drive (DISK= says where it is), or start without SLEEP=allow" >&2
+  echo "SLEEP=allow with $DISK on a USB drive: the hosted system can lose its disk in a sleep. Copy it to the Mac's own drive (DISK= says where it is), start without SLEEP=allow, or try it all the same with SLEEP=force" >&2
   exit 1
 fi
 echo "the hosted system's machine: $MODEL, $SOC_NAME, $PRODUCT_NAME, notch: $NOTCH"
@@ -219,10 +220,10 @@ chmod a+r "$FB" 2>/dev/null || true
 if [ -x "$R/tools/hosted/xnu-vt/xnu-vt" ]; then
   setsid nohup "$R/tools/hosted/xnu-vt/xnu-vt" --serve "$H/run/frames" > "$H/run/frames.log" 2>&1 < /dev/null &
 else echo "no frames for view.sh: make -C $R/tools/hosted/xnu-vt, then sudo $R/tools/hosted/xnu-vt/xnu-vt --serve $H/run/frames" >&2; fi
-# No sleep while it runs, unless SLEEP=allow: a block on logind's sleep (the lid and the menu's Suspend included) for as
+# No sleep while it runs, unless SLEEP allows it: a block on logind's sleep (the lid and the menu's Suspend included) for as
 # long as xnu.ko is loaded. Without logind, or past it, fki.ko refuses the suspend itself (xnu.ko suspend=0): the block
 # spares the desktop a suspend that starts and comes back at once.
-if [ "$SLEEP" = allow ]; then
+if [ $SUSPEND = 1 ]; then
   echo "sleep allowed while the hosted system runs: it stops for the sleep and goes on after it"
 elif command -v systemd-inhibit > /dev/null; then
   setsid nohup systemd-inhibit --what=sleep --mode=block --who=xnulinux --why="a hosted macOS is running" \
