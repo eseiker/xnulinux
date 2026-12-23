@@ -5,6 +5,7 @@
 #                                and xnu-vt), view (tools/hosted/xnu-view.py)
 #   headers FAMILY KERNEL        the package with the kernel's headers, and the one that brings the next kernel's
 #   need FAMILY PACKAGE...       those that are not here installed
+#   mac                          whether this is a Mac (under Asahi)
 #   image_host                   whether /usr is an image's (bootc, on composefs or ostree), which takes no packages
 #   one_shot_loader              whether the boot loader takes an entry for one boot as systemd-boot does
 #   in_container [OPTION...] -- SETS KERNEL COMMAND
@@ -13,8 +14,9 @@
 #                                distribution's repositories and this Linux's. OPTIONs are podman's or docker's: podman is
 #                                taken where it is there, else docker. What COMMAND makes is the caller's own either way.
 #                                BUILD_IMAGE: another image than the one its os-release says
-CMDLINE=${CMDLINE:-/proc/cmdline} OSTREE=${OSTREE:-/run/ostree-booted} HOST_ETC=${HOST_ETC:-/etc} EFIVARS=${EFIVARS:-/sys/firmware/efi/efivars}	# (others: tests, CI)
+CMDLINE=${CMDLINE:-/proc/cmdline} OSTREE=${OSTREE:-/run/ostree-booted} HOST_ETC=${HOST_ETC:-/etc} EFIVARS=${EFIVARS:-/sys/firmware/efi/efivars} DT=${DT:-/proc/device-tree}	# (others: tests, CI)
 DISTRO_SH=$(readlink -f "${BASH_SOURCE[0]}")
+mac() { grep -qsa apple, "$DT/compatible"; }
 image_host() { [ -e "$OSTREE" ] || grep -qE '(^| )composefs(\.digest)?=' "$CMDLINE"; }
 one_shot_loader() {	# (LoaderFeatures, after four bytes of the variable's attributes: bit 3)
   local f; f=$(ls "$EFIVARS"/LoaderFeatures-* 2>/dev/null) && [ $(( $(od -An -tu1 -j4 -N1 "$f") & 8 )) != 0 ]

@@ -1,9 +1,10 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# tools/asahi/host/disk.sh over a stand-in findmnt and lsblk: a disk image on a USB drive is told from one that is not.
+# tools/asahi/host/disk.sh over a stand-in findmnt and lsblk: a disk image on a USB drive is told from one that is not,
+# and a boot that resets the USB controllers after a sleep from one that does not.
 . "$(dirname "$0")/lib.sh"
 sandbox_repo tools/asahi/host/disk.sh
-. "$T/repo/tools/asahi/host/disk.sh"
+QUIRKS=$T/quirks; . "$T/repo/tools/asahi/host/disk.sh"
 stub findmnt <<'EOF'
 cat "$T/source"
 EOF
@@ -27,4 +28,8 @@ check 'not the internal drive' eval '! on_usb "$image"'
 echo tmpfs > "$T/source"; printf 'usb\n' > "$T/trans"; : > "$T/calls"
 check 'not a filesystem without a device' eval '! on_usb "$image"'
 check '... and lsblk is not asked about it' eval '! called "^lsblk"'
+
+echo 0 > "$QUIRKS"; check 'a boot without the argument' eval '! usb_reset_resume'
+echo 128 > "$QUIRKS"; check 'one with it' usb_reset_resume
+echo 127 > "$QUIRKS"; check 'one with other quirks only' eval '! usb_reset_resume'
 finish

@@ -9,8 +9,8 @@
 #                      place of the release's.
 #                      On an image's Linux (bootc) it installs no package and compiles in a container (podman or docker)
 #   xnulinux boot      the next boot, that one only, with most of the memory where the hosted system can have it, however
-#                      long Linux has run (movablecore=75%; it starts without that too); `boot always`: every one;
-#                      `boot remove`: none (tools/asahi/host/boot-once.sh: with GRUB or systemd-boot)
+#                      long Linux has run (movablecore=75%; it starts without that too), and on a Mac with USB drives that
+#                      outlast a sleep; `boot always`: every one; `boot remove`: none (tools/asahi/host/boot-once.sh: with GRUB or systemd-boot)
 #   xnulinux start     start it (tools/asahi/host/run.sh: its variables too, as CPU_LIST=6,7 xnulinux start), stop: end it
 #   xnulinux view      its screen in a window (tools/asahi/host/view.sh); vt: on a virtual terminal of its own (tools/hosted/xnu-vt)
 #   xnulinux status    what is there, for this kernel and the next boot's, and what is missing
@@ -19,15 +19,13 @@ set -euo pipefail
 R=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd); D=$R/tools/asahi
 V=${XNUVM:-$HOME/xnuvm}; H=$V/host
 RELEASES=https://github.com/${XNULINUX_REPO:-AFK-surf/xnulinux}/releases/latest/download
-DT=${DT:-/proc/device-tree} CPUINFO=${CPUINFO:-/proc/cpuinfo} MODULES=${MODULES:-/lib/modules}	# (others: tests/scripts)
+CPUINFO=${CPUINFO:-/proc/cpuinfo} MODULES=${MODULES:-/lib/modules}	# (others: tests/scripts)
 . "$D/host/modules.sh"; . "$R/tools/setup/distro.sh"
 PAGE=$(getconf PAGESIZE); KIT=apple-kc-kit; [ "$PAGE" != 16384 ] || KIT=apple-kc-kit-16k
 die() { echo "xnulinux: $*" >&2; exit 1; }
 step() { printf '\n== %s\n' "$*"; }
 json() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))' "$1" "$2"; }
 abi() { awk '$2 == "LINUX64_ABI_VERSION" { print $3 }' "$R/xnu-patches/include/linux64_abi.h"; }
-
-mac() { grep -qsa apple, "$DT/compatible"; }
 
 check_host() {
   local f sb

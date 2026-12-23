@@ -130,7 +130,8 @@ remove` takes both away. On a bootc system and with systemd-boot it does the sam
   only `fki.ko` cannot be unloaded meanwhile (`stop.sh` says so).
 
 What is outside `movablecore=` is all there is for Linux's kernel, its drivers and the GPU's buffers:
-`ARGS=movablecore=60% xnulinux boot` where a quarter is too little. A `cma=` area, as an earlier version of these scripts
+`ARGS=movablecore=60% xnulinux boot` where a quarter is too little. (A Mac gets `xhci_hcd.quirks=0x80` with either, for USB
+drives over a sleep: "Sleep" below.) A `cma=` area, as an earlier version of these scripts
 used, is no memory the hosted system can have: `boot-once.sh remove` takes it away again, and `always` puts the new argument in
 its place.
 
@@ -281,10 +282,11 @@ Stop the hosted system before the Mac reboots or the guest is started: nothing e
 **Sleep.** `run.sh` blocks sleep (`systemd-inhibit`, the lid included) until `xnu.ko` is unloaded. With `SLEEP=allow
 xnulinux start` (or `sudo SLEEP=allow bash run.sh`) the Mac may sleep while the hosted system runs: `fki.ko` stops all of
 XNU's CPUs before Linux freezes its processes, and after the resume XNU goes on, its clocks set as after a Mac's own sleep.
-This works in QEMU (`tools/qemu-smoke/run-xnu.sh ... suspend`) and has not been seen to work on a Mac yet, where a suspend
-with an earlier version running froze the machine on resume: save open work, and sync, before the first try. `mac.img` has
-to be on the Mac's own drive: a USB drive may not outlast a sleep under Asahi. It then comes back as a new one, and every
-read and write of the hosted system's fails from there on, so `run.sh` refuses `SLEEP=allow` with the disk on USB
+This works in QEMU (`tools/qemu-smoke/run-xnu.sh ... suspend`), and on a MacBook Pro (M2 Pro) XNU has gone on after a
+resume; it is new there all the same: save open work, and sync, before the first try. With `mac.img` on a USB drive it
+takes a boot with `xhci_hcd.quirks=0x80`, which `xnulinux boot` gives a Mac beside `movablecore=`: Linux then resets the USB
+controllers after a sleep. Without that the link of a USB 3 drive does not wake there, the drive comes back as a new one, and
+every read and write of the hosted system's fails from there on, so `run.sh` refuses `SLEEP=allow` with the disk on USB
 (`SLEEP=force` tries it all the same).
 `journalctl -k` has `fki: the foreign kernel is stopped for the suspend` before the sleep and `linux64: awake again: the
 host slept N ms` after it. When XNU's CPUs do not all stop within 3 s, the suspend is refused, says so there, and

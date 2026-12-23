@@ -127,9 +127,10 @@ EOF
 
 # ---- boot-once.sh
 B=$P/tools/asahi/host/boot-once.sh; export ENTRIES=$T/entries ALWAYS=$T/always UNIT=$T/xnulinux-fki.service NM=$T/nm; mkdir "$ENTRIES" "$NM"
-stub systemctl <<< ':'
-/bin/bash "$B" args > "$T/out" 2>&1; check 'what a boot gets: a share of the memory, on every machine' [ "$(cat "$T/out")" = movablecore=75% ]
-ARGS=movablecore=60% /bin/bash "$B" args > "$T/out" 2>&1; check '... ARGS= in its place' [ "$(cat "$T/out")" = movablecore=60% ]
+stub systemctl <<< ':'; MAC='movablecore=75% xhci_hcd.quirks=0x80'
+/bin/bash "$B" args > "$T/out" 2>&1; check 'what a boot gets: a share of the memory, and on a Mac USB drives that outlast a sleep' [ "$(cat "$T/out")" = "$MAC" ]
+ARGS=movablecore=60% /bin/bash "$B" args > "$T/out" 2>&1; check '... ARGS= in place of the share' [ "$(cat "$T/out")" = "movablecore=60% xhci_hcd.quirks=0x80" ]
+ARGS="movablecore=60% xhci_hcd.quirks=0" /bin/bash "$B" args > "$T/out" 2>&1; check '... and of the other' [ "$(cat "$T/out")" = "movablecore=60% xhci_hcd.quirks=0" ]
 stub grub2-editenv <<'EOF'
 [ "$2" != list ] || echo saved_entry=id-7.4.1+16k
 EOF
@@ -137,22 +138,22 @@ stub grubby <<< ':'
 printf 'title CentOS\nversion 7.4.1+16k\nlinux /vmlinuz\noptions root=x ro\n' > "$ENTRIES/id-7.4.1+16k.conf"; : > "$ENTRIES/id-7.3.4+16k-xnulinux.conf"
 echo 'ExecStart=/usr/sbin/modprobe fki reserve_mb=23296' > "$UNIT"; : > "$NM/xnulinux.conf"	# (an earlier version's)
 echo 7.3.4+16k > "$T/kernel"; : > "$T/calls"; /bin/bash "$B" > "$T/out" 2>&1; s=$?
-check 'the entry for an updated kernel, not booted yet, whose modules DKMS has' eval '[ $s = 0 ] && grep -qx "options root=x ro movablecore=75%" "$ENTRIES/id-7.4.1+16k-xnulinux.conf" && called "^grub2-editenv - set next_entry=id-7.4.1.16k-xnulinux"'
+check 'the entry for an updated kernel, not booted yet, whose modules DKMS has' eval '[ $s = 0 ] && grep -qx "options root=x ro $MAC" "$ENTRIES/id-7.4.1+16k-xnulinux.conf" && called "^grub2-editenv - set next_entry=id-7.4.1.16k-xnulinux"'
 check '... in place of the earlier kernel'"'"'s, the default one untouched' eval '[ ! -e "$ENTRIES/id-7.3.4+16k-xnulinux.conf" ] && grep -qx "options root=x ro" "$ENTRIES/id-7.4.1+16k.conf"'
 echo 7.3.4+16k > "$T/dkms-has"; /bin/bash "$B" > "$T/out" 2>&1; s=$?
 check '... one without modules: refused' eval '[ $s != 0 ] && says "has no fki.ko"'
 /bin/bash "$B" always > "$T/out" 2>&1
-check 'always: every kernel' called '^grubby --update-kernel=ALL --args=movablecore=75%'
+check 'always: every kernel' called '^grubby --update-kernel=ALL --args='"$MAC"
 /bin/bash "$B" remove > "$T/out" 2>&1
-check '... and taken away again' eval 'called "^grubby --update-kernel=ALL --remove-args=movablecore=75%" && [ ! -e "$ALWAYS" ] && [ "$(ls "$ENTRIES")" = id-7.4.1+16k.conf ]'
+check '... and taken away again' eval 'called "^grubby --update-kernel=ALL --remove-args=$MAC" && [ ! -e "$ALWAYS" ] && [ "$(ls "$ENTRIES")" = id-7.4.1+16k.conf ]'
 check '... what an earlier version loaded fki.ko with at boot: gone' eval 'called "^systemctl disable -q xnulinux-fki.service" && [ ! -e "$UNIT" ] && [ ! -e "$NM/xnulinux.conf" ]'
 # ... on a bootc system: tools/setup/entries.sh's (boot-entries.test.sh)
 echo 'echo "entries $*" >> "$T/calls"' > "$P/tools/setup/entries.sh"; echo "composefs=abc rw" > "$CMDLINE"
 boot() { : > "$T/calls"; /bin/bash "$B" "$@" > "$T/out" 2>&1; }
-boot; s=$?; check 'a bootc system: its entries, wherever they are' eval '[ $s = 0 ] && called "^entries once movablecore=75%$" && not called "^grub"'
+boot; s=$?; check 'a bootc system: its entries, wherever they are' eval '[ $s = 0 ] && called "^entries once $MAC$" && not called "^grub"'
 boot remove; check '... and taken away again' eval 'called "^entries remove$" && not called "^grub"'
 echo "root=x ro" > "$CMDLINE"; mkdir "$EFIVARS"; printf '\6\0\0\0\177\0\0\0\0\0\0\0' > "$EFIVARS/LoaderFeatures-x"
-boot always; check 'systemd-boot, on a system of packages: the same way' called '^entries always movablecore=75%$'
+boot always; check 'systemd-boot, on a system of packages: the same way' called "^entries always $MAC$"
 rm -r "$EFIVARS"; echo "composefs=abc rw" > "$CMDLINE"
 
 # ... on a machine that is no Mac

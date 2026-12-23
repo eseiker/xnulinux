@@ -13,11 +13,14 @@
 # tools/setup/grub.sh. With another boot loader this says what to add to its kernel command line.
 #   boot-once.sh args     what ARGS are for this machine, and nothing else
 #
-# ARGS (movablecore=75%, the same on every machine): that share of the memory is only for pages Linux can move, processes'
+# ARGS (movablecore=75%): that share of the memory is only for pages Linux can move, processes'
 # memory and the page cache, and Linux uses all of it for them while no hosted system runs. The kernel's own memory, the
 # drivers' and the GPU's buffers have the rest: ARGS=movablecore=60% on a machine where that is too little. (mem=6G instead
 # takes the memory above 6 GiB away from Linux, for a carve-out: run.sh. It takes the pages at the top of RAM the Mac's GPU
 # driver needs with it, "ttb at 0x103fff78000 is not mapped", no render node.)
+# A Mac gets xhci_hcd.quirks=0x80 beside them (another xhci_hcd.quirks= in ARGS: that one), XHCI_RESET_ON_RESUME: its USB
+# controllers are reset after a sleep. The link of a USB 3 drive does not wake there otherwise (it stays in U3), and Linux
+# takes the drive for a new one: what was open on it is lost.
 set -euo pipefail
 E=${ENTRIES:-/boot/loader/entries}; ALWAYS=${ALWAYS:-/etc/xnulinux-boot-args}	# (other files: tests/scripts)
 UNIT=${UNIT:-/etc/systemd/system/xnulinux-fki.service}; NM=${NM:-/etc/NetworkManager/conf.d}
@@ -38,7 +41,9 @@ old_unit() {
 }
 
 case ${1:-} in
-  ""|always|args) ARGS=${ARGS:-movablecore=75%} ;;
+  ""|always|args)
+    ARGS=${ARGS:-movablecore=75%}
+    if mac && [[ " $ARGS" != *" xhci_hcd.quirks="* ]]; then ARGS+=" xhci_hcd.quirks=0x80"; fi ;;
   remove)
     if elsewhere; then entries remove
     elif ! bls && menu; then grub remove

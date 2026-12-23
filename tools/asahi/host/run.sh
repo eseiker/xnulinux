@@ -21,8 +21,9 @@
 #   BALLOON (auto; off: the hosted system starts with all of RAM_MB, and balloon_mb is left to be set by hand) balloon.sh sizes
 #              the balloon so that the host and the hosted system keep alike headroom
 #   SLEEP (block; allow, force) allow: the Mac may be suspended while the hosted system runs, which is stopped before and goes on
-#              after the resume ("Sleep" in README.md: not seen to work on a Mac yet, save open work first). Not with DISK on USB,
-#              unless force: the hosted system can lose its disk in the sleep, with what it had not written yet
+#              after the resume ("Sleep" in README.md: new, save open work first). With DISK on USB only on a boot that resets the
+#              USB controllers after a sleep (boot-once.sh: on a Mac), unless force: else the hosted system can lose its disk in
+#              the sleep, with what it had not written yet
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for fb2png.py and xnu-stream.py
 #   FB_MAX (3840x2400) the largest display mode xnu-vt --mode or fb_mode may ask for (a MacBook's panel: native@2)
 # The hosted system's memory is Linux's, on any boot. Best is one with movablecore=75% (boot-once.sh), where Linux can move
@@ -56,10 +57,10 @@ case ${SLEEP:=block} in
   allow | force) SUSPEND=1 ;;
   *) echo "SLEEP=$SLEEP: block, allow or force" >&2; exit 1 ;;
 esac
-# a USB drive may not outlast a sleep under Asahi: it comes back as a new one, and what was open on it stays lost
+# on a Mac a USB drive outlasts a sleep only so: else it comes back as a new one, and what was open on it stays lost
 . "$(dirname "$(readlink -f "$0")")/disk.sh"
-if [ "$SLEEP" = allow ] && on_usb "$DISK"; then
-  echo "SLEEP=allow with $DISK on a USB drive: the hosted system can lose its disk in a sleep. Copy it to the Mac's own drive (DISK= says where it is), start without SLEEP=allow, or try it all the same with SLEEP=force" >&2
+if [ "$SLEEP" = allow ] && on_usb "$DISK" && ! usb_reset_resume; then
+  echo "SLEEP=allow with $DISK on a USB drive, and this boot can lose the drive in a sleep: it has no xhci_hcd.quirks=0x80, which xnulinux boot (sudo bash $H/boot-once.sh) gives a Mac's next boot. Reboot with it, start without SLEEP=allow, or try it all the same with SLEEP=force" >&2
   exit 1
 fi
 echo "the hosted system's machine: $MODEL, $SOC_NAME, $PRODUCT_NAME, notch: $NOTCH"
