@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# tools/asahi/layers on both hosts it runs on, with made-up files only (tests/macos-layers/disk.sh): layers onto an HFS+
+# disk, an update that keeps the user's files, and back. Nothing of Apple's goes into it, and nothing is uploaded.
+name: macos-layers
+on:
+  push:
+    paths:
+      - .github/workflows/macos-layers.yml
+      - tools/asahi/layers/**
+      - tests/macos-layers/**
+  pull_request:
+    paths:
+      - .github/workflows/macos-layers.yml
+      - tools/asahi/layers/**
+      - tests/macos-layers/**
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  layers:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: HFS+ tools and the hfsplus module (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q hfsprogs gdisk
+          sudo modprobe hfsplus || { sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe hfsplus; }
+      - name: layers.py on plain directories
+        run: python3 -B tests/macos-layers/test_layers.py
+      - name: The disks, made, updated and looked at
+        run: sudo bash tests/macos-layers/disk.sh
