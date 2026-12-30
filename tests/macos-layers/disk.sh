@@ -34,7 +34,7 @@ put "$P/Cryptexes/OS/System/Library/dyld/cache" cache; put "$P/Cryptexes/App/Sys
 
 mkdir "$W/in"; echo trust > "$W/in/trustcache.bin"; echo MACOS=27.3 > "$W/in/mac.conf"
 if [ "$OS" = Darwin ]; then
-  mkfile -n 600m "$W/in/mac.img"
+  mkfile -n 2g "$W/in/mac.img"	# APFS allows a container one volume for each 512 MB
   DEV=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount "$W/in/mac.img" | awk 'NR == 1 {print $1}')
   # partition 2 is the main container, as in a macOS virtual machine's disk
   diskutil partitionDisk "$DEV" 2 GPT JHFS+ first 100m APFS "Macintosh HD" R >/dev/null
