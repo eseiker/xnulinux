@@ -41,13 +41,15 @@ if [ "$OS" = Darwin ]; then
   diskutil list "$DEV"
   C=$(diskutil info "${DEV}s2" | awk '/APFS Container:/ {print $NF}')
   [ -n "$C" ] || { echo "no APFS container on ${DEV}s2" >&2; exit 1; }
-  for v in Data Preboot; do diskutil apfs addVolume "$C" APFS "$v" >/dev/null; done
+  for v in Data Preboot; do diskutil apfs addVolume "$C" APFS "$v" -nomount >/dev/null; done
   mkdir "$W/vol"
   for v in "Macintosh HD:$S" "Data:$D" "Preboot:$P"; do
     n=$(diskutil list "$C" | awk -v n="${v%%:*}" 'index($0, " " n " ") {print $NF; exit}')
     if mount | grep -q "^/dev/$n on "; then diskutil unmount "$n" >/dev/null; fi
     mount -t apfs -o nobrowse,owners "/dev/$n" "$W/vol"; ditto "${v#*:}" "$W/vol"; umount "$W/vol"
   done
+  # what the Mac mounted by itself while the volumes were made, and may be looking through
+  diskutil unmountDisk force "$C" >/dev/null; diskutil unmountDisk force "$DEV" >/dev/null
   hdiutil detach "$DEV" >/dev/null; DEV=
   before=$(shasum -a 256 "$W/in/mac.img")
   bash "$L/export.sh" "$W/in" "$W/layers"
