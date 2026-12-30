@@ -20,7 +20,7 @@ sudo -v	# (macOS's files are root's)
 mkdir -p "$(dirname "$OUT")"; W=$(mktemp -d "$(dirname "$OUT")/.export.XXXXXX"); DEV=; T=
 cleanup() {
   local m
-  [ -z "$T" ] || kill "$T" 2>/dev/null || true
+  if [ -n "$T" ]; then kill "$T" 2>/dev/null || true; wait "$T" 2>/dev/null || true; fi
   for m in sys data preboot; do ! mount | grep -qF " on $W/$m (" || diskutil unmount force "$W/$m" >/dev/null || true; done
   if [ -z "$DEV" ] || hdiutil detach "$DEV" -force >/dev/null; then sudo rm -rf "$W"
   else echo "$DEV is still attached: hdiutil detach $DEV, then delete $W" >&2; fi
@@ -82,7 +82,5 @@ python3 "$H/layers.py" pack "$L/change/40-change.tar" --root-owned --whiteout Sy
 
 cp "$IN/trustcache.bin" "$L/"
 sudo chown -R "$(id -u):$(id -g)" "$L"
-for m in preboot data sys; do diskutil unmount "$W/$m" >/dev/null; done
-hdiutil detach "$DEV" >/dev/null; DEV=
-mv "$L" "$OUT"
+mv "$L" "$OUT"	# before the disk is let go of, which can fail and is then only said
 ls -l "$OUT" "$OUT/change"

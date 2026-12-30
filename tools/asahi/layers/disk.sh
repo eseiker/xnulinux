@@ -42,7 +42,8 @@ release() {	# 0: nothing of this run is mounted or attached any more
     ! mountpoint -q "$M" || umount "$M" || return 1
     [ -z "$DEV" ] || losetup -d "$DEV" || return 1
   else
-    [ -z "$DEV" ] || hdiutil detach "$DEV" >/dev/null || return 1
+    if mount | grep -qF " on $M ("; then umount "$M" || return 1; fi
+    [ -z "$DEV" ] || hdiutil detach "$DEV" -force >/dev/null || return 1	# nothing is mounted: a busy device is Spotlight's
   fi
   DEV=
 }
